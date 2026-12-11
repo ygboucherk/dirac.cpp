@@ -125,17 +125,19 @@ F16 route.
 
 Same host, `-fa off`, `-r 1` (single runs on a shared machine):
 
-| test | library | `FG_SIMT=1` | `MMID_SIMT=1` |
+| test | library | `FG_SIMT=1` | `MMID_SIMT=1`+`FG_SIMT=1` |
 |---|---:|---:|---:|
-| pp256 | 25.64 | 26.72 | 27.67 |
-| pp512 | 33.77 | 34.42 | 34.22 |
-| pp1024 | 37.48 | 37.65 | 34.83 |
+| pp256 | 26.21 | 25.07 | 26.43 |
+| pp512 | 32.77 | 32.91 | 33.09 |
+| pp1024 | 35.97 | 35.89 | 35.96 |
 
-The per-matmul path is neutral at pp1024 and a little ahead at pp256/512:
-it removes the F16 weight temp, but the SIMT tile costs about what it saves.
-The grouped path wins at pp256, ties at pp512 and loses at pp1024: one launch
-fills the device at small N, but the tile is slower than oneDNN once the
-batch is wide. Both stay behind their env and are not defaults.
+The grouped route is used only while the average routed width is at most 16
+(pp256); above that the per-expert per-matmul route is used. The per-matmul
+tile also requires more than 16 columns, so the 16-wide down experts stay on
+the library GEMM. The grouped route alone is the best pp256 (26.81); the
+combined config is 26.43 there and 33.09/35.96 at pp512/1024. Without the
+width gate the grouped route lost about 7% at pp1024 (34.83), which is why
+the gate exists. Both stay behind their env and are not defaults.
 
 A 128x64 tile with 512 threads was measured and is slower
 (22.3/29.3/31.6 t/s), so the tile stays 128x32 with 256 threads. A batched

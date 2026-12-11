@@ -112,6 +112,11 @@ Flash attention on (`-fa on`):
 | pp2048 | 27.01 | 2331 MiB | 9724 MiB |
 | pp2048 -ub 2048 | 27.08 | 3052 MiB | 10445 MiB |
 
+The grouped route is now used only while the average expert width is at most
+16; above that the per-expert per-matmul route is used. The `MMID_SIMT=1`
+column above is the pre-gate measurement, so its pp1024 row is no longer the
+selected route.
+
 The route is neutral against the default table above, not a speed win. The
 same-session `-r 1` A/B is a wash (pp256 25.81 vs 26.31, pp512 33.80 vs
 34.07, pp1024 37.06 vs 37.05). The `-r 3` rows here are lower at pp1024 and

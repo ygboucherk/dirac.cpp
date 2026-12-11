@@ -28,6 +28,11 @@ static constexpr int FG_SIMT_WG       = 256;
 static constexpr int FG_SIMT_BN_PLAIN = 32;
 static constexpr int FG_SIMT_WG_PLAIN = 256;
 
+// The grouped route pays off while an expert holds about one tile. Above an average routed
+// width of 16 the per-matmul tile is faster, so the grouped path declines and the per-expert
+// loop takes over.
+static constexpr int64_t FG_SIMT_GROUPED_MAX_AVG = 16;
+
 // Element traits of one joint_matrix operand type. The A stage and the B pack compute in f32 and
 // convert once, in registers, when they write the element, so any type costs the same one pass.
 //   store: storage in SLM (A) and in the packed B buffer
@@ -1245,8 +1250,10 @@ static bool fg_simt_plain_enabled() {
 }
 
 static bool fg_simt_shape_ok(ggml_type src0_type, int64_t M, int64_t N, int64_t K, int64_t ldd) {
-    return ggml_sycl_fused_dequant_gemm_type_ok(src0_type, K) && M > 0 && N > 0 && K > 0 &&
-           N <= FG_SIMT_MAX_N && M <= INT32_MAX && N <= INT32_MAX && K <= INT32_MAX && ldd <= INT32_MAX;
+    // below the grouped threshold the library GEMM wins; the fused tile is the wide-N route
+    return ggml_sycl_fused_dequant_gemm_type_ok(src0_type, K) && M > 0 && N > FG_SIMT_GROUPED_MAX_AVG &&
+           K > 0 && N <= FG_SIMT_MAX_N && M <= INT32_MAX && N <= INT32_MAX && K <= INT32_MAX &&
+           ldd <= INT32_MAX;
 }
 
 static bool fg_fused_run_simt(ggml_type src0_type, bool src0_reordered, const void * src0, const void * src1,
@@ -1843,9 +1850,11 @@ bool ggml_sycl_grouped_dequant_gemm_device_supported(ggml_type src0_type, bool r
     if (combo < 0) {
         // the SIMT fallback keeps the per-type opt-in: Q2_0 and NVFP4 stay off until the
         // gather mask enables them. Q2_0's grouped tile does not match the per-matmul
-        // result on the looped model, so leave it to the per-expert fused call.
+        // result on the looped model, so leave it to the per-expert fused call. Above an
+        // average width of 16 the per-matmul tile wins, so decline the grouped route.
         return fg_simt_enabled() && ggml_sycl_xmx_gather_type_enabled(src0_type) &&
                src0_type != GGML_TYPE_Q2_0 &&
+               total_rows <= n_as * FG_SIMT_GROUPED_MAX_AVG &&
                device.get_info<sycl::info::device::max_work_group_size>() >= FG_SIMT_WG;
     }
     // the device schedule is built for GGML_SYCL_FG_BN-wide tiles, see fg_grouped_device_run()
