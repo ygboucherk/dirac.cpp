@@ -80,6 +80,47 @@ to load the weights normally and `-opo 1` to enable op offload. The SYCL logits
 are not bit-reproducible; use `--temp 0` or the CPU path for strict
 reproducibility.
 
+### SIMT fused expert GEMM
+
+The expert GEMM has an opt-in SIMT fused route (`GGML_SYCL_FG_SIMT=1`). It
+decodes the weight inside the 128x32 tile, so the F16 weight temp and its
+separate dequant kernel are gone. It covers the gate/up experts (IQ1_S,
+IQ2_XXS, IQ2_XS, IQ2_S); the Q2_0 and NVFP4 downs stay on the library GEMM.
+
+Measured at `ba8a6f5b3` plus the SIMT changes, `-r 3 -fa off,on`, same host
+and ring as the default table above:
+
+Flash attention off (`-fa off`):
+
+| test | t/s | non-reclaimable | total memory |
+|---|---:|---:|---:|
+| pp128 | 16.09 | 1333 MiB | 8726 MiB |
+| pp256 | 24.97 | 1382 MiB | 8775 MiB |
+| pp512 | 33.30 | 1568 MiB | 8961 MiB |
+| pp1024 | 35.66 | 2062 MiB | 9455 MiB |
+| pp2048 | 31.03 | 2598 MiB | 9991 MiB |
+| pp2048 -ub 2048 | 29.01 | 3586 MiB | 10979 MiB |
+
+Flash attention on (`-fa on`):
+
+| test | t/s | non-reclaimable | total memory |
+|---|---:|---:|---:|
+| pp128 | 16.20 | 1328 MiB | 8721 MiB |
+| pp256 | 23.93 | 1374 MiB | 8767 MiB |
+| pp512 | 30.13 | 1534 MiB | 8927 MiB |
+| pp1024 | 32.02 | 1925 MiB | 9318 MiB |
+| pp2048 | 27.01 | 2331 MiB | 9724 MiB |
+| pp2048 -ub 2048 | 27.08 | 3052 MiB | 10445 MiB |
+
+The route is neutral against the default table above, not a speed win. The
+same-session `-r 1` A/B is a wash (pp256 25.81 vs 26.31, pp512 33.80 vs
+34.07, pp1024 37.06 vs 37.05). The `-r 3` rows here are lower at pp1024 and
+pp2048 than the default table because this session is slower; the default
+path measured 36.32 and 30.85 in the earlier full-table session. The win is
+memory traffic: no F16 weight temp for the covered experts. The Q2_0/NVFP4
+downs stay on the library GEMM. The grouped variant and the per-type details
+are in `docs/development/inkling2-sycl.md`.
+
 ## Build (CPU, icx/icpx)
 
 This is the build used for the CPU runs in this repo: Intel oneAPI `icpx`, native ISA, OpenMP on.

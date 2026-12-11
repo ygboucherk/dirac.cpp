@@ -1,8 +1,9 @@
 # Inkling 2 on the SYCL backend
 
 This note records the SYCL work for Inkling 2 on the Alder Lake GT2 iGPU
-(Iris Xe, 80 EU). The fused chains and the SIMT grouped prototype are current;
-the earlier per-group MoE cache and the pre-ring measurements are historical.
+(Iris Xe, 80 EU). The fused chains and the SIMT grouped and per-matmul
+prototypes are current; the earlier per-group MoE cache and the pre-ring
+measurements are historical.
 
 > Historical sections. "Failed expert MMID experiments" and "Streaming the
 > experts from disk" predate the whole-layer ring. The per-group MoE cache and
@@ -105,6 +106,34 @@ The remaining lever is the vectorized B load / prefetch (issue the next B load
 into registers or a small staging area without doubling the A buffer). The
 FA-on gap (~7%) is larger than the FA-off gap (~1.5%) and needs a separate look.
 The prototype is kept as the reference for those, not as a default path.
+
+### Per-matmul SIMT fused GEMM
+
+`GGML_SYCL_FG_SIMT=1` takes the same 128x32 tile for a single matmul: the A
+stage decodes the weight in place, B is packed to F16 once, and the F16
+weight temp of the library route is gone. It accepts N up to 128, so it
+covers the routed expert width; wide dense projections still decline and
+keep the library GEMM. The Q2_0 and NVFP4 downs stay on the library GEMM:
+their fused A stage is not validated on the looped model, and the gather
+mask keeps them off.
+
+Same host, `-fa off`, `-r 1` (single runs on a shared machine):
+
+| test | library | `FG_SIMT=1` | `MMID_SIMT=1` |
+|---|---:|---:|---:|
+| pp256 | 25.81 | 26.31 | 26.89 |
+| pp512 | 33.80 | 34.07 | 33.34 |
+| pp1024 | 37.06 | 37.05 | 33.88 |
+
+The per-matmul path is neutral at pp1024 and a little ahead at pp256/512:
+it removes the F16 weight temp, but the SIMT tile costs about what it saves.
+The grouped path wins at pp256, ties at pp512 and loses at pp1024: one launch
+fills the device at small N, but the tile is slower than oneDNN once the
+batch is wide. Both stay behind their env and are not defaults.
+
+PPL matched the library route on both texts: 5.8628 against 5.8692 for the
+grouped path, 7.7410 against 7.7726 for the per-matmul path. The NVFP4
+`fg_stage_a` pair order was also corrected to match the int8 branch.
 
 ## Why the F16 build was slower pre-ring
 

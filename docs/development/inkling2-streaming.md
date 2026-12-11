@@ -132,7 +132,8 @@ GGML_SYCL_MMVQ_IQ_TILED=1    tiled IQ1_S/Q2_0 dense prefill
 GGML_SYCL_MMVQ_IQ_TILED_MAX_N=16  tiled path only up to this many columns
 GGML_SYCL_XMX_GATHER_TYPES=<mask>  Q2_0/NVFP4 grouped GEMM opt-in (bits 15/16, default off)
 GGML_SYCL_MMID_CHECK=1       compare grouped and per-expert MMID outputs
-GGML_SYCL_MMID_SIMT=1        SIMT grouped expert GEMM prototype (slower, see inkling2-sycl.md)
+GGML_SYCL_MMID_SIMT=1        SIMT grouped expert GEMM prototype (small-N win, see inkling2-sycl.md)
+GGML_SYCL_FG_SIMT=1          SIMT per-matmul fused GEMM (neutral at pp1024, see inkling2-sycl.md)
 -fa on                       force flash attention (row lists are gathered)
 ```
 
