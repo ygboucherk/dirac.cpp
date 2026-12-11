@@ -20,6 +20,14 @@ namespace mx = sycl::ext::oneapi::experimental::matrix;
 // and are summed at the end.
 static constexpr int FG_BK     = QK4_NL;
 
+// The SIMT tile is 128 rows x 32 columns with 256 threads. A 64-wide, 512-thread variant
+// was measured slower at pp256/512/1024 (22.3/29.3/31.6 vs 26.9/33.3/33.9 t/s), so the
+// 32-wide tile stays; the B stage is vectorized instead: one half8 load per packed column.
+static constexpr int FG_SIMT_BN       = 32;
+static constexpr int FG_SIMT_WG       = 256;
+static constexpr int FG_SIMT_BN_PLAIN = 32;
+static constexpr int FG_SIMT_WG_PLAIN = 256;
+
 // Element traits of one joint_matrix operand type. The A stage and the B pack compute in f32 and
 // convert once, in registers, when they write the element, so any type costs the same one pass.
 //   store: storage in SLM (A) and in the packed B buffer
@@ -1354,14 +1362,14 @@ using mmid_sched_atomic = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed
                                            sycl::access::address_space::local_space>;
 
 bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_stride, int64_t n_as, int64_t n_ids,
-                                   int64_t n_tokens, int64_t n_tiles_max, mmid_row_mapping * row_mapping,
+                                   int64_t n_tokens, int64_t n_tiles_max, int64_t bn, mmid_row_mapping * row_mapping,
                                    ggml_sycl_grouped_gemm_tile * tiles, uint32_t * expert_offsets,
                                    dpct::queue_ptr stream) {
     if (n_as <= 0 || n_as > GGML_SYCL_MMID_SCHED_MAX_EXPERTS || n_ids <= 0 || n_tokens <= 0 || n_ids > INT32_MAX / n_tokens) {
         return false;
     }
     const int64_t n_routes = n_tokens * n_ids;
-    if (n_tiles_max < grouped_gemm_max_tiles(n_routes, n_as, GGML_SYCL_FG_BN)) {
+    if (n_tiles_max < grouped_gemm_max_tiles(n_routes, n_as, bn)) {
         return false;
     }
 
@@ -1425,7 +1433,7 @@ bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_str
                 sycl::group_barrier(grp);
 
                 for (int64_t e = tid; e < n_as; e += MMID_SCHED_WG) {
-                    cnt[e] = (off[e + 1] - off[e] + GGML_SYCL_FG_BN - 1) / GGML_SYCL_FG_BN;
+                    cnt[e] = (uint32_t) ((off[e + 1] - off[e] + bn - 1) / bn);
                 }
                 sycl::group_barrier(grp);
 
@@ -1441,8 +1449,8 @@ bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_str
                     const uint32_t base = off[e];
                     const uint32_t end  = off[e + 1];
                     for (uint32_t j = 0; j < cnt[e]; ++j) {
-                        const uint32_t n0 = base + j * GGML_SYCL_FG_BN;
-                        const uint32_t n1 = n0 + GGML_SYCL_FG_BN < end ? n0 + GGML_SYCL_FG_BN : end;
+                        const uint32_t n0 = base + j * (uint32_t) bn;
+                        const uint32_t n1 = n0 + (uint32_t) bn < end ? n0 + (uint32_t) bn : end;
                         tiles[toff[e] + j] = { (int32_t) e, (int32_t) n0, (int32_t) n1 };
                     }
                 }
@@ -1476,7 +1484,7 @@ static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const voi
         ggml_sycl_pool_alloc<mmid_row_mapping> rows(pool, total_rows);
         ggml_sycl_pool_alloc<ggml_sycl_grouped_gemm_tile> tiles(pool, max_tiles);
         ggml_sycl_pool_alloc<uint32_t> offsets(pool, n_as + 1);
-        if (!ggml_sycl_build_mmid_schedule(ids_dev, ids_token_stride, n_as, n_ids, n_tokens, max_tiles,
+        if (!ggml_sycl_build_mmid_schedule(ids_dev, ids_token_stride, n_as, n_ids, n_tokens, max_tiles, S::BN,
                                            rows.get(), tiles.get(), offsets.get(), stream)) {
             return false;
         }
@@ -1517,10 +1525,11 @@ static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const voi
     }
 }
 
-// One 128x32 tile of the grouped GEMM without XMX. The A stage decodes the quantized weight
+// One 128 x BN tile of the GEMM without XMX. The A stage decodes the quantized weight
 // row by row into local memory, B comes from the packed activation, and the dot accumulates
 // in f32. The dst rows are written through the row map, or at [n*ldd + m] without one.
-template <typename block_q_t, bool reordered>
+// BN/16 threads share a row: each owns 16 columns, so 128x64 uses 512 threads.
+template <typename block_q_t, bool reordered, int BN, int WG>
 static void fg_simt_tile(const block_q_t * __restrict__ x, const sycl::half * __restrict__ packed_b,
                          float * __restrict__ dst, int M, int Npad, int ldd, int K, int b0, int n0, int n1,
                          sycl::local_accessor<sycl::half, 1> tile_a,
@@ -1528,8 +1537,8 @@ static void fg_simt_tile(const block_q_t * __restrict__ x, const sycl::half * __
                          const sycl::nd_item<2> & item, const ggml_sycl_grouped_gemm_rows & dst_rows) {
     using E = fg_elem<sycl::half>;
     constexpr int ROWS = 128;
-    constexpr int BN   = 32;
-    constexpr int WG   = 256;
+    constexpr int NC   = BN / 16;   // threads per row
+    constexpr int KV   = FG_BK / 8; // packed half8 loads per K step
 
     const int    m0    = item.get_group(1) * ROWS;
     const int    tid   = item.get_local_linear_id();
@@ -1538,8 +1547,8 @@ static void fg_simt_tile(const block_q_t * __restrict__ x, const sycl::half * __
     constexpr int KPB  = fg_block_traits<block_q_t>::qk / FG_BK;
 
     float     acc[16] = {};
-    const int r       = tid / 2;
-    const int c0      = (tid % 2) * 16;
+    const int r       = tid / NC;
+    const int c0      = (tid % NC) * 16;
 
     for (int kb = 0; kb < nstep; ++kb) {
         if (tid < ROWS) {
@@ -1558,13 +1567,17 @@ static void fg_simt_tile(const block_q_t * __restrict__ x, const sycl::half * __
                 }
             }
         } else {
-            for (int idx = tid - ROWS; idx < FG_BK * BN; idx += WG - ROWS) {
-                const int k  = idx / BN;
-                const int c  = idx - k * BN;
-                const int kk = kb * FG_BK + k;
-                const int kq = kk / 8;
-                const int v  = kk - kq * 8;
-                tile_b[idx] = packed_b[(size_t) kq * Npad * 8 + (size_t) (b0 + c) * 8 + v];
+            // one half8 load per packed column; the eight K values are strided in tile_b
+            const int kbase = kb * KV;
+            for (int idx = tid - ROWS; idx < KV * BN; idx += WG - ROWS) {
+                const int kq = idx / BN;
+                const int c  = idx - kq * BN;
+                const sycl::half8 v = *reinterpret_cast<const sycl::half8 *>(
+                    packed_b + ((size_t) (kbase + kq) * Npad + (size_t) (b0 + c)) * 8);
+#pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    tile_b[(kq * 8 + u) * BN + c] = v[u];
+                }
             }
         }
         sycl::group_barrier(item.get_group());
@@ -1613,16 +1626,16 @@ static void fg_simt_tile(const block_q_t * __restrict__ x, const sycl::half * __
     }
 }
 
-template <typename block_q_t, bool reordered>
+template <typename block_q_t, bool reordered, int BN, int WG>
 static void fg_simt_launch(const char * src0_dd, size_t expert_stride,
                            const ggml_sycl_grouped_gemm_tile * tiles_ptr, const sycl::half * packed,
                            float * dst, int M, int Npad, int K, int64_t n_tiles, int64_t groups_m,
                            dpct::queue_ptr stream, ggml_sycl_grouped_gemm_rows dst_rows) {
     stream->submit([&](sycl::handler & cgh) {
         sycl::local_accessor<sycl::half, 1> tile_a(128 * FG_BK, cgh);
-        sycl::local_accessor<sycl::half, 1> tile_b(FG_BK * 32, cgh);
+        sycl::local_accessor<sycl::half, 1> tile_b(FG_BK * BN, cgh);
         cgh.parallel_for(
-            sycl::nd_range<2>(sycl::range<2>(n_tiles, groups_m * 256), sycl::range<2>(1, 256)),
+            sycl::nd_range<2>(sycl::range<2>(n_tiles, groups_m * WG), sycl::range<2>(1, WG)),
             [=](sycl::nd_item<2> item) {
                 const int t = item.get_group(0);
                 const ggml_sycl_grouped_gemm_tile tile = tiles_ptr[t];
@@ -1630,32 +1643,33 @@ static void fg_simt_launch(const char * src0_dd, size_t expert_stride,
                     return;
                 }
                 const block_q_t * x = (const block_q_t *) (src0_dd + (size_t) tile.expert * expert_stride);
-                fg_simt_tile<block_q_t, reordered>(x, packed, dst, M, Npad, M, K, t * 32, tile.n0, tile.n1,
-                                                   tile_a, tile_b, item, dst_rows);
+                fg_simt_tile<block_q_t, reordered, BN, WG>(x, packed, dst, M, Npad, M, K, t * BN, tile.n0, tile.n1,
+                                                           tile_a, tile_b, item, dst_rows);
             });
     });
 }
 
 // per-matmul variant: the dst is contiguous at [n*ldd + m], no row map
-template <typename block_q_t, bool reordered>
+template <typename block_q_t, bool reordered, int BN, int WG>
 static void fg_simt_launch_plain(const char * src0_dd, const sycl::half * packed, float * dst,
                                  int M, int N, int Npad, int K, int ldd, int64_t groups_n, int64_t groups_m,
                                  dpct::queue_ptr stream) {
     stream->submit([&](sycl::handler & cgh) {
         sycl::local_accessor<sycl::half, 1> tile_a(128 * FG_BK, cgh);
-        sycl::local_accessor<sycl::half, 1> tile_b(FG_BK * GGML_SYCL_FG_BN, cgh);
+        sycl::local_accessor<sycl::half, 1> tile_b(FG_BK * BN, cgh);
         cgh.parallel_for(
-            sycl::nd_range<2>(sycl::range<2>(groups_n, groups_m * 256), sycl::range<2>(1, 256)),
+            sycl::nd_range<2>(sycl::range<2>(groups_n, groups_m * WG), sycl::range<2>(1, WG)),
             [=](sycl::nd_item<2> item) {
-                const int n0 = item.get_group(0) * GGML_SYCL_FG_BN;
-                const int n1 = n0 + GGML_SYCL_FG_BN < N ? n0 + GGML_SYCL_FG_BN : N;
-                fg_simt_tile<block_q_t, reordered>((const block_q_t *) src0_dd, packed, dst, M, Npad, ldd, K,
-                                                   n0, n0, n1, tile_a, tile_b, item, {});
+                const int n0 = item.get_group(0) * BN;
+                const int n1 = n0 + BN < N ? n0 + BN : N;
+                fg_simt_tile<block_q_t, reordered, BN, WG>((const block_q_t *) src0_dd, packed, dst, M, Npad, ldd, K,
+                                                           n0, n0, n1, tile_a, tile_b, item, {});
             });
     });
 }
 
-// routed src1 rows -> packed [K/8][Npad][8] f16, tile t holds rows [n0, n1) at columns t*32..
+// routed src1 rows -> packed [K/8][Npad][8] f16, tile t holds rows [n0, n1) at columns t*BN..
+template <int BN>
 static void fg_simt_pack_b(const ggml_sycl_grouped_gemm_rows & src1, sycl::half * packed,
                            const ggml_sycl_grouped_gemm_tile * tiles, int Npad, int K, dpct::queue_ptr stream) {
     constexpr int V   = 8;
@@ -1664,8 +1678,8 @@ static void fg_simt_pack_b(const ggml_sycl_grouped_gemm_rows & src1, sycl::half 
         const size_t idx = id[0];
         const int    kq  = idx / Npad;
         const int    n   = idx - (size_t) kq * Npad;
-        const ggml_sycl_grouped_gemm_tile tile = tiles[n / GGML_SYCL_FG_BN];
-        const int                         row  = tile.n0 + n % GGML_SYCL_FG_BN;
+        const ggml_sycl_grouped_gemm_tile tile = tiles[n / BN];
+        const int                         row  = tile.n0 + n % BN;
         sycl::half vals[V] = {};
         if (row < tile.n1) {
             const mmid_row_mapping mapping = src1.map[row];
@@ -1715,9 +1729,9 @@ static void fg_simt_pack_b_plain(const T_src * y, sycl::half * packed, int N, in
 static bool fg_fused_run_simt(ggml_type src0_type, bool src0_reordered, const void * src0, const void * src1,
                               ggml_type src1_type, float * dst, int64_t M, int64_t N, int64_t K, int64_t ldd,
                               ggml_sycl_pool & pool, dpct::queue_ptr stream) {
-    const int64_t groups_n = (N + GGML_SYCL_FG_BN - 1) / GGML_SYCL_FG_BN;
+    const int64_t groups_n = (N + FG_SIMT_BN_PLAIN - 1) / FG_SIMT_BN_PLAIN;
     const int64_t groups_m = (M + 127) / 128;
-    const int     Npad     = (int) (groups_n * GGML_SYCL_FG_BN);
+    const int     Npad     = (int) (groups_n * FG_SIMT_BN_PLAIN);
 
     // log each distinct weight shape once, to confirm the route in a benchmark run
     {
@@ -1741,9 +1755,9 @@ static bool fg_fused_run_simt(ggml_type src0_type, bool src0_reordered, const vo
 
     return fg_visit_type(src0_type, src0_reordered, [&](auto tag) {
         using block_q_t = typename decltype(tag)::type;
-        fg_simt_launch_plain<block_q_t, decltype(tag)::reordered>((const char *) src0, packed_b.get(), dst,
-                                                                  (int) M, (int) N, Npad, (int) K, (int) ldd,
-                                                                  groups_n, groups_m, stream);
+        fg_simt_launch_plain<block_q_t, decltype(tag)::reordered, FG_SIMT_BN_PLAIN, FG_SIMT_WG_PLAIN>(
+            (const char *) src0, packed_b.get(), dst, (int) M, (int) N, Npad, (int) K, (int) ldd,
+            groups_n, groups_m, stream);
     });
 }
 
@@ -1753,11 +1767,11 @@ static bool fg_grouped_device_run_simt(ggml_type src0_type, bool reordered, cons
                                        size_t ids_token_stride, int64_t n_as, int64_t n_ids, int64_t n_tokens,
                                        int64_t M, int64_t K, ggml_sycl_pool & pool, dpct::queue_ptr stream) {
     const int64_t total_rows = n_tokens * n_ids;
-    const int64_t max_tiles  = grouped_gemm_max_tiles(total_rows, n_as, GGML_SYCL_FG_BN);
-    if (max_tiles > INT32_MAX / GGML_SYCL_FG_BN) {
+    const int64_t max_tiles  = grouped_gemm_max_tiles(total_rows, n_as, FG_SIMT_BN);
+    if (max_tiles > INT32_MAX / FG_SIMT_BN) {
         return false;
     }
-    const int Npad = (int) (max_tiles * GGML_SYCL_FG_BN);
+    const int Npad = (int) (max_tiles * FG_SIMT_BN);
 
     // log each distinct shape once, to confirm the route in a benchmark run
     {
@@ -1765,15 +1779,15 @@ static bool fg_grouped_device_run_simt(ggml_type src0_type, bool reordered, cons
         static std::set<std::tuple<ggml_type, int64_t, int64_t>> seen;
         std::lock_guard<std::mutex> lock(mtx);
         if (seen.emplace(src0_type, M, K).second) {
-            GGML_LOG_INFO("%s: %s grouped SIMT, M=%lld K=%lld rows=%lld\n", __func__, ggml_type_name(src0_type),
-                          (long long) M, (long long) K, (long long) total_rows);
+            GGML_LOG_INFO("%s: %s grouped SIMT, M=%lld K=%lld rows=%lld bn=%d\n", __func__,
+                          ggml_type_name(src0_type), (long long) M, (long long) K, (long long) total_rows, FG_SIMT_BN);
         }
     }
 
     ggml_sycl_pool_alloc<mmid_row_mapping>            rows(pool, total_rows);
     ggml_sycl_pool_alloc<ggml_sycl_grouped_gemm_tile> tiles(pool, max_tiles);
     ggml_sycl_pool_alloc<uint32_t>                    offsets(pool, n_as + 1);
-    if (!ggml_sycl_build_mmid_schedule(ids_dev, ids_token_stride, n_as, n_ids, n_tokens, max_tiles,
+    if (!ggml_sycl_build_mmid_schedule(ids_dev, ids_token_stride, n_as, n_ids, n_tokens, max_tiles, FG_SIMT_BN,
                                        rows.get(), tiles.get(), offsets.get(), stream)) {
         return false;
     }
@@ -1781,14 +1795,14 @@ static bool fg_grouped_device_run_simt(ggml_type src0_type, bool reordered, cons
     dst.map  = rows.get();
 
     ggml_sycl_pool_alloc<sycl::half> packed(pool, (size_t) K * Npad);
-    fg_simt_pack_b(src1, packed.get(), tiles.get(), Npad, (int) K, stream);
+    fg_simt_pack_b<FG_SIMT_BN>(src1, packed.get(), tiles.get(), Npad, (int) K, stream);
 
     const int64_t groups_m = (M + 127) / 128;
     return fg_visit_type(src0_type, reordered, [&](auto tag) {
         using T = decltype(tag);
-        fg_simt_launch<typename T::type, T::reordered>((const char *) src0_base, expert_stride, tiles.get(),
-                                                       packed.get(), (float *) dst.base, (int) M, Npad, (int) K,
-                                                       max_tiles, groups_m, stream, dst);
+        fg_simt_launch<typename T::type, T::reordered, FG_SIMT_BN, FG_SIMT_WG>(
+            (const char *) src0_base, expert_stride, tiles.get(), packed.get(), (float *) dst.base, (int) M, Npad,
+            (int) K, max_tiles, groups_m, stream, dst);
     });
 }
 
@@ -1828,8 +1842,11 @@ bool ggml_sycl_grouped_dequant_gemm_device_supported(ggml_type src0_type, bool r
     }
     if (combo < 0) {
         // the SIMT fallback keeps the per-type opt-in: Q2_0 and NVFP4 stay off until the
-        // gather mask enables them
-        return fg_simt_enabled() && ggml_sycl_xmx_gather_type_enabled(src0_type);
+        // gather mask enables them. Q2_0's grouped tile does not match the per-matmul
+        // result on the looped model, so leave it to the per-expert fused call.
+        return fg_simt_enabled() && ggml_sycl_xmx_gather_type_enabled(src0_type) &&
+               src0_type != GGML_TYPE_Q2_0 &&
+               device.get_info<sycl::info::device::max_work_group_size>() >= FG_SIMT_WG;
     }
     // the device schedule is built for GGML_SYCL_FG_BN-wide tiles, see fg_grouped_device_run()
     bool bn_ok = false;

@@ -113,17 +113,23 @@ The prototype is kept as the reference for those, not as a default path.
 stage decodes the weight in place, B is packed to F16 once, and the F16
 weight temp of the library route is gone. It accepts N up to 128, so it
 covers the routed expert width; wide dense projections still decline and
-keep the library GEMM. The Q2_0 and NVFP4 downs stay on the library GEMM:
-their fused A stage is not validated on the looped model, and the gather
-mask keeps them off.
+keep the library GEMM. The B stage loads one half8 per packed column instead
+of one half per column, which is worth about 1-3%.
+
+The Q2_0 and NVFP4 downs are opt-in through the gather mask. NVFP4 is correct
+in both paths. Q2_0 is correct in the per-matmul path (PPL 5.8749 against
+5.8692) but its grouped tile does not match it on the looped model (PPL
+200058), so the grouped path declines Q2_0 and the per-expert loop handles it
+with the fused per-matmul call when `FG_SIMT=1`, otherwise with the library
+F16 route.
 
 Same host, `-fa off`, `-r 1` (single runs on a shared machine):
 
 | test | library | `FG_SIMT=1` | `MMID_SIMT=1` |
 |---|---:|---:|---:|
-| pp256 | 25.81 | 26.31 | 26.89 |
-| pp512 | 33.80 | 34.07 | 33.34 |
-| pp1024 | 37.06 | 37.05 | 33.88 |
+| pp256 | 25.64 | 26.72 | 27.67 |
+| pp512 | 33.77 | 34.42 | 34.22 |
+| pp1024 | 37.48 | 37.65 | 34.83 |
 
 The per-matmul path is neutral at pp1024 and a little ahead at pp256/512:
 it removes the F16 weight temp, but the SIMT tile costs about what it saves.
@@ -131,9 +137,15 @@ The grouped path wins at pp256, ties at pp512 and loses at pp1024: one launch
 fills the device at small N, but the tile is slower than oneDNN once the
 batch is wide. Both stay behind their env and are not defaults.
 
-PPL matched the library route on both texts: 5.8628 against 5.8692 for the
-grouped path, 7.7410 against 7.7726 for the per-matmul path. The NVFP4
-`fg_stage_a` pair order was also corrected to match the int8 branch.
+A 128x64 tile with 512 threads was measured and is slower
+(22.3/29.3/31.6 t/s), so the tile stays 128x32 with 256 threads. A batched
+oneDNN prototype was also tried and produced wrong output in the backend,
+although the standalone oneDNN batched call was correct; it was reverted and
+needs a separate debug.
+
+PPL: grouped 5.8628, per-matmul 7.7410 against 7.7726, down-fused per-matmul
+5.8749 against 5.8692. The NVFP4 `fg_stage_a` pair order was corrected to
+match the int8 branch.
 
 ## Why the F16 build was slower pre-ring
 

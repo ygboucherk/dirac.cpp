@@ -118,8 +118,10 @@ same-session `-r 1` A/B is a wash (pp256 25.81 vs 26.31, pp512 33.80 vs
 pp2048 than the default table because this session is slower; the default
 path measured 36.32 and 30.85 in the earlier full-table session. The win is
 memory traffic: no F16 weight temp for the covered experts. The Q2_0/NVFP4
-downs stay on the library GEMM. The grouped variant and the per-type details
-are in `docs/development/inkling2-sycl.md`.
+downs are opt-in through `GGML_SYCL_XMX_GATHER_TYPES` (bits 15/16): NVFP4 is
+fused in both paths, Q2_0 in the per-matmul path, and the speed is neutral.
+The grouped variant and the per-type details are in
+`docs/development/inkling2-sycl.md`.
 
 ## Build (CPU, icx/icpx)
 
