@@ -5675,9 +5675,14 @@ __dpct_inline__ static void k_copy_src1_to_contiguous(
     const float * src1_row_original = (const float *)(src1_original + i11*nb11 + i12*nb12);
     float * src1_row_contiguous = (float *)(src1_contiguous + src1_row*(sizeof(float)*ne10));
 
-#pragma unroll
-    for (int i = item_ct1.get_local_id(2); i < ne10;
-         i += item_ct1.get_local_range(2)) {
+    const int block = item_ct1.get_local_range(2);
+    const int tid   = item_ct1.get_local_id(2);
+    const int n4    = (int) (ne10 & ~3);
+    for (int i = tid * 4; i < n4; i += block * 4) {
+        *reinterpret_cast<sycl::float4 *>(src1_row_contiguous + i) =
+            *reinterpret_cast<const sycl::float4 *>(src1_row_original + i);
+    }
+    for (int i = n4 + tid; i < ne10; i += block) {
         src1_row_contiguous[i] = src1_row_original[i];
     }
 }
@@ -5694,9 +5699,14 @@ __dpct_inline__ static void k_copy_dst_from_contiguous(
     const float * dst_row_contiguous = (const float *)(dst_contiguous + i*nb1);
     float * dst_row_original = (float *)(dst_original + i1*nb1 + i2*nb2);
 
-#pragma unroll
-    for (int j = item_ct1.get_local_id(2); j < ne0;
-         j += item_ct1.get_local_range(2)) {
+    const int block = item_ct1.get_local_range(2);
+    const int tid   = item_ct1.get_local_id(2);
+    const int n4    = (int) (ne0 & ~3);
+    for (int j = tid * 4; j < n4; j += block * 4) {
+        *reinterpret_cast<sycl::float4 *>(dst_row_original + j) =
+            *reinterpret_cast<const sycl::float4 *>(dst_row_contiguous + j);
+    }
+    for (int j = n4 + tid; j < ne0; j += block) {
         dst_row_original[j] = dst_row_contiguous[j];
     }
 }

@@ -1017,12 +1017,39 @@ static inline void ggml_sycl_op_swiglu(ggml_backend_sycl_context & ctx, ggml_ten
 template<typename T>
 static void situ_op_flat_kernel(const T * x, const T * g, T * dst, const uint64_t k, const float beta, const float lb,
                                 const sycl::nd_item<1> & item_ct1) {
-    SYCL_GLOBAL_ID_LOOP(k, item_ct1) {
-        const float gate = (float) x[i];
-        const float up   = (float) g[i];
-        const float act  = beta * sycl::tanh(gate / beta) / (1.0f + sycl::exp(-gate));
-        const float aup  = lb > 0.0f ? lb * sycl::tanh(up / lb) : 0.0f;
-        dst[i] = (T) (act * aup);
+    if constexpr (std::is_same_v<T, float>) {
+        const uint64_t gid = item_ct1.get_global_id(0);
+        const uint64_t gsz = item_ct1.get_global_range(0);
+        const uint64_t n4  = k & ~3ull;
+        for (uint64_t i = gid * 4; i < n4; i += gsz * 4) {
+            const sycl::float4 xv = *reinterpret_cast<const sycl::float4 *>(x + i);
+            const sycl::float4 gv = *reinterpret_cast<const sycl::float4 *>(g + i);
+            sycl::float4 out;
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const float gate = xv[u];
+                const float up   = gv[u];
+                const float act  = beta * sycl::tanh(gate / beta) / (1.0f + sycl::exp(-gate));
+                const float aup  = lb > 0.0f ? lb * sycl::tanh(up / lb) : 0.0f;
+                out[u] = act * aup;
+            }
+            *reinterpret_cast<sycl::float4 *>(dst + i) = out;
+        }
+        for (uint64_t i = n4 + gid; i < k; i += gsz) {
+            const float gate = x[i];
+            const float up   = g[i];
+            const float act  = beta * sycl::tanh(gate / beta) / (1.0f + sycl::exp(-gate));
+            const float aup  = lb > 0.0f ? lb * sycl::tanh(up / lb) : 0.0f;
+            dst[i] = act * aup;
+        }
+    } else {
+        SYCL_GLOBAL_ID_LOOP(k, item_ct1) {
+            const float gate = (float) x[i];
+            const float up   = (float) g[i];
+            const float act  = beta * sycl::tanh(gate / beta) / (1.0f + sycl::exp(-gate));
+            const float aup  = lb > 0.0f ? lb * sycl::tanh(up / lb) : 0.0f;
+            dst[i] = (T) (act * aup);
+        }
     }
 }
 

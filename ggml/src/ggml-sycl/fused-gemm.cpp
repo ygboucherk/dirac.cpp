@@ -1703,21 +1703,21 @@ static void fg_simt_pack_b(const ggml_sycl_grouped_gemm_rows & src1, sycl::half 
         const int    n   = idx - (size_t) kq * Npad;
         const ggml_sycl_grouped_gemm_tile tile = tiles[n / BN];
         const int                         row  = tile.n0 + n % BN;
-        sycl::half vals[V] = {};
+        sycl::half8 vals = sycl::half8(sycl::half(0.0f));
         if (row < tile.n1) {
             const mmid_row_mapping mapping = src1.map[row];
             const float * in = (const float *) (src1.base + (mapping.i1 % src1.ne1) * src1.nb1 +
                                                 mapping.i2 * src1.nb2) + V * kq;
+            const sycl::float4 lo = *reinterpret_cast<const sycl::float4 *>(in);
+            const sycl::float4 hi = *reinterpret_cast<const sycl::float4 *>(in + 4);
 #pragma unroll
-            for (int v = 0; v < V; ++v) {
-                vals[v] = (sycl::half) in[v];
+            for (int v = 0; v < 4; ++v) {
+                vals[v]     = (sycl::half) lo[v];
+                vals[4 + v] = (sycl::half) hi[v];
             }
         }
         sycl::half * out = packed + ((size_t) kq * Npad + n) * V;
-#pragma unroll
-        for (int v = 0; v < V; ++v) {
-            out[v] = vals[v];
-        }
+        *reinterpret_cast<sycl::half8 *>(out) = vals;
     });
 }
 
@@ -1731,19 +1731,26 @@ static void fg_simt_pack_b_plain(const T_src * y, sycl::half * packed, int N, in
         const size_t idx = id[0];
         const int    kq  = idx / Npad;
         const int    n   = idx - (size_t) kq * Npad;
-        sycl::half vals[V] = {};
+        sycl::half8 vals = sycl::half8(sycl::half(0.0f));
         if (n < N) {
             const T_src * in = y + (size_t) n * K + V * kq;
+            if constexpr (std::is_same_v<T_src, float>) {
+                const sycl::float4 lo = *reinterpret_cast<const sycl::float4 *>(in);
+                const sycl::float4 hi = *reinterpret_cast<const sycl::float4 *>(in + 4);
 #pragma unroll
-            for (int v = 0; v < V; ++v) {
-                vals[v] = (sycl::half) (float) in[v];
+                for (int v = 0; v < 4; ++v) {
+                    vals[v]     = (sycl::half) lo[v];
+                    vals[4 + v] = (sycl::half) hi[v];
+                }
+            } else {
+#pragma unroll
+                for (int v = 0; v < V; ++v) {
+                    vals[v] = (sycl::half) (float) in[v];
+                }
             }
         }
         sycl::half * out = packed + ((size_t) kq * Npad + n) * V;
-#pragma unroll
-        for (int v = 0; v < V; ++v) {
-            out[v] = vals[v];
-        }
+        *reinterpret_cast<sycl::half8 *>(out) = vals;
     });
 }
 
