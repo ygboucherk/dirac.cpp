@@ -570,18 +570,41 @@ static void inkling2_mix_kernel(sycl::queue * q, const float * p_ptr, const floa
                     acc[k] = 0.0f;
                 }
 
-                for (int i = tid; i < n; i += WG) {
-                    float qv[NQ];
-                    for (int j = 0; j < NQ; ++j) {
-                        qv[j] = q_ptr[j*q_s1 + i];
-                    }
-                    const float xv = x[i];
-                    acc[0] += xv*xv;
-                    for (int l = 0; l < MAX_STATES; ++l) {
-                        if (l < n_states) {
-                            const float v = l < n_p ? p[l*p_s1 + i] : xv;
+                for (int i = 4 * tid; i < n; i += 4 * WG) {
+                    if (i + 3 < n) {
+                        sycl::float4 qv[NQ];
+                        for (int j = 0; j < NQ; ++j) {
+                            qv[j] = *reinterpret_cast<const sycl::float4 *>(q_ptr + j*q_s1 + i);
+                        }
+                        const sycl::float4 xv = *reinterpret_cast<const sycl::float4 *>(x + i);
+                        const sycl::float4 xx = xv*xv;
+                        acc[0] += xx.x() + xx.y() + xx.z() + xx.w();
+                        for (int l = 0; l < MAX_STATES; ++l) {
+                            if (l < n_states) {
+                                const sycl::float4 v = l < n_p
+                                    ? *reinterpret_cast<const sycl::float4 *>(p + l*p_s1 + i)
+                                    : xv;
+                                for (int j = 0; j < NQ; ++j) {
+                                    const sycl::float4 pr = v*qv[j];
+                                    acc[1 + l*NQ + j] += pr.x() + pr.y() + pr.z() + pr.w();
+                                }
+                            }
+                        }
+                    } else {
+                        for (int ii = i; ii < n; ++ii) {
+                            float qv[NQ];
                             for (int j = 0; j < NQ; ++j) {
-                                acc[1 + l*NQ + j] += v*qv[j];
+                                qv[j] = q_ptr[j*q_s1 + ii];
+                            }
+                            const float xv = x[ii];
+                            acc[0] += xv*xv;
+                            for (int l = 0; l < MAX_STATES; ++l) {
+                                if (l < n_states) {
+                                    const float v = l < n_p ? p[l*p_s1 + ii] : xv;
+                                    for (int j = 0; j < NQ; ++j) {
+                                        acc[1 + l*NQ + j] += v*qv[j];
+                                    }
+                                }
                             }
                         }
                     }
@@ -630,21 +653,43 @@ static void inkling2_mix_kernel(sycl::queue * q, const float * p_ptr, const floa
                 }
                 item.barrier(sycl::access::fence_space::local_space);
 
-                for (int i = tid; i < n; i += WG) {
-                    float out[NQ];
-                    for (int j = 0; j < NQ; ++j) {
-                        out[j] = 0.0f;
-                    }
-                    for (int l = 0; l < MAX_STATES; ++l) {
-                        if (l < n_states) {
-                            const float v = l < n_p ? p[l*p_s1 + i] : x[i];
-                            for (int j = 0; j < NQ; ++j) {
-                                out[j] += v*weights[j*MAX_STATES + l];
+                for (int i = 4 * tid; i < n; i += 4 * WG) {
+                    if (i + 3 < n) {
+                        sycl::float4 out[NQ];
+                        for (int j = 0; j < NQ; ++j) {
+                            out[j] = sycl::float4(0.0f);
+                        }
+                        for (int l = 0; l < MAX_STATES; ++l) {
+                            if (l < n_states) {
+                                const sycl::float4 v = l < n_p
+                                    ? *reinterpret_cast<const sycl::float4 *>(p + l*p_s1 + i)
+                                    : *reinterpret_cast<const sycl::float4 *>(x + i);
+                                for (int j = 0; j < NQ; ++j) {
+                                    out[j] = out[j] + v*weights[j*MAX_STATES + l];
+                                }
                             }
                         }
-                    }
-                    for (int j = 0; j < NQ; ++j) {
-                        y[j*n + i] = out[j];
+                        for (int j = 0; j < NQ; ++j) {
+                            *reinterpret_cast<sycl::float4 *>(y + j*n + i) = out[j];
+                        }
+                    } else {
+                        for (int ii = i; ii < n; ++ii) {
+                            float out[NQ];
+                            for (int j = 0; j < NQ; ++j) {
+                                out[j] = 0.0f;
+                            }
+                            for (int l = 0; l < MAX_STATES; ++l) {
+                                if (l < n_states) {
+                                    const float v = l < n_p ? p[l*p_s1 + ii] : x[ii];
+                                    for (int j = 0; j < NQ; ++j) {
+                                        out[j] += v*weights[j*MAX_STATES + l];
+                                    }
+                                }
+                            }
+                            for (int j = 0; j < NQ; ++j) {
+                                y[j*n + ii] = out[j];
+                            }
+                        }
                     }
                 }
             });
@@ -667,7 +712,15 @@ static void inkling2_relbias_kernel(sycl::queue * q, const float * tab_ptr, cons
         const float * col = cur_ptr + (int64_t) h*cur_s1 + (int64_t) t*cur_s2;
 
         float b = 0.0f;
-        for (int r = 0; r < n_rel; ++r) {
+        int r = 0;
+        sycl::float4 b4 = sycl::float4(0.0f);
+        for (; r + 4 <= n_rel; r += 4) {
+            const sycl::float4 rv = *reinterpret_cast<const sycl::float4 *>(row + r);
+            const sycl::float4 cv = *reinterpret_cast<const sycl::float4 *>(col + r);
+            b4 = b4 + rv * cv;
+        }
+        b = b4.x() + b4.y() + b4.z() + b4.w();
+        for (; r < n_rel; ++r) {
             b += row[r]*col[r];
         }
         if constexpr (has_sink) {
@@ -688,7 +741,8 @@ static void inkling2_conv_kernel(sycl::queue * q, const float * past, const floa
                                  int64_t dyn_s1, int64_t dyn_s2, float * dst, int n_col, int nc, int nch,
                                  int n_tok, int n_seq, int64_t past_c, int64_t past_s, int64_t cur_t,
                                  int64_t cur_s, int64_t w_c, int64_t res_t, int64_t dst_t, float scale) {
-    const size_t total = (size_t) nch * n_tok * n_seq;
+    const size_t c4n = (size_t) nch / 4;
+    const size_t total = c4n * n_tok * n_seq;
     const size_t wg = 256;
     const size_t ng = (total + wg - 1) / wg;
 
@@ -698,49 +752,61 @@ static void inkling2_conv_kernel(sycl::queue * q, const float * past, const floa
             if (idx >= total) {
                 return;
             }
-            const int c = idx % nch;
-            const int t = (idx / nch) % n_tok;
-            const int s = idx / ((size_t) nch * n_tok);
+            const int c4 = idx % c4n;
+            const int t  = (idx / c4n) % n_tok;
+            const int s  = idx / (c4n * n_tok);
+            const int c0 = c4 * 4;
 
             const int tok = s*n_tok + t;
             const float * dt = nullptr;
             if constexpr (has_dynamic) {
-                const int head = c / d_per_head;
+                const int head = c0 / d_per_head;
                 dt = dynamic + (int64_t) tok*dyn_s2 + (int64_t) head*dyn_s1;
             }
 
+            sycl::float4 sum4 = sycl::float4(0.0f);
             auto tap = [&](int i0, int n) {
                 const int ti = t + i0;
-                const float x = ti < n_col
-                    ? past[(int64_t) s*past_s + (int64_t) c*past_c + ti]
-                    : cur[(int64_t) s*cur_s + (int64_t) (ti - n_col)*cur_t + c];
-                float wv = w[(int64_t) c*w_c + i0];
-                if constexpr (has_dynamic) {
-                    wv += dt[n - 1 - i0];
+                sycl::float4 x4;
+                if (ti < n_col) {
+                    #pragma unroll
+                    for (int u = 0; u < 4; ++u) {
+                        x4[u] = past[(int64_t) s*past_s + (int64_t) (c0 + u)*past_c + ti];
+                    }
+                } else {
+                    x4 = *reinterpret_cast<const sycl::float4 *>(cur + (int64_t) s*cur_s + (int64_t) (ti - n_col)*cur_t + c0);
                 }
-                return x*wv;
+                sycl::float4 w4;
+                #pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    w4[u] = w[(int64_t) (c0 + u)*w_c + i0];
+                }
+                if constexpr (has_dynamic) {
+                    w4 = w4 + sycl::float4(dt[n - 1 - i0]);
+                }
+                sum4 = sum4 + x4 * w4;
             };
 
-            float sum = 0.0f;
             if constexpr (NC > 0) {
                 #pragma unroll
                 for (int i0 = 0; i0 < NC; ++i0) {
-                    sum += tap(i0, NC);
+                    tap(i0, NC);
                 }
             } else {
                 for (int i0 = 0; i0 < nc; ++i0) {
-                    sum += tap(i0, nc);
+                    tap(i0, nc);
                 }
             }
 
-            const float x0 = cur[(int64_t) s*cur_s + (int64_t) t*cur_t + c];
-            const float a = x0 + sum;
-            const float b = a*scale;
-            float y = b;
+            const sycl::float4 x0 = *reinterpret_cast<const sycl::float4 *>(cur + (int64_t) s*cur_s + (int64_t) t*cur_t + c0);
+            const sycl::float4 a4 = x0 + sum4;
+            const sycl::float4 b4 = a4 * scale;
+            sycl::float4 y4 = b4;
             if constexpr (has_residual) {
-                y = residual[(int64_t) (s*n_tok + t)*res_t + c] + b;
+                const sycl::float4 r4 = *reinterpret_cast<const sycl::float4 *>(residual + (int64_t) (s*n_tok + t)*res_t + c0);
+                y4 = r4 + b4;
             }
-            dst[(int64_t) (s*n_tok + t)*dst_t + c] = y;
+            *reinterpret_cast<sycl::float4 *>(dst + (int64_t) (s*n_tok + t)*dst_t + c0) = y4;
         });
     });
 }
@@ -819,19 +885,43 @@ static void inkling2_ctrl_tail_kernel(sycl::queue * q, const float * f, const fl
                                       const float * m, float * dst, int n, int64_t n_el,
                                       int64_t f_s1, int64_t g_s1, int64_t x_s1, int64_t m_s1) {
     constexpr int WG = 256;
-    q->parallel_for(sycl::nd_range<1>(sycl::range<1>(((n_el + WG - 1)/WG)*WG), sycl::range<1>(WG)),
+    const int64_t n_chunks = (n_el + 3) / 4;
+    q->parallel_for(sycl::nd_range<1>(sycl::range<1>(((n_chunks + WG - 1)/WG)*WG), sycl::range<1>(WG)),
         [=](sycl::nd_item<1> item) {
-            const int64_t i = (int64_t) item.get_global_id(0);
-            if (i >= n_el) {
+            const int64_t i0 = (int64_t) item.get_global_id(0) * 4;
+            if (i0 >= n_el) {
                 return;
             }
-            const int64_t r = i % n;
-            const int64_t t = i / n;
-            const float xv = x[t*x_s1 + r];
-            const float mv = m[t*m_s1 + r];
-            const float kept  = xv - sycl::tanh(f[t*f_s1 + r])*xv;
-            const float added = sycl::tanh(g[t*g_s1 + r])*mv;
-            dst[i] = kept + added;
+            const int64_t r = i0 % n;
+            const int64_t t = i0 / n;
+            if (r + 3 < n && i0 + 3 < n_el) {
+                const sycl::float4 xv = *reinterpret_cast<const sycl::float4 *>(x + t*x_s1 + r);
+                const sycl::float4 mv = *reinterpret_cast<const sycl::float4 *>(m + t*m_s1 + r);
+                const sycl::float4 fv = *reinterpret_cast<const sycl::float4 *>(f + t*f_s1 + r);
+                const sycl::float4 gv = *reinterpret_cast<const sycl::float4 *>(g + t*g_s1 + r);
+                sycl::float4 out;
+                #pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    const float kept  = xv[u] - sycl::tanh(fv[u])*xv[u];
+                    const float added = sycl::tanh(gv[u])*mv[u];
+                    out[u] = kept + added;
+                }
+                *reinterpret_cast<sycl::float4 *>(dst + i0) = out;
+            } else {
+                for (int u = 0; u < 4; ++u) {
+                    const int64_t i = i0 + u;
+                    if (i >= n_el) {
+                        return;
+                    }
+                    const int64_t rr = i % n;
+                    const int64_t tt = i / n;
+                    const float xv = x[tt*x_s1 + rr];
+                    const float mv = m[tt*m_s1 + rr];
+                    const float kept  = xv - sycl::tanh(f[tt*f_s1 + rr])*xv;
+                    const float added = sycl::tanh(g[tt*g_s1 + rr])*mv;
+                    dst[i] = kept + added;
+                }
+            }
         });
 }
 
@@ -975,6 +1065,10 @@ void ggml_sycl_inkling2_fused(ggml_backend_sycl_context & ctx, const ggml_sycl_i
             float       * ed = (float *) cell->data;
 
             const int d_per_head = dyn ? nch / (int) dyn->ne[1] : 1;
+            GGML_ASSERT(nch % 4 == 0);
+            if (dyn) {
+                GGML_ASSERT(d_per_head % 4 == 0);
+            }
             const int64_t dyn_s1 = dyn ? dyn->nb[1]/sizeof(float) : 0;
             const int64_t dyn_s2 = dyn ? dyn->nb[2]/sizeof(float) : 0;
 
