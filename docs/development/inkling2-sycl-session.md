@@ -78,9 +78,12 @@ The improvement table from the audit, with the session status:
 
 - `fg_simt_tile<block_q_t, reordered, BN, WG>`: 128 rows x 32 columns with
   256 threads, A decoded in the tile, B from the packed activation, dot in
-  `half2` with an f32 widen. The B stage loads one `half8` per packed column
-  instead of one half per column. `fg_simt_launch` (grouped, row map) and
-  `fg_simt_launch_plain` (per-matmul, `dst[n*ldd+m]`).
+  `half2`. The dot loads one `half8` of A per 8 K and two `half8` of B per K,
+  and sums 16 K in `half2` before the f32 widen. The A tile is padded to 40
+  halves (`FG_SIMT_A_STRIDE`) so the loads stay 16-byte aligned and the 16
+  rows of a warp spread over 8 SLM banks instead of 2. The B stage loads one
+  `half8` per packed column instead of one half per column. `fg_simt_launch`
+  (grouped, row map) and `fg_simt_launch_plain` (per-matmul, `dst[n*ldd+m]`).
 - `fg_simt_pack_b<BN>`, `fg_simt_pack_b_plain`, `fg_fused_run_simt`.
 - `FG_SIMT_BN=32`, `FG_SIMT_WG=256`, `FG_SIMT_GROUPED_MAX_AVG=16`.
 - `ggml_sycl_build_mmid_schedule` takes the tile width `bn`.
@@ -132,6 +135,20 @@ The grouped route alone is the best pp256 (26.81). The combined config is
 26.43 there and 33.09/35.96 at pp512/1024. Without the width gate the
 grouped route lost about 7% at pp1024 (34.83), which is why the gate exists.
 
+SIMT dot update (vectorized loads, 16-K half2 block), `-r 1`, `-fa off`.
+The machine load varies between sessions; compare against the same-session
+base, not the earlier tables:
+
+| test | base | `FG_SIMT=1` | `MMID_SIMT=1` |
+|---|---:|---:|---:|
+| pp256 | 24.46 | 25.26 | 27.21 |
+| pp512 | 32.52 | 32.58 | 32.52 |
+| pp1024 | 35.16 | 35.71 | (same as base) |
+
+The grouped pp256 route remains the only clear win. Above pp256 the width
+gate declines it, so `MMID_SIMT=1` alone is the library route. PPL with both
+envs is 5.8810, the same as before the dot update.
+
 Down fused, `FG_SIMT=1` + mask 131071: pp512 34.33 vs 34.23, pp1024 37.41
 vs 37.37; neutral.
 
@@ -148,6 +165,10 @@ abort. `-o MUL_MAT` was 149 OK with the pre-existing `q1_0` failures.
 
 - 128x64 tile with 512 threads: 22.33/29.31/31.55 at pp256/512/1024, against
   26.89/33.34/33.88 for the 32-wide tile. The wider tile is not used.
+- SIMT A split (two threads per row decode 16 of the 32 values): exact, the
+  PPL did not move, but slower. Grouped pp256 is 26.05 against 27.21 without
+  it: the half-row decode is latency-bound and the B stage loses its overlap.
+  The split was reverted.
 - Batched oneDNN: implemented, wiring correct (207/207, PPL 5.8758), the
   standalone batched GEMM faster than 16 row calls (N=16 10.10 vs 21.56 ms,
   N=32 7.53 vs 8.53, N=64 11.16 vs 13.05), but the full path 2-3x slower

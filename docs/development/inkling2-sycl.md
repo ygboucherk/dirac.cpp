@@ -72,9 +72,12 @@ SIMT tile that reuses the device schedule, the packed F16 B, the `fg_stage_a`
 A-stage and the dst row map. It is enabled with `GGML_SYCL_MMID_SIMT=1` and is
 off by default.
 
-The dot uses `half2` FMA (two columns per instruction), accumulates 8 K values
-in half2, then widens to F32. It is correct: the 16-token France prefix matches,
-and PPL is `4.5126` versus `4.5033` for the per-expert library GEMM.
+The dot uses `half2` FMA (two columns per instruction). It loads one `half8`
+of A per 8 K and two `half8` of B per K, and sums 16 K in half2 before the
+f32 widen. The A tile is padded to 40 halves so the `half8` loads stay
+16-byte aligned and the 16 rows of a warp spread over 8 SLM banks instead of
+2. It is correct: the 16-token France prefix matches, and PPL is `4.5126`
+versus `4.5033` for the per-expert library GEMM.
 
 It is now close to the library GEMM, measured back to back:
 

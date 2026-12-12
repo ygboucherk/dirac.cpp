@@ -27,6 +27,10 @@ static constexpr int FG_SIMT_BN       = 32;
 static constexpr int FG_SIMT_WG       = 256;
 static constexpr int FG_SIMT_BN_PLAIN = 32;
 static constexpr int FG_SIMT_WG_PLAIN = 256;
+// The A tile is padded to 40 halves: 80 bytes keeps the half8 loads 16-byte
+// aligned, and the 20-bank stride spreads the 16 rows of a warp over 8 banks
+// instead of 2. The B tile needs no padding because its loads are broadcasts.
+static constexpr int FG_SIMT_A_STRIDE = 40;
 
 // The grouped route pays off while an expert holds about one tile. Above an average routed
 // width of 16 the per-matmul tile is faster, so the grouped path declines and the per-expert
@@ -1539,8 +1543,8 @@ static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const voi
 template <typename block_q_t, bool reordered, int BN, int WG>
 static void fg_simt_tile(const block_q_t * __restrict__ x, const sycl::half * __restrict__ packed_b,
                          float * __restrict__ dst, int M, int Npad, int ldd, int K, int b0, int n0, int n1,
-                         sycl::local_accessor<sycl::half, 1> tile_a,
-                         sycl::local_accessor<sycl::half, 1> tile_b,
+                         sycl::local_accessor<sycl::half8, 1> tile_a,
+                         sycl::local_accessor<sycl::half8, 1> tile_b,
                          const sycl::nd_item<2> & item, const ggml_sycl_grouped_gemm_rows & dst_rows) {
     using E = fg_elem<sycl::half>;
     constexpr int ROWS = 128;
@@ -1553,6 +1557,10 @@ static void fg_simt_tile(const block_q_t * __restrict__ x, const sycl::half * __
     const size_t bpr   = K / fg_block_traits<block_q_t>::qk;
     constexpr int KPB  = fg_block_traits<block_q_t>::qk / FG_BK;
 
+    // half8 accessors keep the base 16-byte aligned; the kernel addresses them as halves
+    sycl::half * a_base = reinterpret_cast<sycl::half *>(tile_a.get_multi_ptr<sycl::access::decorated::no>().get());
+    sycl::half * b_base = reinterpret_cast<sycl::half *>(tile_b.get_multi_ptr<sycl::access::decorated::no>().get());
+
     float     acc[16] = {};
     const int r       = tid / NC;
     const int c0      = (tid % NC) * 16;
@@ -1560,7 +1568,7 @@ static void fg_simt_tile(const block_q_t * __restrict__ x, const sycl::half * __
     for (int kb = 0; kb < nstep; ++kb) {
         if (tid < ROWS) {
             const int row = m0 + tid;
-            E::pair * a   = (E::pair *) &tile_a[tid * FG_BK];
+            E::pair * a   = (E::pair *) &a_base[tid * FG_SIMT_A_STRIDE];
             if (row < M) {
                 if constexpr (reordered) {
                     fg_soa<block_q_t>::template stage<E>((const uint8_t *) x, (size_t) M * bpr,
@@ -1583,27 +1591,35 @@ static void fg_simt_tile(const block_q_t * __restrict__ x, const sycl::half * __
                     packed_b + ((size_t) (kbase + kq) * Npad + (size_t) (b0 + c)) * 8);
 #pragma unroll
                 for (int u = 0; u < 8; ++u) {
-                    tile_b[(kq * 8 + u) * BN + c] = v[u];
+                    b_base[(kq * 8 + u) * BN + c] = v[u];
                 }
             }
         }
         sycl::group_barrier(item.get_group());
 
-        // f16 MACs: one half2 covers two columns, 8 K values per block, then widen to f32
-        for (int k0 = 0; k0 < FG_BK; k0 += 8) {
+        // f16 MACs: one half2 covers two columns. A is one half8 per 8 K, B is two
+        // half8 per K, so the loop issues 3 SLM loads per 8 FMAs instead of 9. The
+        // half2 sum spans 16 K before the f32 widen, half as many widen ops as 8 K.
+        for (int k0 = 0; k0 < FG_BK; k0 += 16) {
             sycl::half2 l[8];
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 l[j] = sycl::half2(0.0f, 0.0f);
             }
+            const sycl::half8 a8[2] = {
+                *reinterpret_cast<const sycl::half8 *>(&a_base[r * FG_SIMT_A_STRIDE + k0]),
+                *reinterpret_cast<const sycl::half8 *>(&a_base[r * FG_SIMT_A_STRIDE + k0 + 8]),
+            };
 #pragma unroll
-            for (int k = k0; k < k0 + 8; ++k) {
-                const sycl::half  a  = tile_a[r * FG_BK + k];
+            for (int k = 0; k < 16; ++k) {
+                const sycl::half  a  = a8[k / 8][k % 8];
                 const sycl::half2 a2(a, a);
+                const sycl::half8 b0 = *reinterpret_cast<const sycl::half8 *>(&b_base[(k0 + k) * BN + c0]);
+                const sycl::half8 b1 = *reinterpret_cast<const sycl::half8 *>(&b_base[(k0 + k) * BN + c0 + 8]);
 #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    const sycl::half2 b = *reinterpret_cast<const sycl::half2 *>(&tile_b[k * BN + c0 + 2 * j]);
-                    l[j] = sycl::fma(a2, b, l[j]);
+                for (int j = 0; j < 4; ++j) {
+                    l[j]     = sycl::fma(a2, sycl::half2(b0[2 * j], b0[2 * j + 1]), l[j]);
+                    l[4 + j] = sycl::fma(a2, sycl::half2(b1[2 * j], b1[2 * j + 1]), l[4 + j]);
                 }
             }
 #pragma unroll
@@ -1639,8 +1655,8 @@ static void fg_simt_launch(const char * src0_dd, size_t expert_stride,
                            float * dst, int M, int Npad, int K, int64_t n_tiles, int64_t groups_m,
                            dpct::queue_ptr stream, ggml_sycl_grouped_gemm_rows dst_rows) {
     stream->submit([&](sycl::handler & cgh) {
-        sycl::local_accessor<sycl::half, 1> tile_a(128 * FG_BK, cgh);
-        sycl::local_accessor<sycl::half, 1> tile_b(FG_BK * BN, cgh);
+        sycl::local_accessor<sycl::half8, 1> tile_a(128 * FG_SIMT_A_STRIDE / 8, cgh);
+        sycl::local_accessor<sycl::half8, 1> tile_b(FG_BK * BN / 8, cgh);
         cgh.parallel_for(
             sycl::nd_range<2>(sycl::range<2>(n_tiles, groups_m * WG), sycl::range<2>(1, WG)),
             [=](sycl::nd_item<2> item) {
@@ -1662,8 +1678,8 @@ static void fg_simt_launch_plain(const char * src0_dd, const sycl::half * packed
                                  int M, int N, int Npad, int K, int ldd, int64_t groups_n, int64_t groups_m,
                                  dpct::queue_ptr stream) {
     stream->submit([&](sycl::handler & cgh) {
-        sycl::local_accessor<sycl::half, 1> tile_a(128 * FG_BK, cgh);
-        sycl::local_accessor<sycl::half, 1> tile_b(FG_BK * BN, cgh);
+        sycl::local_accessor<sycl::half8, 1> tile_a(128 * FG_SIMT_A_STRIDE / 8, cgh);
+        sycl::local_accessor<sycl::half8, 1> tile_b(FG_BK * BN / 8, cgh);
         cgh.parallel_for(
             sycl::nd_range<2>(sycl::range<2>(groups_n, groups_m * WG), sycl::range<2>(1, WG)),
             [=](sycl::nd_item<2> item) {
