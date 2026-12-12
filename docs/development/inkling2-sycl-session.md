@@ -1,0 +1,186 @@
+# Inkling 2 SYCL session, 2026-12-11/12
+
+This note records the session that started with the 350 GFLOPS audit and
+ended with the SIMT fused expert GEMM, the vectorized B stage, the N-based
+dispatch, the down fused path, and two negative experiments (wider tile and
+batched oneDNN). The code details are in `inkling2-sycl.md`; the historical
+GEMM audit is in `inkling2-sycl-gemm-audit.md`. This file is the session
+state, the measurements, and the remaining work.
+
+## Start state
+
+- Host: i5-1235U, Iris Xe 80 EU, 7.5 GiB RAM, 8 GB DDR4, no XMX.
+- Model: `Inkling-2-Mini-UD-IQ1_S.gguf`, 7.22 GiB, 26.07 B, 24 layers,
+  loop over 6..17 x3, 128 experts, top-8.
+- Ring: 3 slots, depth 2, 1221.70 MiB `SYCL0_shared`, direct fill.
+- Branch `chasing-teraflops`, base `ba8a6f5b3`.
+- Build `build-sycl`, oneDNN 2026.1, `GGML_SYCL_F16=ON`, `GGML_SYCL_DNNL=on`.
+
+## The 350 GFLOPS audit
+
+The pass is 9.64 TFLOP / 26.8 s = 360 GFLOPS. The GEMMs themselves are
+faster than that; the rest of the gap is the expert path.
+
+oneDNN `jit:gemm` microbenchmark, warm buffers, the backend layouts:
+
+| shape (M x K x N) | ms/GEMM | GFLOPS |
+|---|---:|---:|
+| 2304 x 2304 x 64 | 0.863 | 787 |
+| 2304 x 1152 x 64 | 0.337 | 1009 |
+| 2304 x 2304 x 1024 | 9.506 | 1144 |
+
+Also measured: oneDNN PD creation is 9-15 us in steady state, but the first
+PD for a new N is 25 ms (JIT). Device-to-device memcpy is 42 GB/s, a write
+fill 12 GB/s, shared-to-device 75 GB/s (warm, upper bounds).
+
+The causes, in order:
+
+1. Every expert GEMM materializes the weight as F16 first. The temp is 15.9
+   MB per expert pair; over 6144 pairs per ubatch that is ~98 GB written and
+   ~98 GB read back, ~195 GB round trip. The F16 temp halves the arithmetic
+   intensity from ~64 to ~31 FLOP/byte, so the expert roofline drops from
+   ~1.9 to ~0.9 TFLOPS.
+2. The MoE is 128 narrow GEMMs per MMID, N~64, launched serially. At a 64x64
+   oneDNN tile that is 36 work-groups for 80 EUs; the device is underfilled.
+3. The backend uses a single in-order queue. Dequant, GEMM, dequant, GEMM
+   never overlap, and neither do different experts.
+4. The host reads the router ids back per layer (`ev.wait()`), sorts, and
+   launches 256 expert GEMMs. The measured expert path at pp1024 was 15.3 s,
+   of which 13.3 s was the host waiting and 2.0 s the host launch.
+5. The src1/dst contiguous copies add ~11 GB/ubatch. The glue (relbias,
+   short conv, mix, control, clip/norm) is 39 GB with almost no FLOPs.
+6. oneDNN `jit:gemm` is 1.14 TFLOPS at N=1024, ~40% of the 3 TFLOPS peak; the
+   expert width is ~30%. That is the library ceiling on this iGPU.
+7. The ring fill (14.6 GB/ubatch at 2.4-2.9 GB/s) shares DDR and CPU with the
+   GPU. It is overlapped, not the wall.
+8. The per-expert N is the exact routed count, so oneDNN JITs a new PD per
+   distinct N. `llama-bench` hides this in its warmup; a first completion run
+   pays it.
+
+The improvement table from the audit, with the session status:
+
+| lever | potential | status |
+|---|---:|---|
+| F16 temp per expert (fused dequant) | +0-20% | done (`FG_SIMT`), neutral at pp1024 |
+| 128 narrow GEMMs (one grouped launch) | +5-15% | done (`MMID_SIMT`), small-N win, large-N loss |
+| In-order queue overlap | +5-10% | open |
+| Host ids readback / device schedule | +5-10% | grouped uses it; per-expert still reads |
+| src1/dst contiguous copies | +2-4% | open |
+| oneDNN `jit:gemm` ceiling | +4-8% | open; batched oneDNN failed |
+| Glue traffic | +2-5% | open |
+| N bucketing / PD cache | first-run only | open |
+| oneDNN PD cache | <1% | open |
+| Ring fill | ~0 | not a lever |
+
+## What was implemented
+
+`ggml/src/ggml-sycl/fused-gemm.cpp`:
+
+- `fg_simt_tile<block_q_t, reordered, BN, WG>`: 128 rows x 32 columns with
+  256 threads, A decoded in the tile, B from the packed activation, dot in
+  `half2` with an f32 widen. The B stage loads one `half8` per packed column
+  instead of one half per column. `fg_simt_launch` (grouped, row map) and
+  `fg_simt_launch_plain` (per-matmul, `dst[n*ldd+m]`).
+- `fg_simt_pack_b<BN>`, `fg_simt_pack_b_plain`, `fg_fused_run_simt`.
+- `FG_SIMT_BN=32`, `FG_SIMT_WG=256`, `FG_SIMT_GROUPED_MAX_AVG=16`.
+- `ggml_sycl_build_mmid_schedule` takes the tile width `bn`.
+- `fg_stage_a` for NVFP4 now uses the int8 branch pair order.
+- The type gate allows Q2_0/NVFP4 when `K % 64 == 0`; the gather mask keeps
+  them off by default.
+
+Dispatch:
+
+- `GGML_SYCL_FG_SIMT=1`: per-matmul fused, N > 16 and N <= 128.
+- `GGML_SYCL_MMID_SIMT=1`: grouped fused, only while the average routed
+  width is <= 16, and never for Q2_0.
+- `GGML_SYCL_XMX_GATHER_TYPES=131071`: enables the Q2_0/NVFP4 downs. NVFP4
+  is correct in both paths; Q2_0 is correct in the per-matmul path but wrong
+  in the grouped path, so the grouped path declines it.
+- With both envs, small N uses the grouped route, large N the per-expert
+  per-matmul route. The batched oneDNN env was removed.
+
+## Measurements
+
+README `-r 3`, `-fa off,on`, build `49c9286c2` (the first SIMT commit):
+
+| test | FA off | FA on |
+|---|---:|---:|
+| pp128 | 16.09 | 16.20 |
+| pp256 | 24.97 | 23.93 |
+| pp512 | 33.30 | 30.13 |
+| pp1024 | 35.66 | 32.02 |
+| pp2048 | 31.03 | 27.01 |
+| pp2048 `-ub 2048` | 29.01 | 27.08 |
+
+Vectorized B, `-r 1`, `-fa off` (before the N gate):
+
+| test | library | `FG_SIMT=1` | `MMID_SIMT=1` |
+|---|---:|---:|---:|
+| pp256 | 25.64 | 26.72 | 27.67 |
+| pp512 | 33.77 | 34.42 | 34.22 |
+| pp1024 | 37.48 | 37.65 | 34.83 |
+
+N dispatch, `-r 1`, `-fa off` (after `71b443476`):
+
+| test | library | `FG_SIMT=1` | `MMID_SIMT=1`+`FG_SIMT=1` |
+|---|---:|---:|---:|
+| pp256 | 26.21 | 25.07 | 26.43 |
+| pp512 | 32.77 | 32.91 | 33.09 |
+| pp1024 | 35.97 | 35.89 | 35.96 |
+
+The grouped route alone is the best pp256 (26.81). The combined config is
+26.43 there and 33.09/35.96 at pp512/1024. Without the width gate the
+grouped route lost about 7% at pp1024 (34.83), which is why the gate exists.
+
+Down fused, `FG_SIMT=1` + mask 131071: pp512 34.33 vs 34.23, pp1024 37.41
+vs 37.37; neutral.
+
+PPL: baseline 5.8692; grouped 5.8628; per-matmul 7.7410 against 7.7726 on
+the longer text; down fused 5.8749; NVFP4 grouped 5.8724; Q2_0 grouped
+200058 (wrong, so it is declined).
+
+`test-backend-ops -o MUL_MAT_ID -b SYCL0`: 206/207 with the grouped/per-matmul
+paths (the `q1_0` pre-existing failure), then the pre-existing `f8_e4m3`
+abort. With the batched oneDNN path the same test was 207/207 before the
+abort. `-o MUL_MAT` was 149 OK with the pre-existing `q1_0` failures.
+
+## Negative results
+
+- 128x64 tile with 512 threads: 22.33/29.31/31.55 at pp256/512/1024, against
+  26.89/33.34/33.88 for the 32-wide tile. The wider tile is not used.
+- Batched oneDNN: implemented, wiring correct (207/207, PPL 5.8758), the
+  standalone batched GEMM faster than 16 row calls (N=16 10.10 vs 21.56 ms,
+  N=32 7.53 vs 8.53, N=64 11.16 vs 13.05), but the full path 2-3x slower
+  (batch 16: 9.37/11.94/12.46; batch 8: 11.53/14.56/17.00; library
+  26.21/32.77/35.97). The A temp (170 MB at batch 16), the `Npad` padding and
+  the pack/copy ate the GEMM win. The code was reverted; the env is gone.
+
+## Remaining work
+
+| item | potential | effort |
+|---|---:|---|
+| K-split the per-matmul tile (36 work-groups at N=64, ~45% occupancy) | +5-10% | M-L |
+| Out-of-order queue / second stream (overlap pack/copy and GEMM) | +5-10% | L |
+| Gate/up pack dedup (8x) | +1-2% | M |
+| Write dst through the row map (drop the contiguous copies) | +2-4% | M |
+| Dense wide-N tile / oneDNN tuning | +2-4% | L |
+| Attention and glue fusions | +2-4% | M-L |
+| B-only prefetch / double buffer | +1-3% | M |
+| N bucketing / PD cache | first-run only | S |
+| Make the N dispatch the default (still needs both envs) | +1% at pp512 | S |
+
+The only double-digit candidates are the K-split and the overlap. The
+realistic next target is pp1024 ~40-42 t/s; the 3 TFLOPS peak is not
+reachable without XMX or a better GEMM kernel.
+
+## Caveats
+
+- `-r 1` numbers are noisy on the shared machine. The README table is the
+  `-r 3` reference and was measured at `93865cad3`.
+- Same pp512 FA off has ranged 31.4-33.7 t/s across sessions. The pp1024
+  numbers drift by 1-2 t/s between sessions.
+- The batched oneDNN run and the earlier PPL work triggered an OOM in
+  `llama-perplexity -c 64` (n_seq=32 on the 7.5 GiB host). The `-c 256` runs
+  completed.
+- `--no-stream-weights` was never used; the ring and direct fill were active
+  in every run.

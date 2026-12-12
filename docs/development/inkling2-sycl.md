@@ -140,10 +140,16 @@ width gate the grouped route lost about 7% at pp1024 (34.83), which is why
 the gate exists. Both stay behind their env and are not defaults.
 
 A 128x64 tile with 512 threads was measured and is slower
-(22.3/29.3/31.6 t/s), so the tile stays 128x32 with 256 threads. A batched
-oneDNN prototype was also tried and produced wrong output in the backend,
-although the standalone oneDNN batched call was correct; it was reverted and
-needs a separate debug.
+(22.3/29.3/31.6 t/s), so the tile stays 128x32 with 256 threads.
+
+A batched oneDNN prototype was tried and reverted. The wiring was correct
+(MMID test 207/207, PPL 5.8758 against 5.8692) and the standalone batched
+GEMM was faster: for 16 experts, N=16 10.10 vs 21.56 ms, N=32 7.53 vs
+8.53 ms, N=64 11.16 vs 13.05 ms. The full path was still 2-3x slower:
+batch 16 gave 9.37/11.94/12.46 and batch 8 11.53/14.56/17.00 at
+pp256/512/1024, against 26.21/32.77/35.97 for the library route. The A temp,
+the Npad padding and the pack/copy ate the GEMM win. Do not revive it
+without a fused A.
 
 PPL: grouped 5.8628, per-matmul 7.7410 against 7.7726, down-fused per-matmul
 5.8749 against 5.8692. The NVFP4 `fg_stage_a` pair order was corrected to
