@@ -89,10 +89,13 @@ IQ2_XXS, IQ2_XS, IQ2_S); the Q2_0 and NVFP4 downs stay on the library GEMM.
 `GGML_SYCL_FG_HALF_DECODE=1` selects the half2 A-decode arithmetic; it is off
 by default because it moves the PPL to 5.9432 against 5.8986 for f32.
 
-The glue kernels (relbias, mix, ctrl_tail, short conv), the expert pack and
-the MMID row copies are vectorized. In one session the fused route is ahead
-of the library at pp512 (34.7 vs 34.2) and the grouped pp256 is 28.3. The
-softmax float4 is not used: it fails the backend test.
+The glue kernels (relbias, mix, ctrl_tail, short conv), the expert pack, the
+MMID row copies, the softmax, the elementwise add/mul, the L2 clip, the
+concat and the unary-mul gate are vectorized. In one session the fused route
+is ahead of the library at pp512 (34.7 vs 34.2) and the grouped pp256 is 28.3.
+The softmax float4 passes `test-backend-ops -o SOFT_MAX` (214/214); it needs
+the per-token sink fix and the CPU single-element sink branch. The
+`ADD + SOFT_MAX` attention-bias and `MUL + L2_CLIP` chains are folded.
 
 Measured at `ba8a6f5b3` plus the SIMT changes, `-r 3 -fa off,on`, same host
 and ring as the default table above:

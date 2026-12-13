@@ -3,11 +3,12 @@
 This note records the session that started with the 350 GFLOPS audit and
 ended with the SIMT fused expert GEMM, the vectorized B stage, the N-based
 dispatch, the down fused path, the vectorized dot/glue/pack/SiTU kernels, the
-env-gated half2 A decode, a softmax attempt that failed the backend test, and
-the fusion audit (the GLU is already fused, the CTRL_NORM matcher is dead,
-the down + weighted sum is open). The code details are in `inkling2-sycl.md`;
-the historical GEMM audit is in `inkling2-sycl-gemm-audit.md`. This file is
-the session state, the measurements, and the remaining work.
+env-gated half2 A decode, the remaining elementwise/softmax vectorization,
+the attention-bias and L2-clip folds, and the fusion audit (the GLU is
+already fused, the CTRL_NORM matcher is dead, the down + weighted sum is
+open). The code details are in `inkling2-sycl.md`; the historical GEMM audit
+is in `inkling2-sycl-gemm-audit.md`. This file is the session state, the
+measurements, and the remaining work.
 
 ## Start state
 
@@ -17,7 +18,7 @@ the session state, the measurements, and the remaining work.
 - Ring: 3 slots, depth 2, 1221.70 MiB `SYCL0_shared`, direct fill.
 - Branch `chasing-teraflops`, base `ba8a6f5b3`.
 - Commits: `49c9286c2`, `7812c380b`, `71b443476`, `f7e2fcbda`,
-  `dec301eba`, `f60000c50`, `f62e40cab`, `5669e96fc`; the docs
+  `dec301eba`, `f60000c50`, `f62e40cab`, `5669e96fc`, `40934b1cf`; the docs
   `c3de699e2`.
 - Build `build-sycl`, oneDNN 2026.1, `GGML_SYCL_F16=ON`, `GGML_SYCL_DNNL=on`.
 
@@ -94,8 +95,10 @@ The improvement table from the audit, with the session status:
   CTRL_TAIL's four hidden elements, and the short CONV's four channels
   (`f60000c50`). The expert pack reads two float4 and writes one half8, the
   MMID src1/dst row copies are float4, and the SiTU flat kernel is float4
-  (`f62e40cab`). The softmax float4 was tried and reverted; see the negative
-  results.
+  (`f62e40cab`). The softmax is float4 with a per-row sink read (the same
+  shape branches as the CPU) and the ADD+SOFT_MAX and MUL+L2_CLIP folds; the
+  binbcast, L2 clip, concat and unary-mul kernels are also float4. The CPU
+  one-element sink branch was fixed (`ne[0] == 1 && ne[2] > 1`).
 - The IQ A decode has a half2 path behind `GGML_SYCL_FG_HALF_DECODE=1`; the
   default is f32. It computes the dequant scale product and FMA in half2 and
   rounds twice: PPL 5.9432 against 5.8986. The latest same-session pair shows
@@ -196,10 +199,24 @@ default: PPL 5.9432 against 5.8986, and the same-session speed is inside noise
 (`FG_SIMT` pp512 35.93 vs 35.55; grouped pp256 29.07 vs 29.02). The backend
 test is 206/207 for both.
 
-The softmax float4 is a negative: pp256/512/1024 25.67/34.14/38.42 and PPL
-5.9213, but `test-backend-ops -o SOFT_MAX` was 137 OK / 79 FAIL, all the
-`sinks=1` cases (0.0014-0.0050 vs 1e-6). The block/lane sum order and the sink
-term break the test, so it was reverted.
+The second vectorization pass (binbcast, L2 clip, concat, unary-mul,
+softmax) was validated with `test-backend-ops`; the speed was not
+re-measured. The softmax float4 uses four columns per work item, scalar mask
+loads and a float4 dst store; the sink is read once per row. `SOFT_MAX` is
+214/214. The 44 `sinks=1` failures were the CPU's one-element sink branch
+reading out of bounds; it is now `ne[0] == 1 && ne[2] > 1`. The SYCL sink
+reads `[n_head, n_tokens]` per (head, token), matching the CPU; a standalone
+2-D sink case matches to 2.2e-8 (5.9e-3 before). The sub-tests:
+`MUL` 143/143, `SUB` 142/142, `DIV` 142/142, `REPEAT` 18/18, `L2_CLIP` 4/4,
+`CONCAT` 236/236, `ADD` 155 OK then the pre-existing `f8_e4m3` abort.
+
+PPL with `prompt2.txt`, `-c 256`, `-b 2048`, `-ngl 99`, `--stream-weights`,
+`-t 10`, the same 3 chunks: `fd9ff08b5` 5.8844, `40934b1cf` 5.8874
+(+0.0030). The sink fix is small in practice. The model answers
+`What is the capital of France?` with `The capital of France is Paris.` when
+given the raw template prompt with `<|message_model|>` via
+`llama-completion -no-cnv`; `llama-cli`'s chat path renders the prompt
+without `<|message_model|>` and the model ends the turn immediately.
 
 The CPU0 400 MHz cap affected the earlier runs: `cpu0` had
 `scaling_max_freq=400000` while `cpu1-3` were 4.4 GHz and the E-cores 3.3 GHz.
@@ -222,11 +239,6 @@ the code.
   (batch 16: 9.37/11.94/12.46; batch 8: 11.53/14.56/17.00; library
   26.21/32.77/35.97). The A temp (170 MB at batch 16), the `Npad` padding and
   the pack/copy ate the GEMM win. The code was reverted; the env is gone.
-- Softmax float4: pp1024 38.42 against about 35.5 scalar, PPL 5.9213, but
-  `test-backend-ops -o SOFT_MAX` was 137 OK / 79 FAIL, all the `sinks=1`
-  cases (0.0014-0.0050 vs 1e-6). The block/lane sum order and the sink term
-  break the test, so the kernel was reverted. A second attempt must keep the
-  scalar sum order (or fold the sink) and pass the test.
 
 ## Fusion audit
 
@@ -244,23 +256,24 @@ the code.
   rms_norm(message))` + add), so the `RMS_NORM RMS_NORM CONCAT` chain does
   not exist. The split avoids the concat copy on purpose.
 - Other unfused chains: relbias+softmax and QK+relbias+softmax (the `-fa on`
-  path is the full fusion, but slower here), router+topk, the attn gate,
-  residual+RMS norm, RMS norm+matmul, the qk_clip/rel_clip/log_scale,
-  `get_rows`+embedding, and `CONT`+softmax.
+  path is the full fusion, but slower here), router+topk, norm+add,
+  norm+matmul, `get_rows`+embedding, and `CONT`+softmax. The attention bias
+  add is folded into the softmax (`ADD + SOFT_MAX`) and the clip scale mul
+  into the L2 clip (`MUL + L2_CLIP`); the attention gate is vectorized, not
+  fused.
 
 ## Remaining work
 
 | item | potential | effort |
 |---|---:|---|
-| Softmax float4 with the scalar sum order (must pass `SOFT_MAX`) | +7% at pp1024 | M |
 | K-split the per-matmul tile (36 work-groups at N=64, ~45% occupancy) | +5-10% | M-L |
 | Out-of-order queue / second stream (overlap pack/copy and GEMM) | +5-10% | L |
 | Down MMID + weighted sum (`MUL`/views/adds, the 1.8 GB expert-major output) | +2% | M |
 | Write dst through the row map (drop the contiguous copies) | +2-4% | M |
 | Gate/up pack dedup (8x) or the down GLU into the B pack | +1-2% | M |
 | Dense wide-N tile / oneDNN tuning | +2-4% | L |
-| Attention/glue fusion audit: relbias+softmax/QK, router+topk, attn gate, norm+add, clips | +2-4% | M-L |
-| Elementwise add/scale/mul, `get_rows`, strided `cpy` | +1-2% | M |
+| Attention/glue fusion audit: relbias+softmax/QK, router+topk, norm+add | +2-4% | M-L |
+| `get_rows`, strided `cpy`, `set_rows` | +1-2% | M |
 | B-only prefetch / double buffer | +1-3% | M |
 | N bucketing / PD cache | first-run only | S |
 | Make the N dispatch the default (still needs both envs) | +1% at pp512 | S |
@@ -281,9 +294,10 @@ reachable without XMX or a better GEMM kernel.
   fine. Restoring `policy0/scaling_max_freq` to 4400000 returned pp512 to the
   32-35 range. Check `cpu0` before trusting a slow run.
 - The PPL is model-sensitive: default 5.8692; glue 5.8948; f32 fused 5.8986;
-  half2 decode 5.9432; softmax 5.9213. The differences are sum-order or
-  dequant rounding, not kernel bugs. The half2 and softmax are opt-in or
-  reverted.
+  half2 decode 5.9432. The controlled pair for the sink fix + float4 + folds
+  is 5.8844 -> 5.8874 on `prompt2.txt` (`-c 256`); the sink fix is a small
+  correction in practice. The differences are sum-order or dequant rounding,
+  not kernel bugs. The half2 decode stays opt-in.
 - The GLU is already fused through `ggml_situ_split_q8_0`; the down consumes
   Q8_0. The `CTRL_NORM` matcher is dead: `control()` splits the down
   projection instead of the `RMS_NORM RMS_NORM CONCAT`. The down + weighted

@@ -98,9 +98,16 @@ projection (`build_lora_mm(down_cur, cur_norm)` + `build_lora_mm(down_msg,
 rms_norm(msg))` + `add`), so the `RMS_NORM RMS_NORM CONCAT` chain does not
 exist. The split avoids the concat copy; the matcher cannot fire.
 
+The softmax is float4 now: four columns per work item, scalar mask loads and
+a float4 dst store, with the sink read once per row. The attention bias add
+is folded into it (`ADD + SOFT_MAX`), which removes the `kq + kq_b` pass over
+the score tensor; the clip scale mul is folded into the L2 clip
+(`MUL + L2_CLIP`), which removes the separate mul pass. The SYCL sink reads
+`[n_head, n_tokens]` per (head, token), matching the CPU; the CPU one-element
+sink branch was fixed.
+
 Other unfused chains: relbias+softmax and QK+relbias+softmax (the `-fa on`
-path is the full fusion, but slower here), router+topk, the attn gate
-(matmul+sigmoid+mul), residual+RMS norm, RMS norm+matmul, the
-qk_clip/rel_clip/log_scale, `get_rows`+embedding, and `CONT`+softmax. The
-existing fusions are MIX, RELBIAS, CONV, CTRL_TAIL, the dense GLU,
-`add_unary_mul`, the RMS scale/mul variants, the MMID GEMM and the FA path.
+path is the full fusion, but slower here), router+topk, norm+add, norm+matmul,
+`get_rows`+embedding, and `CONT`+softmax. The existing fusions are MIX,
+RELBIAS, CONV, CTRL_TAIL, the dense GLU, `add_unary_mul`, ADD+SOFT_MAX,
+MUL+L2_CLIP, the RMS scale/mul variants, the MMID GEMM and the FA path.
