@@ -19,7 +19,7 @@ measurements, and the remaining work.
 - Branch `chasing-teraflops`, base `ba8a6f5b3`.
 - Commits: `49c9286c2`, `7812c380b`, `71b443476`, `f7e2fcbda`,
   `dec301eba`, `f60000c50`, `f62e40cab`, `5669e96fc`, `40934b1cf`; the docs
-  `c3de699e2`.
+  `c3de699e2`, `730ce1c9a`, `e11ae151d`.
 - Build `build-sycl`, oneDNN 2026.1, `GGML_SYCL_F16=ON`, `GGML_SYCL_DNNL=on`.
 
 ## The 350 GFLOPS audit
@@ -205,7 +205,9 @@ softmax) was validated with `test-backend-ops` and re-benchmarked at
 16.0/25.4/34.5/38.4/32.4, on 15.3/23.5/31.5/34.2/29.8; pp2048 `-ub 2048`
 30.6/29.6. The pp512-1024 are within or above the old table; the pp2048/ub
 rows are lower than the `93865cad3` table (32.4/30.6 against 36.2/36.3) with
-the same memory footprint, so they are session memory/IO variance. The
+the same memory footprint. That is the session thermal/power state, not a
+footprint change: the iGPU starts near 1.2 GHz / 12-13 W and settles around
+1.0 GHz / 8 W under PL1, and the longer rows are the most sustained. The
 softmax float4 uses four columns per work item, scalar mask
 loads and a float4 dst store; the sink is read once per row. `SOFT_MAX` is
 214/214. The 44 `sinks=1` failures were the CPU's one-element sink branch
@@ -293,6 +295,10 @@ reachable without XMX or a better GEMM kernel.
   `-r 3` reference and was measured at `730ce1c9a`.
 - Same pp512 FA off has ranged 31.4-34.5 t/s across sessions. The pp1024
   numbers drift by 1-2 t/s between sessions.
+- The GPU starts near 1.2 GHz / 12-13 W and settles around 1.0 GHz / 8 W at
+  the package PL1. The first rep is a boost sample, the longer pp2048 rows
+  sit at the sustained state, and airflow/fan and the power profile change
+  the sustained clock. Use `-r 3` and compare back to back.
 - The 22-23.5 t/s readings were a CPU0 cap, not the code. `cpu0` had
   `scaling_max_freq=400000`; `cpu1-3` were 4.4 GHz and the E-cores 3.3 GHz.
   `intel_pstate` `max_perf_pct=100` and `platform_profile=performance` were

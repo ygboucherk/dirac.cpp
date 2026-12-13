@@ -79,6 +79,10 @@ reductions in the fusions were speed-neutral.
   `(T + n_conv - 1) * ch`.
 - The NVFP4 F16 route and the shared F16 activation cache remove a few more GB
   (not re-tabulated); the measured speed was neutral within the session noise.
+- The float4 softmax is instruction-only (no traffic change). The
+  `ADD + SOFT_MAX` fold removes the `kq + kq_b` pass over the score tensor and
+  the `MUL + L2_CLIP` fold removes the clip's separate mul pass; the attention
+  core (26.2 GB) and clip/norm (3.9 GB) figures above are not re-tabulated.
 
 ## Fusion audit
 

@@ -4,8 +4,9 @@
 
 Full model (`Inkling-2-Mini-UD-IQ1_S.gguf`, 7.22 GiB, 26.07 B), one
 whole-layer ring (dense + experts), depth 2 (3 slots, 1221.70 MiB
-`SYCL0_shared`), measured at build `730ce1c9a` with the per-head
-flash-attention patch and the 8-row llama-bench output cap, direct fill:
+`SYCL0_shared`), measured at build `730ce1c9a` (code `40934b1cf`) with the
+per-head flash-attention patch and the 8-row llama-bench output cap, direct
+fill:
 
 ```sh
 source /opt/intel/oneapi/setvars.sh
@@ -36,11 +37,14 @@ Flash attention on (`-fa on`):
 | pp2048 -ub 2048 | 29.6 | 3052 MiB | 10445 MiB |
 
 The later Inkling 2 vectorization (softmax, elementwise, L2 clip, concat,
-unary-mul) and the `ADD + SOFT_MAX` / `MUL + L2_CLIP` folds are within the
-session spread at pp512-1024. The pp2048 and pp2048 `-ub 2048` rows are lower
+unary-mul) and the `ADD + SOFT_MAX` / `MUL + L2_CLIP` folds are at or above
+the old table at pp512-1024. The pp2048 and pp2048 `-ub 2048` rows are lower
 than the `93865cad3` table in this session (32.4/30.6 against 36.2/36.3) with
-the same memory footprint, so treat them as session memory/IO variance, not a
-footprint change.
+the same memory footprint. That is the session thermal/power state, not a
+footprint change: the iGPU starts near 1.2 GHz / 12-13 W and settles around
+1.0 GHz / 8 W once the package reaches PL1. A first run is a boost sample, a
+`-r 3` run mixes boost and sustained, and the longer pp2048 rows are the most
+sustained.
 
 `-fa auto` is the default and now enables FA for this model. The model folds
 its relative-position bias into a per-head F16 mask, which the SYCL TILE and
@@ -68,7 +72,9 @@ of RAM, so the model stays mmap-backed and the runs remain sensitive to memory
 pressure. Repeat runs spread by about ±0.5 t/s; pp128 is the noisiest (±0.7 in
 this set) and pp256 spreads by about ±0.3.
 Across sessions the same pp512 FA off test has ranged 31.4-34.5 t/s, so
-compare configurations back to back.
+compare configurations back to back. The first rep of a run is a boost sample;
+airflow/fan and the package power limit set the sustained clock, so prefer
+`-r 3` and compare at the same thermal state.
 
 The fill now reads the model file with `O_DIRECT` instead of copying from the
 mmap, which keeps the ring out of the page cache and avoids the reclaim and
@@ -96,8 +102,8 @@ The glue kernels (relbias, mix, ctrl_tail, short conv), the expert pack, the
 MMID row copies, the softmax, the elementwise add/mul, the L2 clip, the
 concat and the unary-mul gate are vectorized. In one session the fused route
 is ahead of the library at pp512 (34.7 vs 34.2) and the grouped pp256 is 28.3.
-The softmax float4 passes `test-backend-ops -o SOFT_MAX` (214/214); it needs
-the per-token sink fix and the CPU single-element sink branch. The
+The softmax float4 passes `test-backend-ops -o SOFT_MAX` (214/214); it relies
+on the per-token sink fix and the CPU single-element sink branch. The
 `ADD + SOFT_MAX` attention-bias and `MUL + L2_CLIP` chains are folded.
 
 Measured at `ba8a6f5b3` plus the SIMT changes, `-r 3 -fa off,on`, same host

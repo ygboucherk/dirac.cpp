@@ -187,7 +187,8 @@ The `binbcast` add/mul/sub/div run `float4` when the innermost dim is
 contiguous and src1 is either a contiguous vector or one scalar. The L2 clip
 reads the per-head scale during the norm, and the separate mul is folded into
 it. The concat dim1 copy is `float4`; the unary-mul gate is `float4`. The
-`ADD + SOFT_MAX` attention-bias and `MUL + L2_CLIP` chains are fused.
+`ADD + SOFT_MAX` attention-bias and `MUL + L2_CLIP` chains are fused. The
+current pp reference is the README head table at `730ce1c9a`.
 
 The fusion audit: the GLU is already fused through
 `ggml_situ_split_q8_0` (the down consumes Q8_0), so the remaining GLU-into-down
