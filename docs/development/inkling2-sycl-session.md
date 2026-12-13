@@ -19,7 +19,7 @@ measurements, and the remaining work.
 - Branch `chasing-teraflops`, base `ba8a6f5b3`.
 - Commits: `49c9286c2`, `7812c380b`, `71b443476`, `f7e2fcbda`,
   `dec301eba`, `f60000c50`, `f62e40cab`, `5669e96fc`, `40934b1cf`; the docs
-  `c3de699e2`, `730ce1c9a`, `e11ae151d`.
+  `c3de699e2`, `730ce1c9a`, `e11ae151d`, `4437e788a`.
 - Build `build-sycl`, oneDNN 2026.1, `GGML_SYCL_F16=ON`, `GGML_SYCL_DNNL=on`.
 
 ## The 350 GFLOPS audit
@@ -203,15 +203,19 @@ The second vectorization pass (binbcast, L2 clip, concat, unary-mul,
 softmax) was validated with `test-backend-ops` and re-benchmarked at
 `730ce1c9a` (`-r 3`, `-fa off,on`, full ring): pp128/256/512/1024/2048 off
 16.0/25.4/34.5/38.4/32.4, on 15.3/23.5/31.5/34.2/29.8; pp2048 `-ub 2048`
-30.6/29.6. The pp512-1024 are within or above the old table; the pp2048/ub
-rows are lower than the `93865cad3` table (32.4/30.6 against 36.2/36.3) with
-the same memory footprint. That is the session thermal/power state, not a
-footprint change: the iGPU starts near 1.2 GHz / 12-13 W and settles around
-1.0 GHz / 8 W under PL1, and the longer rows are the most sustained. The
+30.6/29.6. The pp512-1024 are within or above the old table; the `-fa off`
+pp2048/ub rows are lower than the `93865cad3` table (32.4/30.6 against
+36.2/36.3) with the same memory footprint, while the `-fa on` pp2048 is
+slightly higher (29.8 against 29.1). This is consistent with the session
+thermal/power state, not a footprint change: the iGPU starts near 1.2 GHz /
+12-13 W and settles around 1.0 GHz / 8 W under PL1, and the longer rows are
+the most sustained. The
 softmax float4 uses four columns per work item, scalar mask
 loads and a float4 dst store; the sink is read once per row. `SOFT_MAX` is
-214/214. The 44 `sinks=1` failures were the CPU's one-element sink branch
-reading out of bounds; it is now `ne[0] == 1 && ne[2] > 1`. The SYCL sink
+214/214. The scalar baseline had 44 `sinks=1` failures (the CPU's
+one-element sink branch reading out of bounds; it is now
+`ne[0] == 1 && ne[2] > 1`); the earlier float4 had 79, the rest its own
+sink/sum handling. The SYCL sink
 reads `[n_head, n_tokens]` per (head, token), matching the CPU; a standalone
 2-D sink case matches to 2.2e-8 (5.9e-3 before). The sub-tests:
 `MUL` 143/143, `SUB` 142/142, `DIV` 142/142, `REPEAT` 18/18, `L2_CLIP` 4/4,
@@ -221,9 +225,16 @@ PPL with `prompt2.txt`, `-c 256`, `-b 2048`, `-ngl 99`, `--stream-weights`,
 `-t 10`, the same 3 chunks: `fd9ff08b5` 5.8844, `40934b1cf` 5.8874
 (+0.0030). The sink fix is small in practice. The model answers
 `What is the capital of France?` with `The capital of France is Paris.` when
-given the raw template prompt with `<|message_model|>` via
-`llama-completion -no-cnv`; `llama-cli`'s chat path renders the prompt
-without `<|message_model|>` and the model ends the turn immediately.
+given the raw template prompt via `llama-completion -no-cnv`:
+
+```text
+<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the capital of France?<|end_message|><|message_model|><|content_text|>
+```
+
+`llama-cli`'s chat path renders the prompt without `<|message_model|>` and the
+model ends the turn immediately. `llama-cli` does show reasoning when the
+model emits it (`[Start thinking]` / `[End thinking]`, `reasoning_content`);
+these runs emitted none.
 
 The CPU0 400 MHz cap affected the earlier runs: `cpu0` had
 `scaling_max_freq=400000` while `cpu1-3` were 4.4 GHz and the E-cores 3.3 GHz.
@@ -252,7 +263,9 @@ the code.
 - The GLU is already fused: `build_moe_ffn` uses `ggml_situ_split_q8_0`
   (default `GGML_SITU_Q8_0=1`) and the down consumes Q8_0. The F32 GLU pass
   is gone. The remaining GLU-into-down would read the gate/up F32 in the down
-  B pack and save about 2 GB.
+  B pack and save about 2 GB. The `ggml_situ_split_q8_0` op writes a full
+  F32 `tmp` and reads it back before the quantize (about 1 GB per pp1024
+  pass); a fused SiTU+Q8_0 block write would remove it.
 - The down + weighted sum is open. The chain is
   `MUL_MAT_ID down -> MUL(weights) -> VIEW_2D x K -> ADD`, not `SUM_ROWS`.
   The expert-major down output is about 1.8 GB; `mmid_host_run::finish` can
@@ -267,7 +280,10 @@ the code.
   norm+matmul, `get_rows`+embedding, and `CONT`+softmax. The attention bias
   add is folded into the softmax (`ADD + SOFT_MAX`) and the clip scale mul
   into the L2 clip (`MUL + L2_CLIP`); the attention gate is vectorized, not
-  fused.
+  fused. The SYCL topk-moe kernel exists, but the matcher expects
+  `SIGMOID -> RESHAPE -> ARGSORT -> VIEW -> GET_ROWS` and the graph emits
+  `SIGMOID -> ARGSORT -> VIEW -> RESHAPE -> GET_ROWS`, so the fused router
+  never fires.
 
 ## Remaining work
 
@@ -284,6 +300,13 @@ the code.
 | B-only prefetch / double buffer | +1-3% | M |
 | N bucketing / PD cache | first-run only | S |
 | Make the N dispatch the default (still needs both envs) | +1% at pp512 | S |
+
+The audit leaves these scalar on purpose: the plain unary ops
+(sigmoid/log/clamp), `scale_f32`, `k_sum_rows_f32`, the conv state kernel
+(`n_conv-1 = 3` tokens per conv), and the RELBIAS `col` broadcast
+(L1-served); `CTRL_NORM` is dead. `get_rows` copies one element per thread
+for F32/BF16/F16 (a `float4` row copy would help) and two values per thread
+for the quantized types; the Inkling embedding and output volumes are small.
 
 The only double-digit candidates are the K-split and the overlap. The
 realistic next target is pp1024 ~40-42 t/s; the 3 TFLOPS peak is not

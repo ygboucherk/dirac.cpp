@@ -178,10 +178,11 @@ The softmax `float4` is in. Four columns per work item, `float4` loads for
 mask needs no alignment. The sink is read once per row with the same shape
 branches as the CPU (`[1, n_head, n_tokens]`, `[n_head, n_tokens]`,
 `[n_head]`) and added to the sum once after the block reduction. The earlier
-attempt failed the `sinks=1` cases because the CPU reference read a
-one-element sink out of bounds; the CPU condition is now
-`ne[0] == 1 && ne[2] > 1` and the SYCL sink matches it. `test-backend-ops -o
-SOFT_MAX` is 214/214.
+float4 had 79 `sinks=1` failures: 44 were the same one-element-sink CPU bug
+that failed the scalar, and the rest were that kernel's own sink/sum
+handling. The new kernel reads the sink once per row and adds it once after
+the block reduction; the CPU condition is now `ne[0] == 1 && ne[2] > 1` and
+the SYCL sink matches it. `test-backend-ops -o SOFT_MAX` is 214/214.
 
 The `binbcast` add/mul/sub/div run `float4` when the innermost dim is
 contiguous and src1 is either a contiguous vector or one scalar. The L2 clip
@@ -192,7 +193,10 @@ current pp reference is the README head table at `730ce1c9a`.
 
 The fusion audit: the GLU is already fused through
 `ggml_situ_split_q8_0` (the down consumes Q8_0), so the remaining GLU-into-down
-would read the gate/up F32 in the down B pack and save about 2 GB. The down +
+would read the gate/up F32 in the down B pack and save about 2 GB.
+`ggml_situ_split_q8_0` itself writes a full F32 `tmp` and reads it back before
+the quantize; the audit estimated about 1 GB per pp1024 pass. A fused
+SiTU+Q8_0 block write would remove that temp. The down +
 weighted sum is open: the chain is
 `MUL_MAT_ID -> MUL(weights) -> VIEW_2D x K -> ADD`, not `SUM_ROWS`; the
 expert-major output is about 1.8 GB and `mmid_host_run::finish` could apply
@@ -201,8 +205,16 @@ the weights and accumulate into the final `[n_embd, n_tokens]`. The
 (no `RMS_NORM RMS_NORM CONCAT`). The attention bias add is folded into the
 softmax (`ADD + SOFT_MAX`), and the clip's scale mul into the L2 clip
 (`MUL + L2_CLIP`). The relbias+softmax/QK is the `-fa on` path (the full
-fusion, slower here). Router+topk, norm+add, norm+matmul, `get_rows` and the
+fusion, slower here). The SYCL topk-moe kernel exists, but the matcher
+expects `SIGMOID -> RESHAPE -> ARGSORT -> VIEW -> GET_ROWS` while the graph
+emits `SIGMOID -> ARGSORT -> VIEW -> RESHAPE -> GET_ROWS`, so the fused
+router never fires. Router+topk, norm+add, norm+matmul, `get_rows` and the
 strided `cpy` are the other unfused chains.
+
+The audit deliberately leaves these scalar: the plain unary ops
+(sigmoid/log/clamp), `scale_f32`, `k_sum_rows_f32`, the conv state kernel
+(only `n_conv-1 = 3` tokens per conv), and the RELBIAS `col` broadcast
+(L1-served). `CTRL_NORM` is dead.
 
 ## Why the F16 build was slower pre-ring
 

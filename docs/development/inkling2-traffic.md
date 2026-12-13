@@ -89,7 +89,10 @@ reductions in the fusions were speed-neutral.
 The GLU is already fused. `build_moe_ffn` uses `ggml_situ_split_q8_0` (SiTU
 and Q8_0 in one op) by default, and the down consumes Q8_0, so the F32 GLU
 pass is gone. The remaining GLU-into-down would read the gate/up F32 in the
-down B pack and apply SiTU there, saving about 2 GB.
+down B pack and apply SiTU there, saving about 2 GB. The SiTU+Q8_0 op itself
+writes a full F32 `tmp` and reads it back before the quantize; the audit
+estimated about 1 GB per pp1024 pass. A fused block write would remove the
+temp.
 
 The down + weighted sum is not fused. The chain is
 `MUL_MAT_ID down -> MUL(weights) -> VIEW_2D x K -> ADD`, not `SUM_ROWS`. The
@@ -115,3 +118,5 @@ path is the full fusion, but slower here), router+topk, norm+add, norm+matmul,
 `get_rows`+embedding, and `CONT`+softmax. The existing fusions are MIX,
 RELBIAS, CONV, CTRL_TAIL, the dense GLU, `add_unary_mul`, ADD+SOFT_MAX,
 MUL+L2_CLIP, the RMS scale/mul variants, the MMID GEMM and the FA path.
+The SYCL topk-moe fusion exists but never fires: the matcher expects
+`RESHAPE` before `ARGSORT`, while the graph emits the reshape after it.

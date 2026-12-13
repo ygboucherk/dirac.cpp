@@ -238,10 +238,11 @@ pass is fill-bound. On build `0ef509447` the two are within noise (35.7 vs
 produced coherent text.
 
 These are pre-FA numbers. The current table is the README head table at
-`730ce1c9a` (code `40934b1cf`): pp512 34.5, pp1024 38.4, pp2048 32.4, and
-`pp2048 -ub 2048` 30.6 t/s. The +3% for `-ub 2048` does not reproduce there;
-the longer row is the most sensitive to the GPU boost/PL1 state (near
-1.2 GHz / 12-13 W at the start, ~1.0 GHz / 8 W sustained).
+`730ce1c9a` (code `40934b1cf`); `-fa off` pp512 34.5, pp1024 38.4, pp2048
+32.4, `pp2048 -ub 2048` 30.6, and `-fa on` 31.5/34.2/29.8/29.6 t/s. The
+`+3%` for `-ub 2048` does not reproduce there; the longer row is the most
+sensitive to the GPU boost/PL1 state (near 1.2 GHz / 12-13 W at the start,
+~1.0 GHz / 8 W sustained).
 
 ## Output reserve (`n_outputs_max`)
 

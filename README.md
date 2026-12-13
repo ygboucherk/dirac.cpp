@@ -38,13 +38,14 @@ Flash attention on (`-fa on`):
 
 The later Inkling 2 vectorization (softmax, elementwise, L2 clip, concat,
 unary-mul) and the `ADD + SOFT_MAX` / `MUL + L2_CLIP` folds are at or above
-the old table at pp512-1024. The pp2048 and pp2048 `-ub 2048` rows are lower
-than the `93865cad3` table in this session (32.4/30.6 against 36.2/36.3) with
-the same memory footprint. That is the session thermal/power state, not a
-footprint change: the iGPU starts near 1.2 GHz / 12-13 W and settles around
-1.0 GHz / 8 W once the package reaches PL1. A first run is a boost sample, a
-`-r 3` run mixes boost and sustained, and the longer pp2048 rows are the most
-sustained.
+the old table at pp512-1024. The `-fa off` pp2048 and pp2048 `-ub 2048` rows
+are lower than the `93865cad3` table in this session (32.4/30.6 against
+36.2/36.3) with the same memory footprint; the `-fa on` pp2048 is slightly
+higher (29.8 against 29.1). This is consistent with the session thermal/power
+state, not a footprint change: the iGPU starts near 1.2 GHz / 12-13 W and
+settles around 1.0 GHz / 8 W once the package reaches PL1. A first run is a
+boost sample, a `-r 3` run mixes boost and sustained, and the longer pp2048
+rows are the most sustained.
 
 `-fa auto` is the default and now enables FA for this model. The model folds
 its relative-position bias into a per-head F16 mask, which the SYCL TILE and
@@ -52,7 +53,8 @@ VEC kernels now support. FA drops the materialized score matrix, so it saves
 memory, but on this iGPU the single-sequence prefill is slower than the oneDNN
 GEMM attention: -5% at pp128, -7% at pp256, -9% at pp512, -11% at pp1024,
 -8% at pp2048 and -3% at pp2048 `-ub 2048`. Use `-fa off` for prefill speed
-and `-fa on` when memory is tight.
+and `-fa on` when memory is tight. The FA percentages compare on/off within
+this session; the `93865cad3` row comparison above is a different session.
 
 Measured on a Debian 13 laptop with an Intel Core i5-1235U (Iris Xe, 80 EU) and
 8 GB of DDR4, with `platform_profile=performance` (`powerprofilesctl get` =
@@ -100,14 +102,16 @@ by default because it moves the PPL to 5.9432 against 5.8986 for f32.
 
 The glue kernels (relbias, mix, ctrl_tail, short conv), the expert pack, the
 MMID row copies, the softmax, the elementwise add/mul, the L2 clip, the
-concat and the unary-mul gate are vectorized. In one session the fused route
-is ahead of the library at pp512 (34.7 vs 34.2) and the grouped pp256 is 28.3.
-The softmax float4 passes `test-backend-ops -o SOFT_MAX` (214/214); it relies
-on the per-token sink fix and the CPU single-element sink branch. The
-`ADD + SOFT_MAX` attention-bias and `MUL + L2_CLIP` chains are folded.
+concat and the unary-mul gate are vectorized. In one session the opt-in
+`FG_SIMT` route is ahead of the library at pp512 (34.7 vs 34.2) and the
+grouped pp256 is 28.3; the head table above is the default route.
+The softmax float4 passes `test-backend-ops -o SOFT_MAX` (214/214) with the
+per-token sink fix; the CPU one-element sink branch was fixed so the backend
+test passes too. The `ADD + SOFT_MAX` attention-bias and `MUL + L2_CLIP`
+chains are folded.
 
 Measured at `ba8a6f5b3` plus the SIMT changes, `-r 3 -fa off,on`, same host
-and ring as the default table above:
+and ring as the head table above:
 
 Flash attention off (`-fa off`):
 
@@ -136,12 +140,13 @@ The grouped route is now used only while the average expert width is at most
 column above is the pre-gate measurement, so its pp1024 row is no longer the
 selected route.
 
-The route is neutral against the default table above, not a speed win. The
+The route is neutral against the head table, not a speed win. The
 same-session `-r 1` A/B is a wash (pp256 25.81 vs 26.31, pp512 33.80 vs
-34.07, pp1024 37.06 vs 37.05). The `-r 3` rows here are lower at pp1024 and
-pp2048 than the default table because this session is slower; the default
-path measured 36.32 and 30.85 in the earlier full-table session. The win is
-memory traffic: no F16 weight temp for the covered experts. The Q2_0/NVFP4
+34.07, pp1024 37.06 vs 37.05). The `-r 3` rows here are lower than the head
+table at pp1024 and pp2048 (35.66/31.03 against 38.4/32.4); the session is
+slower, and an earlier full-table session measured the default path at
+36.32/30.85, also below the head table's 38.4/32.4. The win is memory
+traffic: no F16 weight temp for the covered experts. The Q2_0/NVFP4
 downs are opt-in through `GGML_SYCL_XMX_GATHER_TYPES` (bits 15/16): NVFP4 is
 fused in both paths, Q2_0 in the per-matmul path, and the speed is neutral.
 The grouped variant and the per-type details are in
