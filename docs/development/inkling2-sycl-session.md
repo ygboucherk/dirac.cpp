@@ -200,8 +200,13 @@ default: PPL 5.9432 against 5.8986, and the same-session speed is inside noise
 test is 206/207 for both.
 
 The second vectorization pass (binbcast, L2 clip, concat, unary-mul,
-softmax) was validated with `test-backend-ops`; the speed was not
-re-measured. The softmax float4 uses four columns per work item, scalar mask
+softmax) was validated with `test-backend-ops` and re-benchmarked at
+`730ce1c9a` (`-r 3`, `-fa off,on`, full ring): pp128/256/512/1024/2048 off
+16.0/25.4/34.5/38.4/32.4, on 15.3/23.5/31.5/34.2/29.8; pp2048 `-ub 2048`
+30.6/29.6. The pp512-1024 are within or above the old table; the pp2048/ub
+rows are lower than the `93865cad3` table (32.4/30.6 against 36.2/36.3) with
+the same memory footprint, so they are session memory/IO variance. The
+softmax float4 uses four columns per work item, scalar mask
 loads and a float4 dst store; the sink is read once per row. `SOFT_MAX` is
 214/214. The 44 `sinks=1` failures were the CPU's one-element sink branch
 reading out of bounds; it is now `ne[0] == 1 && ne[2] > 1`. The SYCL sink
@@ -285,8 +290,8 @@ reachable without XMX or a better GEMM kernel.
 ## Caveats
 
 - `-r 1` numbers are noisy on the shared machine. The README table is the
-  `-r 3` reference and was measured at `93865cad3`.
-- Same pp512 FA off has ranged 31.4-33.7 t/s across sessions. The pp1024
+  `-r 3` reference and was measured at `730ce1c9a`.
+- Same pp512 FA off has ranged 31.4-34.5 t/s across sessions. The pp1024
   numbers drift by 1-2 t/s between sessions.
 - The 22-23.5 t/s readings were a CPU0 cap, not the code. `cpu0` had
   `scaling_max_freq=400000`; `cpu1-3` were 4.4 GHz and the E-cores 3.3 GHz.

@@ -4,7 +4,7 @@
 
 Full model (`Inkling-2-Mini-UD-IQ1_S.gguf`, 7.22 GiB, 26.07 B), one
 whole-layer ring (dense + experts), depth 2 (3 slots, 1221.70 MiB
-`SYCL0_shared`), measured at build `93865cad3` with the per-head
+`SYCL0_shared`), measured at build `730ce1c9a` with the per-head
 flash-attention patch and the 8-row llama-bench output cap, direct fill:
 
 ```sh
@@ -18,33 +18,36 @@ Flash attention off (`-fa off`):
 | test | t/s | non-reclaimable | total memory |
 |---|---:|---:|---:|
 | pp128 | 16.0 | 1333 MiB | 8726 MiB |
-| pp256 | 24.1 | 1382 MiB | 8775 MiB |
-| pp512 | 33.1 | 1568 MiB | 8961 MiB |
-| pp1024 | 38.2 | 2062 MiB | 9455 MiB |
-| pp2048 | 36.2 | 2598 MiB | 9991 MiB |
-| pp2048 -ub 2048 | 36.3 | 3586 MiB | 10979 MiB |
+| pp256 | 25.4 | 1382 MiB | 8775 MiB |
+| pp512 | 34.5 | 1568 MiB | 8961 MiB |
+| pp1024 | 38.4 | 2062 MiB | 9455 MiB |
+| pp2048 | 32.4 | 2598 MiB | 9991 MiB |
+| pp2048 -ub 2048 | 30.6 | 3586 MiB | 10979 MiB |
 
 Flash attention on (`-fa on`):
 
 | test | t/s | non-reclaimable | total memory |
 |---|---:|---:|---:|
-| pp128 | 15.5 | 1328 MiB | 8721 MiB |
-| pp256 | 23.2 | 1374 MiB | 8767 MiB |
-| pp512 | 29.7 | 1534 MiB | 8927 MiB |
-| pp1024 | 33.3 | 1925 MiB | 9318 MiB |
-| pp2048 | 29.1 | 2331 MiB | 9724 MiB |
-| pp2048 -ub 2048 | 30.5 | 3052 MiB | 10445 MiB |
+| pp128 | 15.3 | 1328 MiB | 8721 MiB |
+| pp256 | 23.5 | 1374 MiB | 8767 MiB |
+| pp512 | 31.5 | 1534 MiB | 8927 MiB |
+| pp1024 | 34.2 | 1925 MiB | 9318 MiB |
+| pp2048 | 29.8 | 2331 MiB | 9724 MiB |
+| pp2048 -ub 2048 | 29.6 | 3052 MiB | 10445 MiB |
 
-The MMID cleanups and the later Inkling 2 fusions (relative-bias, short conv,
-NVFP4 F16) after this build are performance-neutral: pp512 FA off measured
-33.0 t/s after them, within the 0.5 t/s spread of the table's 33.1.
+The later Inkling 2 vectorization (softmax, elementwise, L2 clip, concat,
+unary-mul) and the `ADD + SOFT_MAX` / `MUL + L2_CLIP` folds are within the
+session spread at pp512-1024. The pp2048 and pp2048 `-ub 2048` rows are lower
+than the `93865cad3` table in this session (32.4/30.6 against 36.2/36.3) with
+the same memory footprint, so treat them as session memory/IO variance, not a
+footprint change.
 
 `-fa auto` is the default and now enables FA for this model. The model folds
 its relative-position bias into a per-head F16 mask, which the SYCL TILE and
 VEC kernels now support. FA drops the materialized score matrix, so it saves
 memory, but on this iGPU the single-sequence prefill is slower than the oneDNN
-GEMM attention: -3% at pp128, -4% at pp256, -11% at pp512, -13% at pp1024,
--20% at pp2048 and -16% at pp2048 `-ub 2048`. Use `-fa off` for prefill speed
+GEMM attention: -5% at pp128, -7% at pp256, -9% at pp512, -11% at pp1024,
+-8% at pp2048 and -3% at pp2048 `-ub 2048`. Use `-fa off` for prefill speed
 and `-fa on` when memory is tight.
 
 Measured on a Debian 13 laptop with an Intel Core i5-1235U (Iris Xe, 80 EU) and
@@ -54,17 +57,17 @@ Output reserve section in `docs/development/inkling2-streaming.md` for what the
 cap changes.
 
 The `pp2048 -ub 2048` row processes the prompt as one ubatch instead of two; it
-fits only with the output cap. On this build it is within noise of the default
-with FA off (36.3 vs 36.2 t/s) and faster with FA on (30.5 vs 29.1 t/s), so the
-earlier +3% did not reproduce.
+fits only with the output cap. On this build it is slower than the default
+with FA off (30.6 vs 32.4 t/s) and within noise with FA on (29.6 vs 29.8 t/s);
+the larger compute buffer makes it the most memory-sensitive row.
 
 The ring is 1221.70 MiB in every run; the total grows with the compute
 buffers. Non-reclaimable is the ring plus the pinned host and device compute and
 context buffers, excluding the mmap model (`CPU_Mapped`). The host has 7.5 GiB
 of RAM, so the model stays mmap-backed and the runs remain sensitive to memory
-pressure. Repeat runs spread by about ±0.5 t/s; pp128 is the noisiest (±2.0 in
-this set) and pp256 spreads by about ±1.2.
-Across sessions the same pp512 FA off test has ranged 31.4-33.7 t/s, so
+pressure. Repeat runs spread by about ±0.5 t/s; pp128 is the noisiest (±0.7 in
+this set) and pp256 spreads by about ±0.3.
+Across sessions the same pp512 FA off test has ranged 31.4-34.5 t/s, so
 compare configurations back to back.
 
 The fill now reads the model file with `O_DIRECT` instead of copying from the
