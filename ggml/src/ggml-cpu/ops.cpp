@@ -6151,7 +6151,7 @@ static void ggml_compute_forward_soft_max_f32(
 
                 float sk_val = 0.0f;
                 if (sk) {
-                    if (src2->ne[0] == 1) {
+                    if (src2->ne[0] == 1 && src2->ne[2] > 1) {
                         // [1, n_head, n_tokens]
                         sk_val = *(const float *)((const char *) src2->data + i02*src2->nb[1] + i01*src2->nb[2] + i03*src2->nb[3]);
                     } else if (src2->ne[1] > 1) {

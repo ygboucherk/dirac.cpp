@@ -402,6 +402,27 @@ static void unary_gated_op_generic_kernel(
 // `dst` is contiguous and indexed flat. Math is done in f32, as the CPU and CUDA references do.
 template<typename T, typename F>
 static void unary_mul_flat_kernel(const T * x, const T * g, T * dst, const int64_t k, const sycl::nd_item<1> &item_ct1, F op) {
+    if constexpr (std::is_same_v<T, float>) {
+        if ((uintptr_t) x % 16 == 0 && (uintptr_t) g % 16 == 0 && (uintptr_t) dst % 16 == 0) {
+            const int64_t gid = (int64_t) item_ct1.get_global_id(0);
+            const int64_t gsz = (int64_t) item_ct1.get_global_range(0);
+            const int64_t n4  = k & ~(int64_t) 3;
+            for (int64_t i = gid * 4; i < n4; i += gsz * 4) {
+                const sycl::float4 xv = *reinterpret_cast<const sycl::float4 *>(x + i);
+                const sycl::float4 gv = *reinterpret_cast<const sycl::float4 *>(g + i);
+                sycl::float4 out;
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    out[u] = op(xv[u]) * gv[u];
+                }
+                *reinterpret_cast<sycl::float4 *>(dst + i) = out;
+            }
+            for (int64_t i = n4 + gid; i < k; i += gsz) {
+                dst[i] = (T) (op((float) x[i]) * (float) g[i]);
+            }
+            return;
+        }
+    }
     SYCL_GLOBAL_ID_LOOP(k, item_ct1) {
         dst[i] = (T) (op((float) x[i]) * (float) g[i]);
     }

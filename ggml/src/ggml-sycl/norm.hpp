@@ -38,6 +38,8 @@ void ggml_sycl_op_l2_norm(ggml_backend_sycl_context& ctx, ggml_tensor* dst);
 
 void ggml_sycl_op_l2_clip(ggml_backend_sycl_context& ctx, ggml_tensor* dst);
 
+bool ggml_sycl_op_l2_clip_mul_fused(ggml_backend_sycl_context & ctx, ggml_tensor * mul, ggml_tensor * clip);
+
 #define GGML_SYCL_L2_BATCH_MAX 8
 void ggml_sycl_l2_norm_batch(ggml_backend_sycl_context & ctx, ggml_tensor ** nodes, int count);
 

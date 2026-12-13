@@ -369,5 +369,14 @@ bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializ
         }
         return true;
     }
+
+    // the fused ops check the type/shape/contiguity themselves; ggml_can_fuse already
+    // guarantees the chain, the single use and the same shape
+    if (ops.size() == 2 && ops.begin()[0] == GGML_OP_ADD && ops.begin()[1] == GGML_OP_SOFT_MAX) {
+        return true;
+    }
+    if (ops.size() == 2 && ops.begin()[0] == GGML_OP_MUL && ops.begin()[1] == GGML_OP_L2_CLIP) {
+        return true;
+    }
     return false;
 }

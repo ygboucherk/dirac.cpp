@@ -14,6 +14,9 @@
 
 #include "concat.hpp"
 
+#include <cstdint>
+#include <type_traits>
+
 static inline size_t elem_size(ggml_type t) {
     return ggml_type_size(t) / ggml_blck_size(t);
 }
@@ -66,6 +69,31 @@ static void concat_T_dim1(const T *x, const T *y, T *dst,
   }
 }
 
+// four columns per work item for the contiguous float rows
+static void concat_T_dim1_vec4(const float *x, const float *y, float *dst,
+                            const int ne0, const int ne01,
+                            const sycl::nd_item<3> &item_ct1) {
+  int nidx = 4 * (item_ct1.get_local_id(2) +
+                  item_ct1.get_group(2) * item_ct1.get_local_range(2));
+  if (nidx >= ne0) {
+    return;
+  }
+  int offset_dst = nidx + item_ct1.get_group(1) * ne0 +
+                   item_ct1.get_group(0) * ne0 * item_ct1.get_group_range(1);
+  if (item_ct1.get_group(1) < (size_t) ne01) { // src0
+    int offset_src =
+        nidx + item_ct1.get_group(1) * ne0 + item_ct1.get_group(0) * ne0 * ne01;
+    *reinterpret_cast<sycl::float4 *>(dst + offset_dst) =
+        *reinterpret_cast<const sycl::float4 *>(x + offset_src);
+  } else {
+    int offset_src =
+        nidx + (item_ct1.get_group(1) - ne01) * ne0 +
+        item_ct1.get_group(0) * ne0 * (item_ct1.get_group_range(1) - ne01);
+    *reinterpret_cast<sycl::float4 *>(dst + offset_dst) =
+        *reinterpret_cast<const sycl::float4 *>(y + offset_src);
+  }
+}
+
 template <typename T>
 static void concat_T_dim2(const T *x, const T *y, T *dst,
                             const int ne0, const int ne02,
@@ -103,6 +131,20 @@ static void concat_T_sycl(const T *x, const T *y, T *dst,
                         [=](sycl::nd_item<3> item_ct1) { concat_T_dim0<T>(x, y, dst, ne0, ne00, item_ct1); });
       break;
   case 1:
+      if constexpr (std::is_same_v<T, float>) {
+          if (ne0 % 4 == 0 && (uintptr_t) x % 16 == 0 && (uintptr_t) y % 16 == 0 &&
+              (uintptr_t) dst % 16 == 0) {
+              const int nb4 = (ne0/4 + SYCL_CONCAT_BLOCK_SIZE - 1) / SYCL_CONCAT_BLOCK_SIZE;
+              sycl::range<3> grid4(ne2, ne1, nb4);
+              stream->parallel_for(
+                  sycl::nd_range<3>(grid4 * sycl::range<3>(1, 1, SYCL_CONCAT_BLOCK_SIZE),
+                                    sycl::range<3>(1, 1, SYCL_CONCAT_BLOCK_SIZE)),
+                  [=](sycl::nd_item<3> item_ct1) {
+                      concat_T_dim1_vec4(x, y, dst, ne0, ne01, item_ct1);
+                  });
+              break;
+          }
+      }
       stream->parallel_for(sycl::nd_range<3>(gridDim * sycl::range<3>(1, 1, SYCL_CONCAT_BLOCK_SIZE),
                                           sycl::range<3>(1, 1, SYCL_CONCAT_BLOCK_SIZE)),
                         [=](sycl::nd_item<3> item_ct1) { concat_T_dim1<T>(x, y, dst, ne0, ne01, item_ct1); });

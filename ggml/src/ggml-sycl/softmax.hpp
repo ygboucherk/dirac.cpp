@@ -19,6 +19,8 @@
 
 void ggml_sycl_op_soft_max(ggml_backend_sycl_context &ctx, ggml_tensor *dst);
 
+bool ggml_sycl_op_soft_max_add_fused(ggml_backend_sycl_context & ctx, ggml_tensor * add, ggml_tensor * sm);
+
 void ggml_sycl_op_soft_max_back(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 
 #endif // GGML_SYCL_SOFTMAX_HPP

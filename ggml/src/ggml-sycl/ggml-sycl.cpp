@@ -7197,6 +7197,18 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             }
         }
         if (node->op == GGML_OP_ADD &&
+            ggml_sycl_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_SOFT_MAX }, {}) &&
+            ggml_sycl_op_soft_max_add_fused(*sycl_ctx, node, cgraph->nodes[i + 1])) {
+            i++;
+            continue;
+        }
+        if (node->op == GGML_OP_MUL &&
+            ggml_sycl_can_fuse(cgraph, i, { GGML_OP_MUL, GGML_OP_L2_CLIP }, {}) &&
+            ggml_sycl_op_l2_clip_mul_fused(*sycl_ctx, node, cgraph->nodes[i + 1])) {
+            i++;
+            continue;
+        }
+        if (node->op == GGML_OP_ADD &&
             ggml_sycl_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL }, {}) &&
             ggml_sycl_op_add_rms_norm_fused(*sycl_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2])) {
             i += 2;

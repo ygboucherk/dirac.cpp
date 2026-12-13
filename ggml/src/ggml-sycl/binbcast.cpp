@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <sycl/sycl.hpp>
 
 #include "ggml.h"
@@ -86,6 +87,55 @@ static void k_bin_bcast_unravel(const src0_t * src0, const src1_t * src1, dst_t 
 
     const int i10 = (int) fast_div_modulo((uint32_t) i0, ne10_fd).y();
     dst_row[i0] = (dst_t)bin_op(src0 ? (float)src0_row[i0*s00] : 0.0f, (float)src1_row[i10*s10]);
+}
+
+// four innermost elements per work item; src1 is either a contiguous vector or one
+// scalar repeated over the dim
+template<float (*bin_op)(const float, const float)>
+static void k_bin_bcast_vec4(const float * src0, const float * src1, float * dst,
+        int ne0, int ne1, int ne2, int ne3,
+        int ne11, int ne12, int ne13,
+        int s1, int s2, int s3,
+        int s01, int s02, int s03,
+        int s10, int s11, int s12, int s13,
+        const sycl::uint3 ne10_fd, const bool splat,
+        const sycl::nd_item<3> &item_ct1) {
+    const int i0s = 4 * (item_ct1.get_local_range(2) * item_ct1.get_group(2) +
+                    item_ct1.get_local_id(2));
+    const int i1 = (item_ct1.get_local_range(1) * item_ct1.get_group(1) +
+                    item_ct1.get_local_id(1));
+    const int i2 = (item_ct1.get_local_range(0) * item_ct1.get_group(0) +
+                    item_ct1.get_local_id(0)) /
+                   ne3;
+    const int i3 = (item_ct1.get_local_range(0) * item_ct1.get_group(0) +
+                    item_ct1.get_local_id(0)) %
+                   ne3;
+
+    if (i0s >= ne0 || i1 >= ne1 || i2 >= ne2 || i3 >= ne3) {
+        return;
+    }
+
+    const int i11 = i1 % ne11;
+    const int i12 = i2 % ne12;
+    const int i13 = i3 % ne13;
+
+    const size_t i_src0 =  i3*s03 +  i2*s02 +  i1*s01;
+    const size_t i_src1 = i13*s13 + i12*s12 + i11*s11;
+    const size_t i_dst  =  i3*s3  +  i2*s2  +  i1*s1;
+
+    const float * src0_row = src0 + i_src0;
+    const float * src1_row = src1 + i_src1;
+    float * dst_row = dst + i_dst;
+
+    for (int i0 = i0s; i0 < ne0; i0 += 4 * item_ct1.get_local_range(2) * item_ct1.get_group_range(2)) {
+        const int i10 = (int) fast_div_modulo((uint32_t) i0, ne10_fd).y();
+        const sycl::float4 a = *reinterpret_cast<const sycl::float4 *>(src0_row + i0);
+        const sycl::float4 b = splat
+            ? sycl::float4(src1_row[i10*s10])
+            : *reinterpret_cast<const sycl::float4 *>(src1_row + i10*s10);
+        *reinterpret_cast<sycl::float4 *>(dst_row + i0) = sycl::float4(
+            bin_op(a.x(), b.x()), bin_op(a.y(), b.y()), bin_op(a.z(), b.z()), bin_op(a.w(), b.w()));
+    }
 }
 
 
@@ -186,6 +236,22 @@ struct bin_bcast_sycl {
 
             GGML_UNUSED(s00);
 
+            // the collapsed src1 length, the same one ne10_fd was built from
+            const int64_t ne10c = cne1[0];
+
+            // float4 path when the innermost dim is contiguous and every row start stays 16-byte aligned
+            bool vec4 = false;
+            if constexpr (std::is_same_v<src0_t, float> && std::is_same_v<src1_t, float> &&
+                          std::is_same_v<dst_t, float>) {
+                vec4 = ne0 % 4 == 0 && nb0 == sizeof(float) && s00 == 1 &&
+                       s1 % 4 == 0 && s2 % 4 == 0 && s3 % 4 == 0 &&
+                       s01 % 4 == 0 && s02 % 4 == 0 && s03 % 4 == 0 &&
+                       (ne10c == 1 || (ne10c % 4 == 0 && s10 == 1 &&
+                                       s11 % 4 == 0 && s12 % 4 == 0 && s13 % 4 == 0)) &&
+                       (uintptr_t) src0_dd % 16 == 0 && (uintptr_t) dst_dd % 16 == 0 &&
+                       (ne10c == 1 || (uintptr_t) src1_dd % 16 == 0);
+            }
+
             GGML_ASSERT(nb0 % sizeof(dst_t) == 0);
             GGML_ASSERT(nb1 % sizeof(dst_t) == 0);
             GGML_ASSERT(nb2 % sizeof(dst_t) == 0);
@@ -203,7 +269,7 @@ struct bin_bcast_sycl {
 
             const int block_size = 128;
 
-            int64_t hne0 = std::max(ne0/2LL, 1LL);
+            int64_t hne0 = std::max<int64_t>(vec4 ? ne0/4 : ne0/2, 1);
 
             sycl::range<3> block_dims(1, 1, 1);
             block_dims[2] = std::min<unsigned int>(hne0, block_size);
@@ -239,6 +305,22 @@ struct bin_bcast_sycl {
                         });
                 }
             } else {
+                if (vec4) {
+                    if constexpr (std::is_same_v<src0_t, float> && std::is_same_v<src1_t, float> &&
+                                  std::is_same_v<dst_t, float>) {
+                        const bool splat = ne10c == 1;
+                        stream->parallel_for(
+                            sycl::nd_range<3>(block_nums * block_dims, block_dims),
+                            [=](sycl::nd_item<3> item_ct1) {
+                                k_bin_bcast_vec4<bin_op>(
+                                    (const float *) src0_dd, (const float *) src1_dd, (float *) dst_dd,
+                                    ne0, ne1, ne2, ne3, ne11, ne12, ne13,
+                                    s1, s2, s3, s01, s02, s03, s10, s11, s12, s13, ne10_fd,
+                                    splat, item_ct1);
+                            });
+                        return;
+                    }
+                }
                 /*
                 DPCT1049:16: The work-group size passed to the SYCL kernel may
                 exceed the limit. To get the device limit, query

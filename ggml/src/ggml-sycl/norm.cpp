@@ -303,12 +303,14 @@ static void l2_norm_f32(const float * x, float * dst, const int ncols,
 }
 
 // clamp the L2 norm of each row to tau: y = x * min(1, tau/(|x| + eps))
-template<int warp_size>
+// do_scale folds a per-channel mul into the read: y = (x*scale) * min(1, tau/(|x*scale| + eps))
+template<int warp_size, bool do_scale>
 static void l2_clip_f32(const float * x, float * dst, const int ncols,
     const int64_t src_stride_col, const int64_t src_stride_row, const int64_t src_stride_channel,
     const int64_t src_stride_sample, const int64_t dst_stride_col, const int64_t dst_stride_row,
     const int64_t dst_stride_channel, const int64_t dst_stride_sample, const float tau, const float eps,
-    const sycl::nd_item<3>& item_ct1, float* s_sum, const int block_size) {
+    const sycl::nd_item<3>& item_ct1, float* s_sum, const int block_size,
+    const float * scale = nullptr, const int64_t scale_row = 0) {
 
     const int row     = item_ct1.get_group(2);
     const int channel = item_ct1.get_group(1);
@@ -317,19 +319,52 @@ static void l2_clip_f32(const float * x, float * dst, const int ncols,
 
     x   += sample*src_stride_sample + channel*src_stride_channel + row*src_stride_row;
     dst += sample*dst_stride_sample + channel*dst_stride_channel + row*dst_stride_row;
+    if constexpr (do_scale) {
+        scale += row*scale_row;
+    }
 
     float tmp = 0.0f; // partial sum for thread in warp
 
-    for (int col = tid; col < ncols; col += block_size) {
-        const float xi = x[col * src_stride_col];
-        tmp += xi * xi;
+    const bool contig = src_stride_col == 1 && dst_stride_col == 1 && ncols % 4 == 0 &&
+                        (uintptr_t) x % 16 == 0 && (uintptr_t) dst % 16 == 0 &&
+                        (!do_scale || (scale_row % 4 == 0 && (uintptr_t) scale % 16 == 0));
+    const int  n4     = ncols / 4;
+
+    if (contig) {
+        const sycl::float4 * x4 = reinterpret_cast<const sycl::float4 *>(x);
+        const sycl::float4 * s4 = reinterpret_cast<const sycl::float4 *>(scale);
+        for (int i = tid; i < n4; i += block_size) {
+            const sycl::float4 v = do_scale ? x4[i] * s4[i] : x4[i];
+            tmp += sycl::dot(v, v);
+        }
+    } else {
+        for (int col = tid; col < ncols; col += block_size) {
+            float xi = x[col * src_stride_col];
+            if constexpr (do_scale) {
+                xi *= scale[col];
+            }
+            tmp += xi * xi;
+        }
     }
 
     tmp = block_reduce<block_reduce_method::SUM, warp_size>(tmp, s_sum, block_size);
     const float factor = sycl::fmin(1.0f, tau/(sycl::sqrt(tmp) + eps));
 
-    for (int col = tid; col < ncols; col += block_size) {
-        dst[col * dst_stride_col] = factor * x[col * src_stride_col];
+    if (contig) {
+        const sycl::float4 * x4 = reinterpret_cast<const sycl::float4 *>(x);
+        const sycl::float4 * s4 = reinterpret_cast<const sycl::float4 *>(scale);
+        sycl::float4 *       d4 = reinterpret_cast<sycl::float4 *>(dst);
+        for (int i = tid; i < n4; i += block_size) {
+            d4[i] = factor * (do_scale ? x4[i] * s4[i] : x4[i]);
+        }
+    } else {
+        for (int col = tid; col < ncols; col += block_size) {
+            float xi = x[col * src_stride_col];
+            if constexpr (do_scale) {
+                xi *= scale[col];
+            }
+            dst[col * dst_stride_col] = factor * xi;
+        }
     }
 }
 
@@ -1302,7 +1337,7 @@ void ggml_sycl_op_l2_norm(ggml_backend_sycl_context& ctx, ggml_tensor* dst) {
             ss0, ss1, ss2, ss3, ds0, ds1, ds2, ds3, eps, stream, ctx.device);
 }
 
-template<int warp_size>
+template<int warp_size, bool do_scale = false>
 static void l2_clip_f32_sycl(const float *   x,
                              float *         dst,
                              const int       ncols,
@@ -1320,7 +1355,9 @@ static void l2_clip_f32_sycl(const float *   x,
                              const float     tau,
                              const float     eps,
                              queue_ptr       stream,
-                             int             device) {
+                             int             device,
+                             const float *   scale = nullptr,
+                             const int64_t   scale_row = 0) {
     const dpct::dim3 blocks_num(nrows, nchannels, nsamples);
 
     if (ncols < 1024) {
@@ -1331,11 +1368,11 @@ static void l2_clip_f32_sycl(const float *   x,
                     block_dims),
                 [=](sycl::nd_item<3> item_ct1)
                 [[sycl::reqd_sub_group_size(warp_size)]] {
-                    l2_clip_f32<warp_size>(x, dst, ncols,
+                    l2_clip_f32<warp_size, do_scale>(x, dst, ncols,
                         src_stride_col, src_stride_row, src_stride_channel, src_stride_sample,
                         dst_stride_col, dst_stride_row, dst_stride_channel, dst_stride_sample,
                         tau, eps, item_ct1,
-                        nullptr, warp_size);
+                        nullptr, warp_size, scale, scale_row);
                 });
             });
     }
@@ -1353,10 +1390,11 @@ static void l2_clip_f32_sycl(const float *   x,
                     block_dims),
                 [=](sycl::nd_item<3> item_ct1)
                 [[sycl::reqd_sub_group_size(warp_size)]] {
-                    l2_clip_f32<warp_size>(x, dst, ncols,
+                    l2_clip_f32<warp_size, do_scale>(x, dst, ncols,
                         src_stride_col, src_stride_row, src_stride_channel, src_stride_sample,
                         dst_stride_col, dst_stride_row, dst_stride_channel, dst_stride_sample,
-                        tau, eps, item_ct1, get_pointer(s_sum_acc_ct1), work_group_size);
+                        tau, eps, item_ct1, get_pointer(s_sum_acc_ct1), work_group_size,
+                        scale, scale_row);
                 });
             });
     }
@@ -1394,6 +1432,49 @@ void ggml_sycl_op_l2_clip(ggml_backend_sycl_context& ctx, ggml_tensor* dst) {
 
     l2_clip_f32_sycl<WARP_SIZE>(src0_d, dst_d, ne00, ne01, ne02, ne03,
             ss0, ss1, ss2, ss3, ds0, ds1, ds2, ds3, tau, eps, stream, ctx.device);
+}
+
+// fold the per-channel scale mul into the L2 clip: dst = clip(x * scale)
+bool ggml_sycl_op_l2_clip_mul_fused(ggml_backend_sycl_context & ctx, ggml_tensor * mul, ggml_tensor * clip) {
+    GGML_ASSERT(mul->op == GGML_OP_MUL && clip->op == GGML_OP_L2_CLIP);
+    if (clip->src[0] != mul) {
+        return false;
+    }
+
+    const ggml_tensor * a = mul->src[0];
+    const ggml_tensor * b = mul->src[1];
+    const ggml_tensor * x = nullptr;
+    const ggml_tensor * s = nullptr;
+    if (ggml_are_same_shape(a, clip) && b->ne[2] == 1) {
+        x = a;
+        s = b;
+    } else if (ggml_are_same_shape(b, clip) && a->ne[2] == 1) {
+        x = b;
+        s = a;
+    } else {
+        return false;
+    }
+
+    if (x->type != GGML_TYPE_F32 || s->type != GGML_TYPE_F32 || clip->type != GGML_TYPE_F32 ||
+        !ggml_are_same_shape(x, mul) || s->ne[0] != x->ne[0] || s->ne[1] != x->ne[1] ||
+        s->ne[3] != 1 || !ggml_is_contiguous(s) || s->nb[0] != sizeof(float) ||
+        !ggml_is_contiguous(clip) || x->nb[0] != sizeof(float) || x->ne[3] != 1) {
+        return false;
+    }
+
+    const float tau = ggml_get_op_params_f32(clip, 0);
+    const float eps = ggml_get_op_params_f32(clip, 1);
+
+    const float * x_d = (const float *) x->data;
+    const float * s_d = (const float *) s->data;
+    float *       d_d = (float *) clip->data;
+    queue_ptr     stream = ctx.stream();
+
+    l2_clip_f32_sycl<WARP_SIZE, true>(x_d, d_d, (int) x->ne[0], (int) x->ne[1], (int) x->ne[2], (int) x->ne[3],
+            x->nb[0]/sizeof(float), x->nb[1]/sizeof(float), x->nb[2]/sizeof(float), x->nb[3]/sizeof(float),
+            clip->nb[0]/sizeof(float), clip->nb[1]/sizeof(float), clip->nb[2]/sizeof(float), clip->nb[3]/sizeof(float),
+            tau, eps, stream, ctx.device, s_d, s->nb[1]/sizeof(float));
+    return true;
 }
 
 // nodes[0..count) are independent, same-shape, same-eps, same-nb L2_NORM ops validated

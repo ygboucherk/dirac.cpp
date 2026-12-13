@@ -34,7 +34,27 @@ struct soft_max_params {
     float max_bias;
     float m0;
     float m1;
+
+    // sink strides in elements and the shape form, same branches as the CPU
+    int64_t snb0;
+    int64_t snb1;
+    int64_t snb2;
+    int64_t snb3;
+    int sink_mode;
 };
+
+// sink value for one row: [1, n_head, n_tokens], [n_head, n_tokens], or [n_head]
+static __dpct_inline__ float soft_max_sink(const float * sinks, const soft_max_params & p,
+                                           int64_t i01, int64_t i02, int64_t i03) {
+    if (!sinks) {
+        return 0.0f;
+    }
+    switch (p.sink_mode) {
+        case 0: return sinks[i02*p.snb1 + i01*p.snb2 + i03*p.snb3];
+        case 1: return sinks[i02*p.snb0 + i01*p.snb1 + i03*p.snb2];
+        default: return sinks[i02*p.snb0];
+    }
+}
 
 // When ncols_template == 0 the bounds for the loops in this function are not known and can't be unrolled.
 // As we want to keep pragma unroll for all other cases we suppress the clang transformation warning here.
@@ -45,9 +65,11 @@ struct soft_max_params {
 template <bool use_shared, int ncols_template, int block_size_template, typename T>
 static void soft_max_f32(const float *         x,
                          const T *             mask,
+                         const float *         bias,
                          const float *         sinks,
                          float *               dst,
                          const soft_max_params p,
+                         const bool            vec4,
                          uint8_t *             dpct_local) {
     auto      item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int ncols    = ncols_template == 0 ? p.ncols : ncols_template;
@@ -76,6 +98,7 @@ static void soft_max_f32(const float *         x,
 
     x    += int64_t(rowx)*ncols;
     mask += (i11*p.nb11 + i12*p.nb12 + i13*p.nb13) / sizeof(T) * (mask != nullptr);
+    bias += int64_t(rowx)*ncols * (bias != nullptr);
     dst  += int64_t(rowx)*ncols;
 
     const int warp_id = item_ct1.get_local_id(2) / WARP_SIZE;
@@ -87,7 +110,23 @@ static void soft_max_f32(const float *         x,
 
     // shared memory buffer to cache values between iterations:
     float *vals = use_shared ? buf_iw + sycl::max(nwarps, WARP_SIZE) : dst;
-    float max_val = sinks ? sinks[i02] : -INFINITY;
+    const float sk_val = soft_max_sink(sinks, p, i01, i02, i03);
+    float max_val = sinks ? sk_val : -INFINITY;
+    if (vec4) {
+        const int n4 = ncols / 4;
+#pragma unroll
+        for (int i = tid; i < n4; i += block_size) {
+            const int col = 4*i;
+            const sycl::float4 xv = *reinterpret_cast<const sycl::float4 *>(x + col);
+            const sycl::float4 bv = bias ? *reinterpret_cast<const sycl::float4 *>(bias + col)
+                                         : sycl::float4(0.0f);
+            for (int u = 0; u < 4; ++u) {
+                const float val = (xv[u] + bv[u])*p.scale + (mask ? slope*t2f32(mask[col + u]) : 0.0f);
+                vals[col + u] = val;
+                max_val       = sycl::max(max_val, val);
+            }
+        }
+    } else {
 #pragma unroll
     for (int col0 = 0; col0 < ncols; col0 += block_size) {
         const int col = col0 + tid;
@@ -96,10 +135,11 @@ static void soft_max_f32(const float *         x,
             break;
         }
 
-        const float val = x[col]*p.scale + (mask ? slope*t2f32(mask[col]) : 0.0f);
+        const float val = (x[col] + (bias ? bias[col] : 0.0f))*p.scale + (mask ? slope*t2f32(mask[col]) : 0.0f);
 
         vals[col] = val;
         max_val   = sycl::max(max_val, val);
+    }
     }
     // find the max value in the block
     max_val = warp_reduce_max<WARP_SIZE>(max_val);
@@ -118,6 +158,18 @@ static void soft_max_f32(const float *         x,
     }
     float tmp = 0.0f; // partial sum
 
+    if (vec4) {
+        const int n4 = ncols / 4;
+#pragma unroll
+        for (int i = tid; i < n4; i += block_size) {
+            const int col = 4*i;
+            for (int u = 0; u < 4; ++u) {
+                const float val = sycl::native::exp(sycl::max(vals[col + u] - max_val, -80.0f));
+                tmp += val;
+                vals[col + u] = val;
+            }
+        }
+    } else {
 #pragma unroll
     for (int col0 = 0; col0 < ncols; col0 += block_size) {
         const int col = col0 + tid;
@@ -129,6 +181,7 @@ static void soft_max_f32(const float *         x,
         const float val = sycl::native::exp(sycl::max(vals[col] - max_val, -80.0f));
         tmp += val;
         vals[col] = val;
+    }
     }
     // find the sum of exps in the block
     tmp = warp_reduce_sum<WARP_SIZE>(tmp);
@@ -154,10 +207,20 @@ static void soft_max_f32(const float *         x,
         tmp = warp_reduce_sum<WARP_SIZE>(tmp);
     }
     if (sinks) {
-        tmp += sycl::native::exp(sycl::max(sinks[i02] - max_val, -80.0f));
+        tmp += sycl::native::exp(sycl::max(sk_val - max_val, -80.0f));
     }
     const float inv_sum = 1.0f / tmp;
 
+    if (vec4) {
+        const int n4 = ncols / 4;
+#pragma unroll
+        for (int i = tid; i < n4; i += block_size) {
+            const int col = 4*i;
+            *reinterpret_cast<sycl::float4 *>(dst + col) = sycl::float4(
+                vals[col + 0]*inv_sum, vals[col + 1]*inv_sum, vals[col + 2]*inv_sum, vals[col + 3]*inv_sum);
+        }
+        return;
+    }
 #pragma unroll
     for (int col0 = 0; col0 < ncols; col0 += block_size) {
         const int col = col0 + tid;
@@ -199,9 +262,11 @@ static void soft_max_back_f32(const float *grad, const float *dstf, float *dst,
 template <int... Ns, typename T>
 static void launch_soft_max_kernels(const float *           x,
                                     const T *               mask,
+                                    const float *           bias,
                                     const float *           sinks,
                                     float *                 dst,
                                     const soft_max_params & p,
+                                    const bool              vec4,
                                     dpct::queue_ptr         stream,
                                     dpct::dim3              block_dims,
                                     dpct::dim3              block_nums,
@@ -220,7 +285,7 @@ static void launch_soft_max_kernels(const float *           x,
                     [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(
                         WARP_SIZE)]] {
                         soft_max_f32<true, ncols, block>(
-                            x, mask, sinks, dst, p,
+                            x, mask, bias, sinks, dst, p, vec4,
                             dpct_local_acc_ct1
                                 .get_multi_ptr<sycl::access::decorated::no>()
                                 .get());
@@ -246,7 +311,7 @@ static void launch_soft_max_kernels(const float *           x,
             [=](sycl::nd_item<3> item_ct1)
                 [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
                     soft_max_f32<true, 0, 0>(
-                        x, mask, sinks, dst, p,
+                        x, mask, bias, sinks, dst, p, vec4,
                         dpct_local_acc_ct1
                             .get_multi_ptr<sycl::access::decorated::no>()
                             .get());
@@ -256,13 +321,17 @@ static void launch_soft_max_kernels(const float *           x,
 }
 
 template <typename T>
-static void soft_max_f32_sycl(const float *x, const T *mask,
+static void soft_max_f32_sycl(const float *x, const T *mask, const float *bias,
                               const float *sinks, float *dst,
                               const soft_max_params &params,
                               dpct::queue_ptr stream, int device) {
     int nth = WARP_SIZE;
     int max_block_size = ggml_sycl_info().max_work_group_sizes[device];
     const int64_t ncols_x = params.ncols;
+
+    const bool vec4 = ncols_x % 4 == 0 &&
+                      (uintptr_t) x % 16 == 0 && (uintptr_t) dst % 16 == 0 &&
+                      (!bias || (uintptr_t) bias % 16 == 0);
 
     while (nth < ncols_x && nth < max_block_size) nth *= 2;
     if (nth>max_block_size) nth = max_block_size;
@@ -277,7 +346,7 @@ static void soft_max_f32_sycl(const float *x, const T *mask,
 
     if (nbytes_shared <= smpbo && ncols_x <= max_block_size) {
         launch_soft_max_kernels<32, 64, 128, 256, 512, 1024, 2048, 4096>(
-            x, mask, sinks, dst, params, stream, block_dims, block_nums,
+            x, mask, bias, sinks, dst, params, vec4, stream, block_dims, block_nums,
             nbytes_shared);
     } else {
         const size_t nbytes_shared_low = WARP_SIZE * sizeof(float);
@@ -291,7 +360,7 @@ static void soft_max_f32_sycl(const float *x, const T *mask,
                 [=](sycl::nd_item<3> item_ct1)
                     [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
                     soft_max_f32<false, 0, 0>(
-                        x, mask, sinks, dst, params,
+                        x, mask, bias, sinks, dst, params, vec4,
                         dpct_local_acc_ct1
                             .get_multi_ptr<sycl::access::decorated::no>()
                             .get());
@@ -318,10 +387,10 @@ static void soft_max_back_f32_sycl(const float *   grad,
                          });
 }
 
-void ggml_sycl_op_soft_max(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+static void ggml_sycl_op_soft_max_impl(ggml_backend_sycl_context & ctx, ggml_tensor * dst,
+                                       const ggml_tensor * src0, const float * bias) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
 
-    const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
     const ggml_tensor * src2 = dst->src[2];
 
@@ -385,14 +454,52 @@ void ggml_sycl_op_soft_max(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     params.m0 = m0;
     params.m1 = m1;
 
+    params.snb0 = src2 ? src2->nb[0]/sizeof(float) : 0;
+    params.snb1 = src2 ? src2->nb[1]/sizeof(float) : 0;
+    params.snb2 = src2 ? src2->nb[2]/sizeof(float) : 0;
+    params.snb3 = src2 ? src2->nb[3]/sizeof(float) : 0;
+    params.sink_mode = 2;
+    if (src2) {
+        if (src2->ne[0] == 1 && src2->ne[2] > 1) {
+            params.sink_mode = 0;
+        } else if (src2->ne[1] > 1) {
+            params.sink_mode = 1;
+        }
+    }
+
     if (use_f16) {
-        soft_max_f32_sycl(src0_d, (const sycl::half *)src1_d,
+        soft_max_f32_sycl(src0_d, (const sycl::half *)src1_d, bias,
                           (const float *)src2_d, dst_d, params, stream,
                           ctx.device);
     } else {
-        soft_max_f32_sycl(src0_d, (const float *)src1_d, (const float *)src2_d,
+        soft_max_f32_sycl(src0_d, (const float *)src1_d, bias, (const float *)src2_d,
                           dst_d, params, stream, ctx.device);
     }
+}
+
+void ggml_sycl_op_soft_max(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    ggml_sycl_op_soft_max_impl(ctx, dst, dst->src[0], nullptr);
+}
+
+// fold the attention bias add into the softmax: dst = softmax(scale*(x + bias) + mask, ...)
+bool ggml_sycl_op_soft_max_add_fused(ggml_backend_sycl_context & ctx, ggml_tensor * add, ggml_tensor * sm) {
+    GGML_ASSERT(add->op == GGML_OP_ADD && sm->op == GGML_OP_SOFT_MAX);
+    if (sm->src[0] != add) {
+        return false;
+    }
+
+    const ggml_tensor * a = add->src[0];
+    const ggml_tensor * b = add->src[1];
+
+    if (a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 || sm->type != GGML_TYPE_F32 ||
+        !ggml_are_same_shape(a, sm) || !ggml_are_same_shape(b, sm) ||
+        !ggml_is_contiguous(a) || !ggml_is_contiguous(b) ||
+        a->nb[0] != sizeof(float) || b->nb[0] != sizeof(float)) {
+        return false;
+    }
+
+    ggml_sycl_op_soft_max_impl(ctx, sm, a, (const float *) b->data);
+    return true;
 }
 
 void ggml_sycl_op_soft_max_back(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
