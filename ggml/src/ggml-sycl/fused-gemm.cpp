@@ -498,80 +498,148 @@ static __dpct_inline__ void fg_stage_a(const block_iq3_xxs * __restrict__ xrow, 
     }
 }
 
-template <typename E>
+template <typename E, bool HM = false>
 static __dpct_inline__ void fg_stage_a(const block_iq2_xxs * __restrict__ xrow, const int kb, typename E::pair * a) {
     FG_SUPERBLOCK(block_iq2_xxs);
     const uint16_t * q2    = blk->qs + 4 * ib;
     const uint8_t *  aux8  = (const uint8_t *) q2;
     const uint32_t   aux32 = q2[2] | (q2[3] << 16);
     const float      d     = (float) blk->d * (0.5f + (aux32 >> 28)) * 0.25f;
+    if constexpr (HM) {
+        const sycl::half2 d2 = sycl::half2((sycl::half) d);
 #pragma unroll
-    for (int il = 0; il < 4; ++il) {
-        const uint8_t * grid  = (const uint8_t *) (iq2xxs_grid + aux8[il]);
-        const uint8_t   signs = ksigns_iq2xs[(aux32 >> (7 * il)) & 127];
-        float t[8];
+        for (int il = 0; il < 4; ++il) {
+            const uint8_t * grid  = (const uint8_t *) (iq2xxs_grid + aux8[il]);
+            const uint8_t   signs = ksigns_iq2xs[(aux32 >> (7 * il)) & 127];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            t[j] = d * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
+            for (int j = 0; j < 4; ++j) {
+                const sycl::half2 g2 = sycl::half2((sycl::half) grid[2 * j], (sycl::half) grid[2 * j + 1]);
+                const sycl::half2 s2 = sycl::half2((signs & kmask_iq2xs[2 * j]) ? (sycl::half) -1.0f : (sycl::half) 1.0f,
+                                                   (signs & kmask_iq2xs[2 * j + 1]) ? (sycl::half) -1.0f : (sycl::half) 1.0f);
+                a[4 * il + j] = d2 * g2 * s2;
+            }
         }
-        fg_pack_quarter<E>(t, a, il);
+    } else {
+#pragma unroll
+        for (int il = 0; il < 4; ++il) {
+            const uint8_t * grid  = (const uint8_t *) (iq2xxs_grid + aux8[il]);
+            const uint8_t   signs = ksigns_iq2xs[(aux32 >> (7 * il)) & 127];
+            float t[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                t[j] = d * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
+            }
+            fg_pack_quarter<E>(t, a, il);
+        }
     }
 }
 
-template <typename E>
+template <typename E, bool HM = false>
 static __dpct_inline__ void fg_stage_a(const block_iq2_xs * __restrict__ xrow, const int kb, typename E::pair * a) {
     FG_SUPERBLOCK(block_iq2_xs);
     const uint16_t * q2 = blk->qs + 4 * ib;
+    if constexpr (HM) {
 #pragma unroll
-    for (int il = 0; il < 4; ++il) {
-        const uint8_t * grid  = (const uint8_t *) (iq2xs_grid + (q2[il] & 511));
-        const float     d     = (float) blk->d * (0.5f + ((blk->scales[ib] >> (4 * (il / 2))) & 0xf)) * 0.25f;
-        const uint8_t   signs = ksigns_iq2xs[q2[il] >> 9];
-        float t[8];
+        for (int il = 0; il < 4; ++il) {
+            const uint8_t * grid  = (const uint8_t *) (iq2xs_grid + (q2[il] & 511));
+            const float     d     = (float) blk->d * (0.5f + ((blk->scales[ib] >> (4 * (il / 2))) & 0xf)) * 0.25f;
+            const uint8_t   signs = ksigns_iq2xs[q2[il] >> 9];
+            const sycl::half2 d2  = sycl::half2((sycl::half) d);
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            t[j] = d * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
+            for (int j = 0; j < 4; ++j) {
+                const sycl::half2 g2 = sycl::half2((sycl::half) grid[2 * j], (sycl::half) grid[2 * j + 1]);
+                const sycl::half2 s2 = sycl::half2((signs & kmask_iq2xs[2 * j]) ? (sycl::half) -1.0f : (sycl::half) 1.0f,
+                                                   (signs & kmask_iq2xs[2 * j + 1]) ? (sycl::half) -1.0f : (sycl::half) 1.0f);
+                a[4 * il + j] = d2 * g2 * s2;
+            }
         }
-        fg_pack_quarter<E>(t, a, il);
+    } else {
+#pragma unroll
+        for (int il = 0; il < 4; ++il) {
+            const uint8_t * grid  = (const uint8_t *) (iq2xs_grid + (q2[il] & 511));
+            const float     d     = (float) blk->d * (0.5f + ((blk->scales[ib] >> (4 * (il / 2))) & 0xf)) * 0.25f;
+            const uint8_t   signs = ksigns_iq2xs[q2[il] >> 9];
+            float t[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                t[j] = d * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
+            }
+            fg_pack_quarter<E>(t, a, il);
+        }
     }
 }
 
-template <typename E>
+template <typename E, bool HM = false>
 static __dpct_inline__ void fg_stage_a(const block_iq2_s * __restrict__ xrow, const int kb, typename E::pair * a) {
     FG_SUPERBLOCK(block_iq2_s);
+    if constexpr (HM) {
 #pragma unroll
-    for (int il = 0; il < 4; ++il) {
-        const uint8_t * grid =
-            (const uint8_t *) (iq2s_grid + (blk->qs[4 * ib + il] | ((blk->qh[ib] << (8 - 2 * il)) & 0x300)));
-        const float   d     = (float) blk->d * (0.5f + ((blk->scales[ib] >> (4 * (il / 2))) & 0xf)) * 0.25f;
-        const uint8_t signs = blk->qs[QK_K / 8 + 4 * ib + il];
-        float t[8];
+        for (int il = 0; il < 4; ++il) {
+            const uint8_t * grid =
+                (const uint8_t *) (iq2s_grid + (blk->qs[4 * ib + il] | ((blk->qh[ib] << (8 - 2 * il)) & 0x300)));
+            const float   d     = (float) blk->d * (0.5f + ((blk->scales[ib] >> (4 * (il / 2))) & 0xf)) * 0.25f;
+            const uint8_t signs = blk->qs[QK_K / 8 + 4 * ib + il];
+            const sycl::half2 d2 = sycl::half2((sycl::half) d);
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            t[j] = d * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
+            for (int j = 0; j < 4; ++j) {
+                const sycl::half2 g2 = sycl::half2((sycl::half) grid[2 * j], (sycl::half) grid[2 * j + 1]);
+                const sycl::half2 s2 = sycl::half2((signs & kmask_iq2xs[2 * j]) ? (sycl::half) -1.0f : (sycl::half) 1.0f,
+                                                   (signs & kmask_iq2xs[2 * j + 1]) ? (sycl::half) -1.0f : (sycl::half) 1.0f);
+                a[4 * il + j] = d2 * g2 * s2;
+            }
         }
-        fg_pack_quarter<E>(t, a, il);
+    } else {
+#pragma unroll
+        for (int il = 0; il < 4; ++il) {
+            const uint8_t * grid =
+                (const uint8_t *) (iq2s_grid + (blk->qs[4 * ib + il] | ((blk->qh[ib] << (8 - 2 * il)) & 0x300)));
+            const float   d     = (float) blk->d * (0.5f + ((blk->scales[ib] >> (4 * (il / 2))) & 0xf)) * 0.25f;
+            const uint8_t signs = blk->qs[QK_K / 8 + 4 * ib + il];
+            float t[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                t[j] = d * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
+            }
+            fg_pack_quarter<E>(t, a, il);
+        }
     }
 }
 
-template <typename E>
+template <typename E, bool HM = false>
 static __dpct_inline__ void fg_stage_a(const block_iq1_s * __restrict__ xrow, const int kb, typename E::pair * a) {
     FG_SUPERBLOCK(block_iq1_s);
     const float delta = blk->qh[ib] & 0x8000 ? -1 - IQ1S_DELTA : -1 + IQ1S_DELTA;
     const float d     = (float) blk->d * (2 * ((blk->qh[ib] >> 12) & 7) + 1);
+    if constexpr (HM) {
+        const sycl::half2 d2  = sycl::half2((sycl::half) d);
+        const sycl::half2 dd2 = d2 * sycl::half2((sycl::half) delta);
 #pragma unroll
-    for (int il = 0; il < 4; ++il) {
-        uint32_t       grid32[2];
-        const int8_t * q = (const int8_t *) grid32;
-        grid32[0] = iq1s_grid_gpu[blk->qs[4 * ib + il] | (((blk->qh[ib] >> (3 * il)) & 7) << 8)];
-        grid32[1] = (grid32[0] >> 4) & 0x0f0f0f0f;
-        grid32[0] &= 0x0f0f0f0f;
-        float t[8];
+        for (int il = 0; il < 4; ++il) {
+            uint32_t       grid32[2];
+            const int8_t * q = (const int8_t *) grid32;
+            grid32[0] = iq1s_grid_gpu[blk->qs[4 * ib + il] | (((blk->qh[ib] >> (3 * il)) & 7) << 8)];
+            grid32[1] = (grid32[0] >> 4) & 0x0f0f0f0f;
+            grid32[0] &= 0x0f0f0f0f;
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            t[j] = d * (q[j] + delta);
+            for (int j = 0; j < 4; ++j) {
+                a[4 * il + j] = sycl::fma(d2, sycl::half2((sycl::half) q[2 * j], (sycl::half) q[2 * j + 1]), dd2);
+            }
         }
-        fg_pack_quarter<E>(t, a, il);
+    } else {
+#pragma unroll
+        for (int il = 0; il < 4; ++il) {
+            uint32_t       grid32[2];
+            const int8_t * q = (const int8_t *) grid32;
+            grid32[0] = iq1s_grid_gpu[blk->qs[4 * ib + il] | (((blk->qh[ib] >> (3 * il)) & 7) << 8)];
+            grid32[1] = (grid32[0] >> 4) & 0x0f0f0f0f;
+            grid32[0] &= 0x0f0f0f0f;
+            float t[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                t[j] = d * (q[j] + delta);
+            }
+            fg_pack_quarter<E>(t, a, il);
+        }
     }
 }
 
@@ -731,21 +799,31 @@ static __dpct_inline__ void fg_stage_a(const block_q8_0 * __restrict__ xrow, con
 }
 
 // q2_0: 64 values per block, 32 values per k step. The values are (q - 1) * d.
-template <typename E>
+template <typename E, bool HM = false>
 static __dpct_inline__ void fg_stage_a(const block_q2_0 * __restrict__ xrow, const int kb, typename E::pair * a) {
     const block_q2_0 * blk = xrow + kb / (QK2_0 / FG_BK);
     const uint8_t *    qs  = blk->qs + (kb % (QK2_0 / FG_BK)) * (FG_BK / 4);
     const float        d   = (float) blk->d;
+    if constexpr (HM) {
+        const sycl::half2 d2 = sycl::half2((sycl::half) d);
 #pragma unroll
-    for (int j = 0; j < FG_BK; j += 2) {
-        const int q0 = (qs[j / 4] >> ((j % 4) * 2)) & 3;
-        const int q1 = (qs[(j + 1) / 4] >> (((j + 1) % 4) * 2)) & 3;
-        a[j / 2] = E::make(d * (q0 - 1), d * (q1 - 1));
+        for (int j = 0; j < FG_BK; j += 2) {
+            const int q0 = (qs[j / 4] >> ((j % 4) * 2)) & 3;
+            const int q1 = (qs[(j + 1) / 4] >> (((j + 1) % 4) * 2)) & 3;
+            a[j / 2] = d2 * sycl::half2((sycl::half) (q0 - 1), (sycl::half) (q1 - 1));
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < FG_BK; j += 2) {
+            const int q0 = (qs[j / 4] >> ((j % 4) * 2)) & 3;
+            const int q1 = (qs[(j + 1) / 4] >> (((j + 1) % 4) * 2)) & 3;
+            a[j / 2] = E::make(d * (q0 - 1), d * (q1 - 1));
+        }
     }
 }
 
 // nvfp4: 64 values per block, 32 values per k step, two 16-value sub-blocks with their own scale.
-template <typename E>
+template <typename E, bool HM = false>
 static __dpct_inline__ void fg_stage_a(const block_nvfp4 * __restrict__ xrow, const int kb, typename E::pair * a) {
     const block_nvfp4 * blk  = xrow + kb / (QK_NVFP4 / FG_BK);
     const int           half = kb % (QK_NVFP4 / FG_BK);
@@ -755,12 +833,24 @@ static __dpct_inline__ void fg_stage_a(const block_nvfp4 * __restrict__ xrow, co
         const float     d   = ggml_sycl_ue4m3_to_fp32(blk->d[sub]);
         const uint8_t * q   = blk->qs + sub * (QK_NVFP4_SUB / 2);
         // low nibbles of the 8 bytes are the first 8 values, high nibbles the next 8
+        if constexpr (HM) {
+            const sycl::half2 d2 = sycl::half2((sycl::half) d);
 #pragma unroll
-        for (int j = 0; j < QK_NVFP4_SUB / 4; ++j) {
-            a[s * (QK_NVFP4_SUB / 2) + j] = E::make(d * kvalues_mxfp4[q[2 * j] & 0x0F],
-                                                   d * kvalues_mxfp4[q[2 * j + 1] & 0x0F]);
-            a[s * (QK_NVFP4_SUB / 2) + QK_NVFP4_SUB / 4 + j] = E::make(d * kvalues_mxfp4[q[2 * j] >> 4],
-                                                                      d * kvalues_mxfp4[q[2 * j + 1] >> 4]);
+            for (int j = 0; j < QK_NVFP4_SUB / 4; ++j) {
+                a[s * (QK_NVFP4_SUB / 2) + j] = d2 * sycl::half2((sycl::half) kvalues_mxfp4[q[2 * j] & 0x0F],
+                                                                 (sycl::half) kvalues_mxfp4[q[2 * j + 1] & 0x0F]);
+                a[s * (QK_NVFP4_SUB / 2) + QK_NVFP4_SUB / 4 + j] =
+                    d2 * sycl::half2((sycl::half) kvalues_mxfp4[q[2 * j] >> 4],
+                                     (sycl::half) kvalues_mxfp4[q[2 * j + 1] >> 4]);
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < QK_NVFP4_SUB / 4; ++j) {
+                a[s * (QK_NVFP4_SUB / 2) + j] = E::make(d * kvalues_mxfp4[q[2 * j] & 0x0F],
+                                                       d * kvalues_mxfp4[q[2 * j + 1] & 0x0F]);
+                a[s * (QK_NVFP4_SUB / 2) + QK_NVFP4_SUB / 4 + j] = E::make(d * kvalues_mxfp4[q[2 * j] >> 4],
+                                                                          d * kvalues_mxfp4[q[2 * j + 1] >> 4]);
+            }
         }
     }
 }
@@ -1253,6 +1343,13 @@ static bool fg_simt_plain_enabled() {
     return enabled;
 }
 
+// The half2 decode rounds the dequant twice. It is faster on the fused tile but
+// costs about 0.06 PPL, so it stays off unless the env asks for it.
+static bool fg_half_decode_enabled() {
+    static const bool enabled = getenv("GGML_SYCL_FG_HALF_DECODE") != nullptr;
+    return enabled;
+}
+
 static bool fg_simt_shape_ok(ggml_type src0_type, int64_t M, int64_t N, int64_t K, int64_t ldd) {
     // below the grouped threshold the library GEMM wins; the fused tile is the wide-N route
     return ggml_sycl_fused_dequant_gemm_type_ok(src0_type, K) && M > 0 && N > FG_SIMT_GROUPED_MAX_AVG &&
@@ -1536,6 +1633,14 @@ static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const voi
     }
 }
 
+// Types whose A decode can accumulate in half2: the decoded weight is an F16 operand,
+// so the dequant arithmetic does not need f32 before the conversion.
+template <typename T> static constexpr bool fg_half_decode() {
+    return std::is_same_v<T, block_iq1_s> || std::is_same_v<T, block_iq2_xxs> ||
+           std::is_same_v<T, block_iq2_xs> || std::is_same_v<T, block_iq2_s> ||
+           std::is_same_v<T, block_q2_0> || std::is_same_v<T, block_nvfp4>;
+}
+
 // One 128 x BN tile of the GEMM without XMX. The A stage decodes the quantized weight
 // row by row into local memory, B comes from the packed activation, and the dot accumulates
 // in f32. The dst rows are written through the row map, or at [n*ldd + m] without one.
@@ -1545,7 +1650,8 @@ static void fg_simt_tile(const block_q_t * __restrict__ x, const sycl::half * __
                          float * __restrict__ dst, int M, int Npad, int ldd, int K, int b0, int n0, int n1,
                          sycl::local_accessor<sycl::half8, 1> tile_a,
                          sycl::local_accessor<sycl::half8, 1> tile_b,
-                         const sycl::nd_item<2> & item, const ggml_sycl_grouped_gemm_rows & dst_rows) {
+                         const sycl::nd_item<2> & item, const ggml_sycl_grouped_gemm_rows & dst_rows,
+                         const bool half_decode) {
     using E = fg_elem<sycl::half>;
     constexpr int ROWS = 128;
     constexpr int NC   = BN / 16;   // threads per row
@@ -1573,6 +1679,12 @@ static void fg_simt_tile(const block_q_t * __restrict__ x, const sycl::half * __
                 if constexpr (reordered) {
                     fg_soa<block_q_t>::template stage<E>((const uint8_t *) x, (size_t) M * bpr,
                                                          (size_t) row * bpr + kb / KPB, kb, a);
+                } else if constexpr (fg_half_decode<block_q_t>()) {
+                    if (half_decode) {
+                        fg_stage_a<E, true>(x + (size_t) row * bpr, kb, a);
+                    } else {
+                        fg_stage_a<E>(x + (size_t) row * bpr, kb, a);
+                    }
                 } else {
                     fg_stage_a<E>(x + (size_t) row * bpr, kb, a);
                 }
@@ -1653,7 +1765,7 @@ template <typename block_q_t, bool reordered, int BN, int WG>
 static void fg_simt_launch(const char * src0_dd, size_t expert_stride,
                            const ggml_sycl_grouped_gemm_tile * tiles_ptr, const sycl::half * packed,
                            float * dst, int M, int Npad, int K, int64_t n_tiles, int64_t groups_m,
-                           dpct::queue_ptr stream, ggml_sycl_grouped_gemm_rows dst_rows) {
+                           dpct::queue_ptr stream, ggml_sycl_grouped_gemm_rows dst_rows, const bool half_decode) {
     stream->submit([&](sycl::handler & cgh) {
         sycl::local_accessor<sycl::half8, 1> tile_a(128 * FG_SIMT_A_STRIDE / 8, cgh);
         sycl::local_accessor<sycl::half8, 1> tile_b(FG_BK * BN / 8, cgh);
@@ -1667,7 +1779,7 @@ static void fg_simt_launch(const char * src0_dd, size_t expert_stride,
                 }
                 const block_q_t * x = (const block_q_t *) (src0_dd + (size_t) tile.expert * expert_stride);
                 fg_simt_tile<block_q_t, reordered, BN, WG>(x, packed, dst, M, Npad, M, K, t * BN, tile.n0, tile.n1,
-                                                           tile_a, tile_b, item, dst_rows);
+                                                           tile_a, tile_b, item, dst_rows, half_decode);
             });
     });
 }
@@ -1676,7 +1788,7 @@ static void fg_simt_launch(const char * src0_dd, size_t expert_stride,
 template <typename block_q_t, bool reordered, int BN, int WG>
 static void fg_simt_launch_plain(const char * src0_dd, const sycl::half * packed, float * dst,
                                  int M, int N, int Npad, int K, int ldd, int64_t groups_n, int64_t groups_m,
-                                 dpct::queue_ptr stream) {
+                                 dpct::queue_ptr stream, const bool half_decode) {
     stream->submit([&](sycl::handler & cgh) {
         sycl::local_accessor<sycl::half8, 1> tile_a(128 * FG_SIMT_A_STRIDE / 8, cgh);
         sycl::local_accessor<sycl::half8, 1> tile_b(FG_BK * BN / 8, cgh);
@@ -1686,7 +1798,7 @@ static void fg_simt_launch_plain(const char * src0_dd, const sycl::half * packed
                 const int n0 = item.get_group(0) * BN;
                 const int n1 = n0 + BN < N ? n0 + BN : N;
                 fg_simt_tile<block_q_t, reordered, BN, WG>((const block_q_t *) src0_dd, packed, dst, M, Npad, ldd, K,
-                                                           n0, n0, n1, tile_a, tile_b, item, {});
+                                                           n0, n0, n1, tile_a, tile_b, item, {}, half_decode);
             });
     });
 }
@@ -1787,7 +1899,7 @@ static bool fg_fused_run_simt(ggml_type src0_type, bool src0_reordered, const vo
         using block_q_t = typename decltype(tag)::type;
         fg_simt_launch_plain<block_q_t, decltype(tag)::reordered, FG_SIMT_BN_PLAIN, FG_SIMT_WG_PLAIN>(
             (const char *) src0, packed_b.get(), dst, (int) M, (int) N, Npad, (int) K, (int) ldd,
-            groups_n, groups_m, stream);
+            groups_n, groups_m, stream, fg_half_decode_enabled());
     });
 }
 
@@ -1832,7 +1944,7 @@ static bool fg_grouped_device_run_simt(ggml_type src0_type, bool reordered, cons
         using T = decltype(tag);
         fg_simt_launch<typename T::type, T::reordered, FG_SIMT_BN, FG_SIMT_WG>(
             (const char *) src0_base, expert_stride, tiles.get(), packed.get(), (float *) dst.base, (int) M, Npad,
-            (int) K, max_tiles, groups_m, stream, dst);
+            (int) K, max_tiles, groups_m, stream, dst, fg_half_decode_enabled());
     });
 }
 

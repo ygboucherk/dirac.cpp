@@ -86,6 +86,8 @@ The expert GEMM has an opt-in SIMT fused route (`GGML_SYCL_FG_SIMT=1`). It
 decodes the weight inside the 128x32 tile, so the F16 weight temp and its
 separate dequant kernel are gone. It covers the gate/up experts (IQ1_S,
 IQ2_XXS, IQ2_XS, IQ2_S); the Q2_0 and NVFP4 downs stay on the library GEMM.
+`GGML_SYCL_FG_HALF_DECODE=1` selects the half2 A-decode arithmetic; it is off
+by default because it moves the PPL to 5.9432 against 5.8986 for f32.
 
 Measured at `ba8a6f5b3` plus the SIMT changes, `-r 3 -fa off,on`, same host
 and ring as the default table above:

@@ -85,6 +85,11 @@ The improvement table from the audit, with the session status:
   `half8` per packed column instead of one half per column. `fg_simt_launch`
   (grouped, row map) and `fg_simt_launch_plain` (per-matmul, `dst[n*ldd+m]`).
 - `fg_simt_pack_b<BN>`, `fg_simt_pack_b_plain`, `fg_fused_run_simt`.
+- The IQ A decode has a half2 path behind `GGML_SYCL_FG_HALF_DECODE=1`; the
+  default is f32. It computes the dequant scale product and FMA in half2 and
+  rounds twice: PPL 5.9432 against 5.8986. The latest same-session pair shows
+  the speed gain inside noise (pp512 35.93 vs 35.55, grouped pp256 29.07 vs
+  29.02); the backend test is 206/207 for both.
 - `FG_SIMT_BN=32`, `FG_SIMT_WG=256`, `FG_SIMT_GROUPED_MAX_AVG=16`.
 - `ggml_sycl_build_mmid_schedule` takes the tile width `bn`.
 - `fg_stage_a` for NVFP4 now uses the int8 branch pair order.

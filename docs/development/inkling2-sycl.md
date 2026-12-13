@@ -126,6 +126,12 @@ in both paths. Q2_0 is correct in the per-matmul path (PPL 5.8749 against
 with the fused per-matmul call when `FG_SIMT=1`, otherwise with the library
 F16 route.
 
+The A decode has an opt-in half2 path, `GGML_SYCL_FG_HALF_DECODE=1`. It does
+the IQ scale product and the dequant FMA in half2; the default is the f32
+decode. The half2 path is faster in some sessions but rounds the dequant
+twice: PPL 5.9432 against 5.8986 for f32, so it stays off by default. The
+backend test is 206/207 for both.
+
 Same host, `-fa off`, `-r 1` (single runs on a shared machine):
 
 | test | library | `FG_SIMT=1` | `MMID_SIMT=1`+`FG_SIMT=1` |
