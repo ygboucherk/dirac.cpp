@@ -16,6 +16,9 @@ the session state, the measurements, and the remaining work.
   loop over 6..17 x3, 128 experts, top-8.
 - Ring: 3 slots, depth 2, 1221.70 MiB `SYCL0_shared`, direct fill.
 - Branch `chasing-teraflops`, base `ba8a6f5b3`.
+- Commits: `49c9286c2`, `7812c380b`, `71b443476`, `f7e2fcbda`,
+  `dec301eba`, `f60000c50`, `f62e40cab`, `5669e96fc`; the docs
+  `c3de699e2`.
 - Build `build-sycl`, oneDNN 2026.1, `GGML_SYCL_F16=ON`, `GGML_SYCL_DNNL=on`.
 
 ## The 350 GFLOPS audit
@@ -224,6 +227,26 @@ the code.
   cases (0.0014-0.0050 vs 1e-6). The block/lane sum order and the sink term
   break the test, so the kernel was reverted. A second attempt must keep the
   scalar sum order (or fold the sink) and pass the test.
+
+## Fusion audit
+
+- The GLU is already fused: `build_moe_ffn` uses `ggml_situ_split_q8_0`
+  (default `GGML_SITU_Q8_0=1`) and the down consumes Q8_0. The F32 GLU pass
+  is gone. The remaining GLU-into-down would read the gate/up F32 in the down
+  B pack and save about 2 GB.
+- The down + weighted sum is open. The chain is
+  `MUL_MAT_ID down -> MUL(weights) -> VIEW_2D x K -> ADD`, not `SUM_ROWS`.
+  The expert-major down output is about 1.8 GB; `mmid_host_run::finish` can
+  apply the weights and accumulate into the final `[n_embd, n_tokens]`
+  (atomics or a temp), dropping the `mul` and the adds.
+- The `CTRL_NORM` matcher is dead: `control()` splits the down projection
+  (`build_lora_mm(down_cur, cur_norm)` + `build_lora_mm(down_msg,
+  rms_norm(message))` + add), so the `RMS_NORM RMS_NORM CONCAT` chain does
+  not exist. The split avoids the concat copy on purpose.
+- Other unfused chains: relbias+softmax and QK+relbias+softmax (the `-fa on`
+  path is the full fusion, but slower here), router+topk, the attn gate,
+  residual+RMS norm, RMS norm+matmul, the qk_clip/rel_clip/log_scale,
+  `get_rows`+embedding, and `CONT`+softmax.
 
 ## Remaining work
 
