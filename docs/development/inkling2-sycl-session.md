@@ -283,14 +283,17 @@ the code.
   rms_norm(message))` + add), so the `RMS_NORM RMS_NORM CONCAT` chain does
   not exist. The split avoids the concat copy on purpose.
 - Other unfused chains: relbias+softmax and QK+relbias+softmax (the `-fa on`
-  path is the full fusion, but slower here), router+topk, norm+add,
-  norm+matmul, `get_rows`+embedding, and `CONT`+softmax. The attention bias
-  add is folded into the softmax (`ADD + SOFT_MAX`) and the clip scale mul
-  into the L2 clip (`MUL + L2_CLIP`); the attention gate is vectorized, not
-  fused. The SYCL topk-moe kernel exists, but the matcher expects
-  `SIGMOID -> RESHAPE -> ARGSORT -> VIEW -> GET_ROWS` and the graph emits
-  `SIGMOID -> ARGSORT -> VIEW -> RESHAPE -> GET_ROWS`, so the fused router
-  never fires.
+  path is the full fusion, but slower here), norm+add, norm+matmul,
+  `get_rows`+embedding, and `CONT`+softmax. The attention bias add is folded
+  into the softmax (`ADD + SOFT_MAX`) and the clip scale mul into the L2 clip
+  (`MUL + L2_CLIP`); the attention gate is vectorized, not fused. The SYCL
+  topk-moe fusion now fires for the router, including the `exp_probs_b`
+  routing bias: the graph order already matches the matcher once the
+  `RESHAPE`/`VIEW` ops are counted. The weight normalization stays eager
+  because the graph uses `scale_bias` (`SCALE`), not the `CLAMP` the norm
+  matcher expects, so the fused call gets `clamp = nullptr`. PPL was 5.8864
+  fused against 5.8851 eager; the temp-0 answer is identical and the pp
+  difference is inside the noise.
 
 ## Remaining work
 
@@ -302,7 +305,7 @@ the code.
 | Write dst through the row map (drop the contiguous copies) | +2-4% | M |
 | Gate/up pack dedup (8x) or the down GLU into the B pack | +1-2% | M |
 | Dense wide-N tile / oneDNN tuning | +2-4% | L |
-| Attention/glue fusion audit: relbias+softmax/QK, router+topk, norm+add | +2-4% | M-L |
+| Attention/glue fusion audit: relbias+softmax/QK, norm+add | +2-4% | M-L |
 | `get_rows`, strided `cpy`, `set_rows` | +1-2% | M |
 | B-only prefetch / double buffer | +1-3% | M |
 | N bucketing / PD cache | first-run only | S |

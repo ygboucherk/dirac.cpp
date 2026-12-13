@@ -209,11 +209,13 @@ the weights and accumulate into the final `[n_embd, n_tokens]`. The
 (no `RMS_NORM RMS_NORM CONCAT`). The attention bias add is folded into the
 softmax (`ADD + SOFT_MAX`), and the clip's scale mul into the L2 clip
 (`MUL + L2_CLIP`). The relbias+softmax/QK is the `-fa on` path (the full
-fusion, slower here). The SYCL topk-moe kernel exists, but the matcher
-expects `SIGMOID -> RESHAPE -> ARGSORT -> VIEW -> GET_ROWS` while the graph
-emits `SIGMOID -> ARGSORT -> VIEW -> RESHAPE -> GET_ROWS`, so the fused
-router never fires. Router+topk, norm+add, norm+matmul, `get_rows` and the
-strided `cpy` are the other unfused chains.
+fusion, slower here). The SYCL topk-moe fusion now fires for the Inkling
+router, including the `exp_probs_b` routing bias: `SIGMOID -> RESHAPE ->
+ADD(bias) -> ARGSORT -> VIEW -> GET_ROWS` runs as one kernel that stores the
+unbiased weights and the selected ids. The weight normalization stays eager
+because the graph uses `scale_bias` (`SCALE`) instead of `CLAMP`, so the
+matcher reports no norm and the fused call gets `clamp = nullptr`. norm+add,
+norm+matmul, `get_rows` and the strided `cpy` are the other unfused chains.
 
 The audit deliberately leaves these scalar: the plain unary ops
 (sigmoid/log/clamp), `scale_f32`, `k_sum_rows_f32`, the conv state kernel

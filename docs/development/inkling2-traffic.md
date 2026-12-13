@@ -115,9 +115,9 @@ the score tensor; the clip scale mul is folded into the L2 clip
 sink branch was fixed.
 
 Other unfused chains: relbias+softmax and QK+relbias+softmax (the `-fa on`
-path is the full fusion, but slower here), router+topk, norm+add, norm+matmul,
+path is the full fusion, but slower here), norm+add, norm+matmul,
 `get_rows`+embedding, and `CONT`+softmax. The existing fusions are MIX,
 RELBIAS, CONV, CTRL_TAIL, the dense GLU, `add_unary_mul`, ADD+SOFT_MAX,
-MUL+L2_CLIP, the RMS scale/mul variants, the MMID GEMM and the FA path.
-The SYCL topk-moe fusion exists but never fires: the matcher expects
-`RESHAPE` before `ARGSORT`, while the graph emits the reshape after it.
+MUL+L2_CLIP, the RMS scale/mul variants, the MMID GEMM, the FA path and the
+topk-moe router (routing bias included; the `scale_bias` weight norm stays
+eager).
