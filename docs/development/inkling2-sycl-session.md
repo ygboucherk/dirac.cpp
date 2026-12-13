@@ -2,10 +2,12 @@
 
 This note records the session that started with the 350 GFLOPS audit and
 ended with the SIMT fused expert GEMM, the vectorized B stage, the N-based
-dispatch, the down fused path, and two negative experiments (wider tile and
-batched oneDNN). The code details are in `inkling2-sycl.md`; the historical
-GEMM audit is in `inkling2-sycl-gemm-audit.md`. This file is the session
-state, the measurements, and the remaining work.
+dispatch, the down fused path, the vectorized dot/glue/pack/SiTU kernels, the
+env-gated half2 A decode, a softmax attempt that failed the backend test, and
+the fusion audit (the GLU is already fused, the CTRL_NORM matcher is dead,
+the down + weighted sum is open). The code details are in `inkling2-sycl.md`;
+the historical GEMM audit is in `inkling2-sycl-gemm-audit.md`. This file is
+the session state, the measurements, and the remaining work.
 
 ## Start state
 
@@ -85,6 +87,12 @@ The improvement table from the audit, with the session status:
   `half8` per packed column instead of one half per column. `fg_simt_launch`
   (grouped, row map) and `fg_simt_launch_plain` (per-matmul, `dst[n*ldd+m]`).
 - `fg_simt_pack_b<BN>`, `fg_simt_pack_b_plain`, `fg_fused_run_simt`.
+- The glue kernels use float4: RELBIAS's 16-value dot, MIX's two `i` loops,
+  CTRL_TAIL's four hidden elements, and the short CONV's four channels
+  (`f60000c50`). The expert pack reads two float4 and writes one half8, the
+  MMID src1/dst row copies are float4, and the SiTU flat kernel is float4
+  (`f62e40cab`). The softmax float4 was tried and reverted; see the negative
+  results.
 - The IQ A decode has a half2 path behind `GGML_SYCL_FG_HALF_DECODE=1`; the
   default is f32. It computes the dequant scale product and FMA in half2 and
   rounds twice: PPL 5.9432 against 5.8986. The latest same-session pair shows
@@ -166,6 +174,37 @@ paths (the `q1_0` pre-existing failure), then the pre-existing `f8_e4m3`
 abort. With the batched oneDNN path the same test was 207/207 before the
 abort. `-o MUL_MAT` was 149 OK with the pre-existing `q1_0` failures.
 
+### Vectorization pass
+
+The glue and copy kernels are float4 (`f60000c50`, `f62e40cab`). Same-session
+`-r 1`, `-fa off`:
+
+| test | base | `FG_SIMT=1` | `MMID_SIMT=1` |
+|---|---:|---:|---:|
+| pp256 | 24.92 | 25.48 | 28.30 |
+| pp512 | 34.20 | 34.74 | (base) |
+
+The glue pair (RELBIAS/MIX/CTRL_TAIL/CONV) moved the base pp512 from 32.70 to
+34.25/34.68. The pack/MMID/SiTU made the fused route 34.74 and the grouped
+pp256 28.30, with PPL 5.8948. The conv itself was neutral (34.25 vs 34.68).
+
+The half2 A decode (`5669e96fc`, `GGML_SYCL_FG_HALF_DECODE=1`) is off by
+default: PPL 5.9432 against 5.8986, and the same-session speed is inside noise
+(`FG_SIMT` pp512 35.93 vs 35.55; grouped pp256 29.07 vs 29.02). The backend
+test is 206/207 for both.
+
+The softmax float4 is a negative: pp256/512/1024 25.67/34.14/38.42 and PPL
+5.9213, but `test-backend-ops -o SOFT_MAX` was 137 OK / 79 FAIL, all the
+`sinks=1` cases (0.0014-0.0050 vs 1e-6). The block/lane sum order and the sink
+term break the test, so it was reverted.
+
+The CPU0 400 MHz cap affected the earlier runs: `cpu0` had
+`scaling_max_freq=400000` while `cpu1-3` were 4.4 GHz and the E-cores 3.3 GHz.
+`intel_pstate` `max_perf_pct=100`, `platform_profile=performance`. With
+`cpu0` restored to 4.4 GHz, the pp512 numbers returned to the 32-35 range
+(depth 3 33.20 vs depth 2 32.70). The 22-23.5 t/s readings were the cap, not
+the code.
+
 ## Negative results
 
 - 128x64 tile with 512 threads: 22.33/29.31/31.55 at pp256/512/1024, against
@@ -180,17 +219,25 @@ abort. `-o MUL_MAT` was 149 OK with the pre-existing `q1_0` failures.
   (batch 16: 9.37/11.94/12.46; batch 8: 11.53/14.56/17.00; library
   26.21/32.77/35.97). The A temp (170 MB at batch 16), the `Npad` padding and
   the pack/copy ate the GEMM win. The code was reverted; the env is gone.
+- Softmax float4: pp1024 38.42 against about 35.5 scalar, PPL 5.9213, but
+  `test-backend-ops -o SOFT_MAX` was 137 OK / 79 FAIL, all the `sinks=1`
+  cases (0.0014-0.0050 vs 1e-6). The block/lane sum order and the sink term
+  break the test, so the kernel was reverted. A second attempt must keep the
+  scalar sum order (or fold the sink) and pass the test.
 
 ## Remaining work
 
 | item | potential | effort |
 |---|---:|---|
+| Softmax float4 with the scalar sum order (must pass `SOFT_MAX`) | +7% at pp1024 | M |
 | K-split the per-matmul tile (36 work-groups at N=64, ~45% occupancy) | +5-10% | M-L |
 | Out-of-order queue / second stream (overlap pack/copy and GEMM) | +5-10% | L |
-| Gate/up pack dedup (8x) | +1-2% | M |
+| Down MMID + weighted sum (`MUL`/views/adds, the 1.8 GB expert-major output) | +2% | M |
 | Write dst through the row map (drop the contiguous copies) | +2-4% | M |
+| Gate/up pack dedup (8x) or the down GLU into the B pack | +1-2% | M |
 | Dense wide-N tile / oneDNN tuning | +2-4% | L |
-| Attention and glue fusions | +2-4% | M-L |
+| Attention/glue fusion audit: relbias+softmax/QK, router+topk, attn gate, norm+add, clips | +2-4% | M-L |
+| Elementwise add/scale/mul, `get_rows`, strided `cpy` | +1-2% | M |
 | B-only prefetch / double buffer | +1-3% | M |
 | N bucketing / PD cache | first-run only | S |
 | Make the N dispatch the default (still needs both envs) | +1% at pp512 | S |
@@ -205,6 +252,22 @@ reachable without XMX or a better GEMM kernel.
   `-r 3` reference and was measured at `93865cad3`.
 - Same pp512 FA off has ranged 31.4-33.7 t/s across sessions. The pp1024
   numbers drift by 1-2 t/s between sessions.
+- The 22-23.5 t/s readings were a CPU0 cap, not the code. `cpu0` had
+  `scaling_max_freq=400000`; `cpu1-3` were 4.4 GHz and the E-cores 3.3 GHz.
+  `intel_pstate` `max_perf_pct=100` and `platform_profile=performance` were
+  fine. Restoring `policy0/scaling_max_freq` to 4400000 returned pp512 to the
+  32-35 range. Check `cpu0` before trusting a slow run.
+- The PPL is model-sensitive: default 5.8692; glue 5.8948; f32 fused 5.8986;
+  half2 decode 5.9432; softmax 5.9213. The differences are sum-order or
+  dequant rounding, not kernel bugs. The half2 and softmax are opt-in or
+  reverted.
+- The GLU is already fused through `ggml_situ_split_q8_0`; the down consumes
+  Q8_0. The `CTRL_NORM` matcher is dead: `control()` splits the down
+  projection instead of the `RMS_NORM RMS_NORM CONCAT`. The down + weighted
+  sum is the remaining expert fusion; the chain is
+  `MUL_MAT_ID -> MUL(weights) -> VIEW_2D x K -> ADD`, not `SUM_ROWS`.
+- Depth 3 (4 slots, 1628.94 MiB) measured 33.20 against 32.70 for depth 2 in
+  one pair; the ring cost is +407 MiB. The +1.5% is inside noise.
 - The batched oneDNN run and the earlier PPL work triggered an OOM in
   `llama-perplexity -c 64` (n_seq=32 on the 7.5 GiB host). The `-c 256` runs
   completed.

@@ -164,6 +164,32 @@ PPL: grouped 5.8628, per-matmul 7.7410 against 7.7726, down-fused per-matmul
 5.8749 against 5.8692. The NVFP4 `fg_stage_a` pair order was corrected to
 match the int8 branch.
 
+## Glue and MMID vectorization
+
+The glue kernels use `float4`: RELBIAS's 16-value dot, MIX's two `i` loops,
+CTRL_TAIL's four hidden elements, and the short CONV's four channels. The
+expert pack reads two `float4` and writes one `half8`; the MMID src1/dst row
+copies are `float4`; the SiTU flat kernel is `float4`. In one session the base
+pp512 moved from 32.70 to 34.2-34.7 and the grouped pp256 from 27.2 to 28.3;
+PPL stayed 5.8948. The conv was neutral (34.25 vs 34.68).
+
+The softmax `float4` was tried and reverted: pp1024 38.42, but
+`test-backend-ops -o SOFT_MAX` was 137/79, all the `sinks=1` cases
+(0.0014-0.0050 vs 1e-6). The block/lane sum order and the sink term break the
+test. A second attempt must keep the scalar sum order (or fold the sink).
+
+The fusion audit: the GLU is already fused through
+`ggml_situ_split_q8_0` (the down consumes Q8_0), so the remaining GLU-into-down
+would read the gate/up F32 in the down B pack and save about 2 GB. The down +
+weighted sum is open: the chain is
+`MUL_MAT_ID -> MUL(weights) -> VIEW_2D x K -> ADD`, not `SUM_ROWS`; the
+expert-major output is about 1.8 GB and `mmid_host_run::finish` could apply
+the weights and accumulate into the final `[n_embd, n_tokens]`. The
+`CTRL_NORM` matcher is dead because `control()` splits the down projection
+(no `RMS_NORM RMS_NORM CONCAT`). The relbias+softmax/QK is the `-fa on` path
+(the full fusion, slower here). Router+topk, the attn gate, norm+add,
+norm+matmul and the clip ops are the other unfused chains.
+
 ## Why the F16 build was slower pre-ring
 
 Historical: this was measured with the experts on the GPU (`-ncmoe 99`),

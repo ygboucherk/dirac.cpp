@@ -79,3 +79,28 @@ reductions in the fusions were speed-neutral.
   `(T + n_conv - 1) * ch`.
 - The NVFP4 F16 route and the shared F16 activation cache remove a few more GB
   (not re-tabulated); the measured speed was neutral within the session noise.
+
+## Fusion audit
+
+The GLU is already fused. `build_moe_ffn` uses `ggml_situ_split_q8_0` (SiTU
+and Q8_0 in one op) by default, and the down consumes Q8_0, so the F32 GLU
+pass is gone. The remaining GLU-into-down would read the gate/up F32 in the
+down B pack and apply SiTU there, saving about 2 GB.
+
+The down + weighted sum is not fused. The chain is
+`MUL_MAT_ID down -> MUL(weights) -> VIEW_2D x K -> ADD`, not `SUM_ROWS`. The
+expert-major down output is about 1.8 GB; `mmid_host_run::finish` could apply
+the weights and accumulate into the final `[n_embd, n_tokens]` (atomics or a
+temp), dropping the `mul` and the adds.
+
+The `CTRL_NORM` matcher is dead. `control()` in the model splits the down
+projection (`build_lora_mm(down_cur, cur_norm)` + `build_lora_mm(down_msg,
+rms_norm(msg))` + `add`), so the `RMS_NORM RMS_NORM CONCAT` chain does not
+exist. The split avoids the concat copy; the matcher cannot fire.
+
+Other unfused chains: relbias+softmax and QK+relbias+softmax (the `-fa on`
+path is the full fusion, but slower here), router+topk, the attn gate
+(matmul+sigmoid+mul), residual+RMS norm, RMS norm+matmul, the
+qk_clip/rel_clip/log_scale, `get_rows`+embedding, and `CONT`+softmax. The
+existing fusions are MIX, RELBIAS, CONV, CTRL_TAIL, the dense GLU,
+`add_unary_mul`, the RMS scale/mul variants, the MMID GEMM and the FA path.
