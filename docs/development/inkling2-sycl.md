@@ -193,10 +193,14 @@ current pp reference is the README head table at `730ce1c9a`.
 
 The fusion audit: the GLU is already fused through
 `ggml_situ_split_q8_0` (the down consumes Q8_0), so the remaining GLU-into-down
-would read the gate/up F32 in the down B pack and save about 2 GB.
-`ggml_situ_split_q8_0` itself writes a full F32 `tmp` and reads it back before
-the quantize; the audit estimated about 1 GB per pp1024 pass. A fused
-SiTU+Q8_0 block write would remove that temp. The down +
+would read the gate/up F32 in the down B pack and save about 2 GB. The SiTU+Q8_0
+op used to write a full F32 `tmp` and read it back before the quantize (about
+1 GB per pp1024 pass). The SYCL kernel now computes a whole Q8_0 block per work
+item: the SiTU values stay in a 32-element local array and go straight to the
+quantizer, so the F32 pass is gone. `test-backend-ops -o SITU` is 6/6, and a
+standalone CPU-vs-SYCL check of the contiguous and the merged gate/up view
+layouts is bit-exact. The model-level pp is neutral within noise (35.25/39.64
+old against 35.37/39.75 new at pp512/1024, `-r 3 -fa off`). The down +
 weighted sum is open: the chain is
 `MUL_MAT_ID -> MUL(weights) -> VIEW_2D x K -> ADD`, not `SUM_ROWS`; the
 expert-major output is about 1.8 GB and `mmid_host_run::finish` could apply

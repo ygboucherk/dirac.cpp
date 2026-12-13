@@ -90,9 +90,10 @@ The GLU is already fused. `build_moe_ffn` uses `ggml_situ_split_q8_0` (SiTU
 and Q8_0 in one op) by default, and the down consumes Q8_0, so the F32 GLU
 pass is gone. The remaining GLU-into-down would read the gate/up F32 in the
 down B pack and apply SiTU there, saving about 2 GB. The SiTU+Q8_0 op itself
-writes a full F32 `tmp` and reads it back before the quantize; the audit
-estimated about 1 GB per pp1024 pass. A fused block write would remove the
-temp.
+used to write a full F32 `tmp` and read it back before the quantize; the audit
+estimated about 1 GB per pp1024 pass. The SYCL kernel now computes a whole
+Q8_0 block per work item and writes it directly, so the F32 temp pass is gone
+(not re-tabulated).
 
 The down + weighted sum is not fused. The chain is
 `MUL_MAT_ID down -> MUL(weights) -> VIEW_2D x K -> ADD`, not `SUM_ROWS`. The

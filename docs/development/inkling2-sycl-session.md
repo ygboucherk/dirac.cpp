@@ -263,9 +263,16 @@ the code.
 - The GLU is already fused: `build_moe_ffn` uses `ggml_situ_split_q8_0`
   (default `GGML_SITU_Q8_0=1`) and the down consumes Q8_0. The F32 GLU pass
   is gone. The remaining GLU-into-down would read the gate/up F32 in the down
-  B pack and save about 2 GB. The `ggml_situ_split_q8_0` op writes a full
-  F32 `tmp` and reads it back before the quantize (about 1 GB per pp1024
-  pass); a fused SiTU+Q8_0 block write would remove it.
+  B pack and save about 2 GB. The `ggml_situ_split_q8_0` op used to write a
+  full F32 `tmp` and read it back before the quantize (about 1 GB per pp1024
+  pass). The SYCL kernel now computes a whole Q8_0 block per work item and
+  writes it directly, so the F32 pass is gone. `test-backend-ops -o SITU` is
+  6/6, and a standalone CPU-vs-SYCL check of the contiguous and the merged
+  gate/up view layouts is bit-exact. A same-session A/B (`-p 512,1024 -n 0
+  -ngl 99 -r 3 -fa off`) is neutral: old 35.25/39.64, new 35.37/39.75 t/s,
+  with a 0.3 t/s run-to-run spread. PPL (`prompt2.txt`, `-c 256`, 3 chunks)
+  old 5.8901 against new 5.8844/5.8859; repeated new runs scatter by 0.0015
+  and the earlier `40934b1cf` run measured 5.8874, so this is neutral too.
 - The down + weighted sum is open. The chain is
   `MUL_MAT_ID down -> MUL(weights) -> VIEW_2D x K -> ADD`, not `SUM_ROWS`.
   The expert-major down output is about 1.8 GB; `mmid_host_run::finish` can

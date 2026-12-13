@@ -1098,9 +1098,36 @@ static void situ_op_generic_kernel(
     }
 }
 
-static void situ_q8_0_kernel(const float * x, block_q8_0 * dst, const uint64_t n_blocks, const sycl::nd_item<1> & item_ct1) {
+// one work item computes a whole Q8_0 block, so the activation is not written to memory
+static void situ_q8_0_kernel(
+        const float * x,
+        const float * g,
+        block_q8_0 * dst,
+        const uint64_t n_blocks,
+        const sycl::uint3 blocks_per_row_fd,
+        const uint64_t o0,
+        const uint64_t o1,
+        const float beta,
+        const float lb,
+        const sycl::nd_item<1> & item_ct1) {
     SYCL_GLOBAL_ID_LOOP(n_blocks, item_ct1) {
-        cpy_blck_f32_q8_0((const char *) (x + i*QK8_0), (char *) (dst + i));
+        const sycl::uint2 rc = fast_div_modulo((uint32_t) i, blocks_per_row_fd);
+        const int64_t j0 = rc.x() * o0 + rc.y() * QK8_0;
+        const int64_t j1 = o0 == o1 ? j0 : rc.x() * o1 + rc.y() * QK8_0;
+        float tmp[QK8_0];
+        for (int j = 0; j < QK8_0; j += 4) {
+            const sycl::float4 xv = *reinterpret_cast<const sycl::float4 *>(x + j0 + j);
+            const sycl::float4 gv = *reinterpret_cast<const sycl::float4 *>(g + j1 + j);
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const float gate = xv[u];
+                const float up   = gv[u];
+                const float act  = beta * sycl::tanh(gate / beta) / (1.0f + sycl::exp(-gate));
+                const float aup  = lb > 0.0f ? lb * sycl::tanh(up / lb) : 0.0f;
+                tmp[j + u] = act * aup;
+            }
+        }
+        cpy_blck_f32_q8_0((const char *) tmp, (char *) (dst + i));
     }
 }
 
@@ -1152,38 +1179,25 @@ static void ggml_sycl_op_situ_q8_0(ggml_backend_sycl_context & ctx, ggml_tensor 
 
     GGML_ASSERT(dst->ne[0] == nc && ggml_nrows(dst) == ggml_nrows(src0));
 
+    const int64_t n_blocks = k / QK8_0;
+    if (n_blocks == 0) {
+        return;
+    }
+
     dpct::queue_ptr stream = ctx.stream();
 
     const float * x  = (const float *) src0->data;
     const float * g  = (const float *) src1->data;
     block_q8_0 * yd  = (block_q8_0 *) dst->data;
 
-    ggml_sycl_pool_alloc<float> tmp_alloc(ctx.pool(), (size_t) k);
-    float * tmp = tmp_alloc.get();
+    const sycl::uint3 blocks_per_row_fd = init_fastdiv_values((uint32_t) (nc / QK8_0));
 
-    const uint32_t num_blocks = (uint32_t) ceil_div(k, SYCL_GLU_BLOCK_SIZE);
+    const uint32_t num_blocks = (uint32_t) ceil_div(n_blocks, SYCL_GLU_BLOCK_SIZE);
     const sycl::nd_range<1> launch_range(num_blocks * sycl::range<1>(SYCL_GLU_BLOCK_SIZE),
                                          sycl::range<1>(SYCL_GLU_BLOCK_SIZE));
-    if (o0 == nc && o1 == nc) {
-        stream->parallel_for(launch_range,
-            [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                situ_op_flat_kernel(x, g, tmp, k, beta, lb, item_ct1);
-            });
-    } else {
-        const sycl::uint3 n_fd = init_fastdiv_values((uint32_t) nc);
-        stream->parallel_for(launch_range,
-            [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                situ_op_generic_kernel(x, g, tmp, k, n_fd, o0, o1, beta, lb, item_ct1);
-            });
-    }
-
-    const int64_t n_blocks = k / QK8_0;
-    const uint32_t num_blocks_q8 = (uint32_t) ceil_div(n_blocks, SYCL_GLU_BLOCK_SIZE);
-    const sycl::nd_range<1> q8_range(num_blocks_q8 * sycl::range<1>(SYCL_GLU_BLOCK_SIZE),
-                                     sycl::range<1>(SYCL_GLU_BLOCK_SIZE));
-    stream->parallel_for(q8_range,
+    stream->parallel_for(launch_range,
         [=](sycl::nd_item<1> item_ct1) {
-            situ_q8_0_kernel(tmp, yd, n_blocks, item_ct1);
+            situ_q8_0_kernel(x, g, yd, n_blocks, blocks_per_row_fd, o0, o1, beta, lb, item_ct1);
         });
 }
 
