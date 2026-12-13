@@ -243,6 +243,60 @@ The CPU0 400 MHz cap affected the earlier runs: `cpu0` had
 (depth 3 33.20 vs depth 2 32.70). The 22-23.5 t/s readings were the cap, not
 the code.
 
+## pp1024 launch inventory and timeline
+
+One `--no-warmup -r 1 -fa off` pass, 48 layers, one ubatch. The graph
+dispatches 2,346 SYCL nodes; the device sees about 23,152 kernel scopes
+(logged `[SYCL][OP]` device calls, 22.6 per prompt token, 482 per layer).
+
+| device call | count | share |
+|---|---:|---:|
+| F16 conversion (`to_fp16_sycl`, activation + weight) | 12,066 | 52% |
+| chunked `mul_mat` (plain MUL_MAT + per-expert chunks) | 8,084 | 35% |
+| Q8_1 activation quantize | 1,391 | 6% |
+| other (norm, elementwise, copies, attention glue) | 1,611 | 7% |
+
+The amplification is the expert MMID path: 96 MMID nodes (48 gate_up + 48
+down) loop over up to 128 experts and launch one GEMM per non-empty expert,
+7,204 in total. Of the 8,084 `mul_mat` calls, 5,965 log two `to_fp16`
+conversions (src1 activation and src0 weight) and 136 log one. The wide
+chunks take the library GEMM, which dequantizes the full expert weight to F16
+per call: that is the src0 part of the 12,066 conversions and the ~86 GB temp
+round trip.
+
+CPU/GPU split, same pass shape (36.3 t/s, 28.2 s wall). GPU render busy from
+`/proc/<pid>/fdinfo` (`drm-engine-render`), oneDNN GEMM from
+`ONEDNN_VERBOSE=1` with `sycl::property::queue::enable_profiling()`, host
+phases from `GGML_SYCL_MMID_TIMING=1`:
+
+- GPU busy 23.2 s (82%), idle 5.0 s (18%).
+- oneDNN GEMMs 11.93 s: expert gate_up 5.20, expert down 2.71, and 4.02 for
+  dense/attention/mix/router. The rest of the busy time is the dequant,
+  MMVQ/DMMV, the attention core and glue.
+- Host: 9.72 s blocked in the per-layer router ids readback (`ev.wait` on the
+  in-order queue, 48 layers, 202 ms each), 0.85 s launching the experts
+  (96 MMIDs, 8.9 ms each), 0.003 s sorting. The remaining 17.6 s is dispatch,
+  scheduler copies, queue submission and the final drain, mostly overlapping
+  the GPU.
+
+Per layer (587 ms average): 202 ms CPU-blocked while the GPU runs attention/
+dense/router, 18 ms host sort+launch, 282 ms GPU expert phase (165 ms GEMM +
+117 ms dequant), 104 ms GPU idle/bubble. `perf stat -e task-clock` says the
+pass itself adds only about 7 s of CPU across threads; the host is mostly
+blocked, not computing.
+
+```sh
+GGML_SYCL_MMID_TIMING=1 build-sycl/bin/llama-bench -m ... -p 1024 -n 0 -ngl 99 -r 1 --no-warmup -fa off -v
+# GPU busy: sample /proc/<pid>/fdinfo/* for drm-engine-render while it runs
+# oneDNN: ONEDNN_VERBOSE=1 with sycl::property::queue::enable_profiling() on the queue
+```
+
+SIMD: the hot GEMM uses packed fp16 (oneDNN `attr-fpmath:f16`), the glue
+uses `float4`/`half8` and 32-wide sub-groups, so the vector width is used.
+The 12% of the ~3 TFLOPS FP16 peak comes from occupancy and latency: one
+expert GEMM at N=64 is 36 work-groups on 80 EUs. A second queue cannot fix
+that on this driver (see the negative results below).
+
 ## Negative results
 
 - 128x64 tile with 512 threads: 22.33/29.31/31.55 at pp256/512/1024, against
@@ -257,6 +311,24 @@ the code.
   (batch 16: 9.37/11.94/12.46; batch 8: 11.53/14.56/17.00; library
   26.21/32.77/35.97). The A temp (170 MB at batch 16), the `Npad` padding and
   the pack/copy ate the GEMM win. The code was reverted; the env is gone.
+- Wide-N in-GEMM dequant: extending the per-matmul SIMT `FG_SIMT` cap past
+  N=128 for MUL_MAT_ID measured pp512/1024 34.7/36.85 against 36.4/40.84
+  (`-r 3`, `-fa off`); restricting the wide cap to IQ1_S measured
+  35.4/38.8-39.1 against 35.4/39.3. The per-32-column A decode costs more than
+  the F16 temp for wide chunks, so the N <= 128 cap stays. Reverted.
+- Second-queue expert dequant/GEMM pipeline: implemented with an aux in-order
+  queue, two 10.6 MB F16 slots owned by the context, and per-expert events.
+  It ran end to end with plausible pp numbers, but the host launch went from
+  1.38 s to 13.69 s per pp1024 pass: 4 `ext_oneapi_submit_barrier` calls per
+  expert at about 0.5 ms each on this Level Zero driver (28.8k events).
+  pp512/1024 was 32.1/37.8 against 35.6/39.6 without it. Reverted.
+- Cross-queue concurrency probe (standalone SYCL): one context, two
+  in-order queues, one out-of-order queue, a heavy kernel with 1 to 80
+  work-groups, and a 1 GiB copy. Two independent kernels take exactly 2x one
+  kernel on two queues (305.3 vs 152.3 ms) and on an out-of-order queue
+  (302.8 ms); copy plus kernel on another queue is 190.5 vs 189.9 ms serial.
+  The i915/Level Zero stack serializes submissions, so the second-stream item
+  cannot be built at the SYCL level. A static two-queue split would not help.
 
 ## Fusion audit
 
@@ -300,7 +372,7 @@ the code.
 | item | potential | effort |
 |---|---:|---|
 | K-split the per-matmul tile (36 work-groups at N=64, ~45% occupancy) | +5-10% | M-L |
-| Out-of-order queue / second stream (overlap pack/copy and GEMM) | +5-10% | L |
+| Out-of-order queue / second stream (blocked: the driver serializes submissions, probe 1.00x) | 0 | - |
 | Down MMID + weighted sum (`MUL`/views/adds, the 1.8 GB expert-major output) | +2% | M |
 | Write dst through the row map (drop the contiguous copies) | +2-4% | M |
 | Gate/up pack dedup (8x) or the down GLU into the B pack | +1-2% | M |
