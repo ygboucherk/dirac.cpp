@@ -150,11 +150,13 @@ pulls it into page cache without changing the pinned ring. The direct fill does
 not read ahead, because its whole point is to stay out of the page cache.
 `GGML_SYCL_GATEUP_KSLICE` is the opt-in gate_up K-slice: for K=2304 it uses
 the 4+5 superblock split (K=1024 + 1280), otherwise 3-superblock slabs,
-accumulated with oneDNN sum post-ops. The gate requires `src1_ncols > 16` and
-`ne10 >= 3*QK_K`; `GGML_SYCL_GATEUP_KSLICE_CHECK=1` compares the first expert
-of each type with the full path. The branch also requires F32 src1, while the
-post-head gate_up F16 activation cache supplies F16 rows, so the K-slice is
-currently bypassed on the Inkling gate_up path. See `inkling2-sycl-session.md`.
+accumulated with oneDNN sum post-ops. The gate requires `src1_ncols > 16`,
+`ne10 >= 3*QK_K` and `ne10 % (3*QK_K) == 0`, on the gate_up types IQ1_S,
+IQ2_XXS, IQ2_XS and IQ2_S; `GGML_SYCL_GATEUP_KSLICE_CHECK=1` compares the
+first expert of each type with the full path. The branch also requires F32
+src1, while the post-head gate_up F16 activation cache supplies F16 rows, so
+the K-slice is currently bypassed on the Inkling gate_up path. See
+`inkling2-sycl-session.md`.
 
 The ring stores raw host bytes. There is no CPU conditioning and no Q8_0 or F32
 bank mode.

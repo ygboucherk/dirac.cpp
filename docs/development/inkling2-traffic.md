@@ -10,10 +10,13 @@ of the build after `72f33fe5b`.
 
 - The graph has 48 layer executions: the 24 physical layers, with the loop core
   (layers 6-17) run three times.
-- The fusions that fire on SYCL are `MIX`, `RELBIAS`, `CONV` (static and
-  dynamic) and `CTRL_TAIL`. The `CTRL_NORM` matcher is unused. A fused kernel
-  reads its external sources and writes the final destination; the elided
-  intermediates are not counted.
+- The Inkling2 glue chains that fire on SYCL in this snapshot are `MIX`,
+  `RELBIAS`, `CONV` (static and dynamic) and `CTRL_TAIL`. The `CTRL_NORM`
+  matcher is unused. A fused kernel reads its external sources and writes the
+  final destination; the elided intermediates are not counted. Later fusions
+  (`ADD + SOFT_MAX`, `MUL + L2_CLIP`, the MoE epilogue, topk-moe and the
+  post-head compact SITU/epilogue folds) are listed in Fusion audit / Changes
+  since and are not re-tabulated here.
 - The shapes: `E=2304`, `H=24`, `KV=8`, `D=128`, `FF=1152`, `TOPK=8`,
   `T=1024`, `n_rel=16`, `n_conv=4`.
 - A temporary graph walk (`GGML_SCHED_STATS`) summed the scheduler's per-op
@@ -125,8 +128,8 @@ relevant working sets are:
   staging remains for grouped and debug paths. The post-head compact folds
   still write one 75.5 MB (72 MiB) expert-major buffer per MMID for the
   epilogue/SITU consumers, but skip the extra 72 MiB scatter copy into the
-  original dst layout. The gate_up F16 activation cache adds one 4.5 MiB (4.7 MB) buffer
-  per split (fits the 12 MiB L3);
+  original dst layout. The gate_up F16 activation cache adds one 4.5 MiB
+  (4.7 MB) buffer per split (fits the 12 MiB L3);
 - packed B for the fused tile: 144 KiB for the down, 288 KiB for the gate_up;
 - down weights: 0.71 MiB for a Q2_0 expert, 1.42 MiB (1.49 MB) for an NVFP4
   expert.
@@ -134,9 +137,11 @@ relevant working sets are:
 The gate_up K-slice (`3194e287a`, opt-in) keeps the same 130.5 GB temp traffic
 but uses a 3.5 MiB slab per expert (`49549bdd2` uses up to 5.6 MiB with the
 4+5 split). It requires F32 src1, so the post-head gate_up F16 activation
-cache bypasses it on the current gate_up path. The 75.5 MB (72 MiB) compact
-MMID buffers and the temp account for most of the traffic that cannot be cache
-resident; full 72 MiB `src1` staging remains only for grouped and debug paths. The small packed B buffers fit L2 when not
+cache bypasses it on the current gate_up path.
+
+The 75.5 MB (72 MiB) compact MMID buffers and the temp account for most of the
+traffic that cannot be cache resident; full 72 MiB `src1` staging remains only
+for grouped and debug paths. The small packed B buffers fit L2 when not
 evicted. The relative-bias source table is 64 KiB and fits L2, Rcur is 1.5 MiB
 and fits L3, and the streaming object is the ~100 MB gathered `kq_b` output.
 

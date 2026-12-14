@@ -317,6 +317,12 @@ superblocks) for the 2304 x 2304 gate_up shape; oneDNN GEMMs accumulate into
 the output with a sum post-op (`DnnlGemmWrapper::row_gemm_kslice`,
 `append_sum`). The default path was unchanged at that commit (`3194e287a`).
 
+Note: the check, RMS and PPL results below are pre-cache measurements. The
+K-slice branch requires F32 src1, while the post-head gate_up F16 activation
+cache converts the gate_up activation to F16 before the per-expert GEMM, so
+the branch (and `GGML_SYCL_GATEUP_KSLICE_CHECK`) is bypassed on the current
+Inkling gate_up path; it remains a probe for F32-src1 MMID calls.
+
 The standalone probe, full temp write+GEMM per gate_up expert, was ~0.87-0.90
 ms isolated and ~0.90-0.92 ms with a K=768 slab; with continuous CPU fill into
 shared USM it was ~1.14 ms full against ~0.90 ms for K=768. K=128 and K=256
@@ -341,11 +347,6 @@ dequant helpers use the coalesced `il = tid % 4, ib = tid / 4` mapping.
 Per-expert MMID now gathers each expert's `src1` rows into a small reused
 buffer instead of staging the full 72 MiB gate_up / 9.6 MiB down buffer;
 grouped and check paths still stage the full buffer.
-
-Note: the K-slice branch requires F32 src1. The post-head gate_up F16
-activation cache converts the gate_up activation to F16 before the per-expert
-GEMM, so the branch (and `GGML_SYCL_GATEUP_KSLICE_CHECK`) is bypassed on the
-current Inkling gate_up path; it remains a probe for F32-src1 MMID calls.
 
 Rejected experiments (do not retry; full measurements are in
 `inkling2-sycl-session.md`):

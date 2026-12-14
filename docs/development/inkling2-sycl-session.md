@@ -570,7 +570,11 @@ The clock headroom is 950 -> 1200 MHz (up to +26%). The oneDNN GEMMs are
   fused against 5.8851 eager; the temp-0 answer is identical and the pp
   difference is inside the noise.
 
-## Cache residency audit and gate_up K-slice (2026-12-14)
+## Cache residency audit and gate_up K-slice (2026-12-14, pre-cache)
+
+The K-slice check and PPL numbers in this section are pre-cache measurements;
+the post-head gate_up F16 cache bypasses the K-slice branch (see Audit trial
+pass below).
 
 `clinfo` reports a 480 KiB global memory cache (L2), 64 KiB local memory and
 a 512 max work-group; `lscpu` reports 12 MiB L3 shared with the CPU. The main

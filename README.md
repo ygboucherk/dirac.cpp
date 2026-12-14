@@ -119,10 +119,10 @@ by default because it moves the PPL to 5.9432 against 5.8986 for f32.
 
 The glue kernels (relbias, mix, ctrl_tail, short conv), the expert pack, the
 MMID row copies, the softmax, the elementwise add/mul, the L2 clip, the
-concat and the unary-mul gate are vectorized. In one session the opt-in
-gate_up `FG_SIMT` route is ahead of the library at pp512 (34.7 vs 34.2) and
-the grouped pp256 is 28.3; the head table above is the default route (down
-fused, gate_up on the library).
+concat and the unary-mul gate are vectorized. In one earlier session/build
+the opt-in gate_up `FG_SIMT` route was ahead of the library at pp512
+(34.7 vs 34.2) and the grouped pp256 was 28.3; the head table above is the
+default route (down fused, gate_up on the library).
 The softmax float4 passes `test-backend-ops -o SOFT_MAX` (214/214) with the
 per-token sink fix; the CPU one-element sink branch was fixed so the backend
 test passes too. The `ADD + SOFT_MAX` attention-bias and `MUL + L2_CLIP`
@@ -157,16 +157,17 @@ The grouped `MMID_SIMT=1` route is used only while the average expert width is
 at most 16; above that the per-expert per-matmul route is used. The grouped
 numbers are in the session doc, not in the table above.
 
-The gate_up route is neutral against the head table, not a speed win. The
-same-session `-r 1` A/B is a wash (pp256 25.81 vs 26.31, pp512 33.80 vs
-34.07, pp1024 37.06 vs 37.05). The `-r 3` rows here are from an older
-session and lower than the current head table at pp1024 and pp2048
-(35.66/31.03 against 42.4/36.5); the session is slower, and an earlier
-full-table session measured the default path at 36.32/30.85, also below the
-head table. The down projection is the default
-fused route now: the head table above includes it, it removes 65 GB of F16
-temp, and it is neutral in time. The grouped variant and the per-type
-details are in `docs/development/inkling2-sycl.md`.
+In earlier sessions the opt-in gate_up route was neutral against the library,
+not a speed win; one same-session `-r 1` A/B was a wash (pp256 25.81 vs 26.31,
+pp512 33.80 vs 34.07, pp1024 37.06 vs 37.05). With the post-head gate_up F16
+activation cache (`722a43d4c`) it measured slower (42.41 vs 43.14 t/s), so it
+stays opt-in and off by default. The `-r 3` rows here are from an older session
+and lower than the current head table at pp1024 and pp2048 (35.66/31.03
+against 42.4/36.5); the session is slower, and an earlier full-table session
+measured the default path at 36.32/30.85, also below the head table. The down
+projection is the default fused route now: the head table above includes it,
+it removes 65 GB of F16 temp, and it is neutral in time. The grouped variant
+and the per-type details are in `docs/development/inkling2-sycl.md`.
 
 ## Build (CPU, icx/icpx)
 
