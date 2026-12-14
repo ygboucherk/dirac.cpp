@@ -6,7 +6,7 @@ dispatch, the down fused path, the vectorized dot/glue/pack/SiTU kernels, the
 env-gated half2 A decode, the remaining elementwise/softmax vectorization,
 the attention-bias and L2-clip folds, and the fusion audit (the GLU is
 already fused, the CTRL_NORM matcher is dead, the down + weighted sum is
-open). The code details are in `inkling2-sycl.md`; the historical GEMM audit
+fused). The code details are in `inkling2-sycl.md`; the historical GEMM audit
 is in `inkling2-sycl-gemm-audit.md`. This file is the session state, the
 measurements, and the remaining work.
 
@@ -387,11 +387,35 @@ The clock headroom is 950 -> 1200 MHz (up to +26%). The oneDNN GEMMs are
   with a 0.3 t/s run-to-run spread. PPL (`prompt2.txt`, `-c 256`, 3 chunks)
   old 5.8901 against new 5.8844/5.8859; repeated new runs scatter by 0.0015
   and the earlier `40934b1cf` run measured 5.8874, so this is neutral too.
-- The down + weighted sum is open. The chain is
-  `MUL_MAT_ID down -> MUL(weights) -> VIEW_2D x K -> ADD`, not `SUM_ROWS`.
-  The expert-major down output is about 1.8 GB; `mmid_host_run::finish` can
-  apply the weights and accumulate into the final `[n_embd, n_tokens]`
-  (atomics or a temp), dropping the `mul` and the adds.
+- The down + weighted sum is fused (`ggml_sycl_fuse_moe_epilogue`). The chain
+  is `MUL_MAT_ID down -> MUL(scale) -> MUL(weights) -> VIEW_2D x K -> ADD`,
+  not `SUM_ROWS`. One kernel writes `[n_embd, n_tokens]` directly: one
+  work-group per token, serial over the K experts in the graph's mul-then-add
+  order. The matcher requires the exact shape chain (`[n_embd, K, n_tokens]`
+  down output, `[1, K, n_tokens]` F32 contiguous scale and weights, `K` views
+  at `v*nb[1]`, the linear add chain) and runs `ggml_can_fuse_subgraph` plus
+  `ggml_sycl_check_fusion_memory_ranges`; the views are graph nodes, so they
+  are in the op list. This drops 2 mul and K-1 add launches per layer, about
+  415 MB of traffic per layer at pp1024 (10 GB per pass). The expert-major
+  output itself remains; folding it into `mmid_host_run::finish` is the next
+  step.
+  - `GGML_SYCL_DEBUG=1` reports 24 fusions per pass (one per layer),
+    `n_embd = 2304, K = 8`, with and without the per-expert scale.
+  - pp512 is neutral within the 1.5 t/s run-to-run spread: 26.59/28.44 fused
+    against 27.88/28.33 eager.
+  - PPL (`prompt2.txt`, `-c 256`, 3 chunks) is fused 5.8956 against eager
+    5.8880; four earlier fused runs were 5.8947/5.8953/5.8978/5.9000 against
+    5.8845/5.8861/5.8874 eager. The gap is small but consistent. Comparing
+    the eager chain with the same formula on the same tensors, the element
+    differences are at the last bit of the summed terms (the muls and adds
+    round to memory one by one, the fused kernel keeps them in registers), so
+    the shift comes from the router's discrete top-k reacting to last-bit
+    changes; the CPU backend lands at 5.9171 on the same chunks, so
+    backend-level spread is larger than this. The temp-0 answer is unchanged
+    (`The capital of France is Paris.`).
+  - ggml-alloc aliases the two MUL outputs with the MMID output in place. The
+    fusion reads the raw MMID output before the skipped muls would write it,
+    and nothing reads that buffer afterwards.
 - The `CTRL_NORM` matcher is dead: `control()` splits the down projection
   (`build_lora_mm(down_cur, cur_norm)` + `build_lora_mm(down_msg,
   rms_norm(message))` + add), so the `RMS_NORM RMS_NORM CONCAT` chain does
@@ -415,7 +439,7 @@ The clock headroom is 950 -> 1200 MHz (up to +26%). The oneDNN GEMMs are
 |---|---:|---|
 | K-split the per-matmul tile (36 work-groups at N=64, ~45% occupancy) | +5-10% | M-L |
 | Out-of-order queue / second stream (blocked: the driver serializes submissions, probe 1.00x) | 0 | - |
-| Down MMID + weighted sum (`MUL`/views/adds, the 1.8 GB expert-major output) | +2% | M |
+| Down MMID + weighted sum: fold the 1.8 GB expert-major output into `mmid_host_run::finish` (the epilogue itself is fused) | +2% | M |
 | Write dst through the row map (drop the contiguous copies) | +2-4% | M |
 | Gate/up pack dedup (8x) or the down GLU into the B pack | +1-2% | M |
 | Dense wide-N tile / oneDNN tuning | +2-4% | L |

@@ -201,10 +201,16 @@ quantizer, so the F32 pass is gone. `test-backend-ops -o SITU` is 6/6, and a
 standalone CPU-vs-SYCL check of the contiguous and the merged gate/up view
 layouts is bit-exact. The model-level pp is neutral within noise (35.25/39.64
 old against 35.37/39.75 new at pp512/1024, `-r 3 -fa off`). The down +
-weighted sum is open: the chain is
-`MUL_MAT_ID -> MUL(weights) -> VIEW_2D x K -> ADD`, not `SUM_ROWS`; the
-expert-major output is about 1.8 GB and `mmid_host_run::finish` could apply
-the weights and accumulate into the final `[n_embd, n_tokens]`. The
+weighted sum is fused: the chain is
+`MUL_MAT_ID -> MUL(scale) -> MUL(weights) -> VIEW_2D x K -> ADD x K-1`, and
+`ggml_sycl_fuse_moe_epilogue` matches it. The views are graph nodes (the
+scheduler skips them as no-ops), so the op list contains them. One kernel
+writes `[n_embd, n_tokens]` directly: one work-group per token, serial over
+the K experts, so the mul-then-add order per element is the graph's. Skipping
+the tail saves 2 mul and K-1 add launches per layer and reads the
+expert-major output once. ggml-alloc aliases the MUL outputs with the MMID
+output in place, which is harmless: the fused kernel reads the raw MMID
+output before anything writes it, and nothing reads the buffer after. The
 `CTRL_NORM` matcher is dead because `control()` splits the down projection
 (no `RMS_NORM RMS_NORM CONCAT`). The attention bias add is folded into the
 softmax (`ADD + SOFT_MAX`), and the clip's scale mul into the L2 clip

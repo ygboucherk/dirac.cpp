@@ -95,11 +95,14 @@ estimated about 1 GB per pp1024 pass. The SYCL kernel now computes a whole
 Q8_0 block per work item and writes it directly, so the F32 temp pass is gone
 (not re-tabulated).
 
-The down + weighted sum is not fused. The chain is
-`MUL_MAT_ID down -> MUL(weights) -> VIEW_2D x K -> ADD`, not `SUM_ROWS`. The
-expert-major down output is about 1.8 GB; `mmid_host_run::finish` could apply
-the weights and accumulate into the final `[n_embd, n_tokens]` (atomics or a
-temp), dropping the `mul` and the adds.
+The down + weighted sum is fused. The chain is
+`MUL_MAT_ID down -> MUL(scale) -> MUL(weights) -> VIEW_2D x K -> ADD x K-1`,
+not `SUM_ROWS`. One kernel now reads the expert-major output once and writes
+`[n_embd, n_tokens]`: the two muls (2 x 75.5 MB read and write at pp1024) and
+the adds (7 x 18.9 MB read and 9.4 MB write) are gone, about 415 MB per
+layer, 10 GB per pass. The expert-major output itself is still written by the
+MMID; `mmid_host_run::finish` could apply the weights and accumulate into the
+final tensor (atomics or a temp) to drop it too.
 
 The `CTRL_NORM` matcher is dead. `control()` in the model splits the down
 projection (`build_lora_mm(down_cur, cur_norm)` + `build_lora_mm(down_msg,

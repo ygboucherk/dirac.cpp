@@ -587,12 +587,205 @@ static bool ggml_sycl_check_fusion_memory_ranges(const ggml_cgraph * cgraph, con
     return is_ok;
 }
 
+// MUL(scale) MUL(weights) VIEW x n_used ADD x (n_used-1): the MoE down-projection epilogue.
+// The graph reads the expert-major [n_embd, n_used, n_tokens] output n_used times; one kernel
+// writes moe_out, keeping the same mul-then-add order per element.
+struct ggml_sycl_moe_epilogue_args {
+    const ggml_tensor * experts = nullptr; // [n_embd, n_used, n_tokens]
+    const ggml_tensor * scale   = nullptr; // [1, n_used, n_tokens], may be null
+    const ggml_tensor * weights = nullptr; // [1, n_used, n_tokens]
+    ggml_tensor *       dst     = nullptr; // [n_embd, n_tokens]
+    int                 n_nodes = 0;
+};
+
+// one work-group per token, serial over the experts
+static void moe_epilogue_kernel(const float * experts, const float * scale, const float * weights, float * dst,
+                                const int n_embd, const int n_used, const int64_t s_expert, const int64_t s_token,
+                                const sycl::nd_item<1> & item_ct1) {
+    const int64_t tok = item_ct1.get_group(0);
+    const int     tid = item_ct1.get_local_id(0);
+    const int     nth = item_ct1.get_local_range(0);
+
+    const float * e = experts + tok*s_token;
+    const float * w = weights + tok*n_used;
+    const float * s = scale ? scale + tok*n_used : nullptr;
+    float       * o = dst + tok*n_embd;
+
+    for (int j = tid; j < n_embd; j += nth) {
+        float acc = e[j];
+        if (s) {
+            acc *= s[0];
+        }
+        acc *= w[0];
+        for (int i = 1; i < n_used; ++i) {
+            float v = e[j + i*s_expert];
+            if (s) {
+                v *= s[i];
+            }
+            v *= w[i];
+            acc += v;
+        }
+        o[j] = acc;
+    }
+}
+
+static void ggml_sycl_op_moe_epilogue(ggml_backend_sycl_context & ctx, const ggml_sycl_moe_epilogue_args & args) {
+    GGML_ASSERT(args.experts->type == GGML_TYPE_F32 && args.weights->type == GGML_TYPE_F32);
+
+    const int n_embd = (int) args.experts->ne[0];
+    const int n_used = (int) args.experts->ne[1];
+    const int n_tok  = (int) args.experts->ne[2];
+
+    const float * experts_d = (const float *) args.experts->data;
+    const float * scale_d   = args.scale ? (const float *) args.scale->data : nullptr;
+    const float * weights_d = (const float *) args.weights->data;
+    float       * dst_d     = (float *) args.dst->data;
+
+    const int64_t s_expert = args.experts->nb[1] / sizeof(float);
+    const int64_t s_token  = args.experts->nb[2] / sizeof(float);
+
+    queue_ptr stream = ctx.stream();
+    ggml_sycl_set_device(ctx.device);
+
+    const sycl::range<1> block_dims(256);
+    const sycl::range<1> block_nums(n_tok);
+    stream->parallel_for(sycl::nd_range<1>(block_nums * block_dims, block_dims),
+                         [=](sycl::nd_item<1> item_ct1) {
+                             moe_epilogue_kernel(experts_d, scale_d, weights_d, dst_d, n_embd, n_used, s_expert,
+                                                 s_token, item_ct1);
+                         });
+}
+
+static bool ggml_sycl_moe_epilogue_match(const ggml_cgraph * cgraph, int i, ggml_sycl_moe_epilogue_args & args) {
+    const ggml_tensor * mul0 = cgraph->nodes[i];
+    if (mul0->op != GGML_OP_MUL || mul0->src[0] == nullptr || mul0->src[1] == nullptr) {
+        return false;
+    }
+
+    // the per-expert scale of build_lora_mm_id is a MUL of its own, before the router weights
+    int                 i_wmul = i;
+    const ggml_tensor * scale  = nullptr;
+    if (i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_MUL &&
+        cgraph->nodes[i + 1]->src[0] == mul0) {
+        scale  = mul0->src[1];
+        i_wmul = i + 1;
+    }
+
+    const ggml_tensor * wmul    = cgraph->nodes[i_wmul];
+    const ggml_tensor * experts = mul0->src[0];
+    const ggml_tensor * prev    = i_wmul == i ? experts : mul0;
+    if (wmul->src[0] != prev && wmul->src[1] != prev) {
+        return false;
+    }
+    const ggml_tensor * weights = wmul->src[0] == prev ? wmul->src[1] : wmul->src[0];
+
+    if (experts->type != GGML_TYPE_F32 || weights->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(experts) || !ggml_is_contiguous(weights) ||
+        experts->ne[3] != 1 || weights->ne[3] != 1) {
+        return false;
+    }
+
+    const int64_t n_embd = experts->ne[0];
+    const int64_t n_used = experts->ne[1];
+    const int64_t n_tok  = experts->ne[2];
+    // the op list is capped by ggml_can_fuse_subgraph
+    if (n_used < 2 || n_used >= 16 || n_embd <= 0 || n_tok <= 0) {
+        return false;
+    }
+    // the per-expert scale and the router weights broadcast over dim 0
+    if (weights->ne[0] != 1 || weights->ne[1] != n_used || weights->ne[2] != n_tok) {
+        return false;
+    }
+    if (scale && (scale->type != GGML_TYPE_F32 || !ggml_is_contiguous(scale) || scale->ne[0] != 1 ||
+                  scale->ne[1] != n_used || scale->ne[2] != n_tok || scale->ne[3] != 1)) {
+        return false;
+    }
+
+    const int i_view = i_wmul + 1;
+
+    // every expert is a strided view of the weighted down output
+    for (int64_t v = 0; v < n_used; ++v) {
+        if (i_view + v >= cgraph->n_nodes) {
+            return false;
+        }
+        const ggml_tensor * view = cgraph->nodes[i_view + v];
+        if (view->op != GGML_OP_VIEW || view->view_src != wmul || view->view_offs != (size_t) v*wmul->nb[1] ||
+            view->type != GGML_TYPE_F32 || view->ne[0] != n_embd || view->ne[1] != n_tok ||
+            view->ne[2] != 1 || view->ne[3] != 1) {
+            return false;
+        }
+    }
+
+    // then a linear chain of adds, in expert order
+    const int     i_add = i_view + (int) n_used;
+    ggml_tensor * dst   = nullptr;
+    for (int64_t v = 1; v < n_used; ++v) {
+        if (i_add + v - 1 >= cgraph->n_nodes) {
+            return false;
+        }
+        ggml_tensor *       add      = cgraph->nodes[i_add + v - 1];
+        const ggml_tensor * prev_add = v == 1 ? cgraph->nodes[i_view] : cgraph->nodes[i_add + v - 2];
+        const ggml_tensor * view     = cgraph->nodes[i_view + v];
+        if (add->op != GGML_OP_ADD ||
+            !((add->src[0] == prev_add && add->src[1] == view) ||
+              (add->src[1] == prev_add && add->src[0] == view))) {
+            return false;
+        }
+        dst = add;
+    }
+    if (dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) || dst->ne[0] != n_embd || dst->ne[1] != n_tok ||
+        dst->ne[2] != 1 || dst->ne[3] != 1) {
+        return false;
+    }
+
+    std::vector<ggml_op> ops;
+    ops.push_back(GGML_OP_MUL);
+    if (scale) {
+        ops.push_back(GGML_OP_MUL);
+    }
+    ops.insert(ops.end(), (size_t) n_used, GGML_OP_VIEW);
+    ops.insert(ops.end(), (size_t) n_used - 1, GGML_OP_ADD);
+
+    const int n_nodes      = (int) ops.size();
+    const int out_nodes[1] = { i_add + (int) n_used - 2 };
+    if (!ggml_can_fuse_subgraph(cgraph, i, n_nodes, ops.data(), out_nodes, 1) ||
+        !ggml_sycl_check_fusion_memory_ranges(cgraph, i, n_nodes, out_nodes, 1)) {
+        return false;
+    }
+
+    args.experts = experts;
+    args.scale   = scale;
+    args.weights = weights;
+    args.dst     = dst;
+    args.n_nodes = n_nodes;
+    return true;
+}
+
+int ggml_sycl_fuse_moe_epilogue(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i) {
+    ggml_sycl_moe_epilogue_args args;
+    if (!ggml_sycl_moe_epilogue_match(cgraph, i, args)) {
+        return 0;
+    }
+
+    GGML_SYCL_DEBUG("[SYCL] fuse moe_epilogue: node %d, n_embd = %d, n_used = %d, n_tokens = %d, scale = %d\n", i,
+                    (int) args.experts->ne[0], (int) args.experts->ne[1], (int) args.experts->ne[2],
+                    args.scale != nullptr);
+
+    ggml_sycl_op_moe_epilogue(ctx, args);
+    return args.n_nodes - 1;
+}
+
 int ggml_sycl_fuse(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i) {
     if (!g_ggml_sycl_enable_fusion) {
         return 0;
     }
 
-    return ggml_sycl_fuse_topk_moe(ctx, cgraph, i);
+    const int n_topk = ggml_sycl_fuse_topk_moe(ctx, cgraph, i);
+    if (n_topk != 0) {
+        return n_topk;
+    }
+
+    return ggml_sycl_fuse_moe_epilogue(ctx, cgraph, i);
 }
 
 int ggml_sycl_fuse_topk_moe(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i) {

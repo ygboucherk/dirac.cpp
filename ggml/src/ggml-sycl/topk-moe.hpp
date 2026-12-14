@@ -9,4 +9,6 @@ int ggml_sycl_fuse(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i)
 
 int ggml_sycl_fuse_topk_moe(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i);
 
+int ggml_sycl_fuse_moe_epilogue(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i);
+
 #endif  // GGML_SYCL_TOPK_MOE_HPP
