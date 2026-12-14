@@ -349,6 +349,13 @@ The clock headroom is 950 -> 1200 MHz (up to +26%). The oneDNN GEMMs are
   1.38 s to 13.69 s per pp1024 pass: 4 `ext_oneapi_submit_barrier` calls per
   expert at about 0.5 ms each on this Level Zero driver (28.8k events).
   pp512/1024 was 32.1/37.8 against 35.6/39.6 without it. Reverted.
+- Direct O_DIRECT into the ring bank: implemented the per-tensor slot layout
+  (slot offset congruent to the file offset mod the file alignment, plus tail
+  slack), `llama_file::read_at_direct` and a startup self-test that compares
+  a direct read with the bounce read. `pread` into the `SYCL0_shared` bank
+  fails with EFAULT (Bad address): the USM pages are not pinnable by the
+  block layer, so O_DIRECT cannot land there. The self-test disabled the path
+  and the bounce copy stayed. Reverted.
 - Fill-thread E-core pin: a per-fill affinity (the 3 prefetch threads and
   their 2 workers, via a local `sched_setaffinity` build) does not relieve
   PL1: pp1024 33.4/33.6 t/s at 933-938 MHz and 91-94% PL1 against
