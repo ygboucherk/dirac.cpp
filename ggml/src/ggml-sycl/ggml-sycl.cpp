@@ -5663,7 +5663,7 @@ static int ggml_sycl_l2_norm_batch_fused(ggml_backend_sycl_context & ctx, ggml_c
 __dpct_inline__ static void k_copy_src1_to_contiguous(
     const char *__restrict__ src1_original, char *__restrict__ src1_contiguous,
     const mmid_row_mapping *__restrict__ row_mapping,
-    int64_t ne11, int64_t ne10, size_t nb11, size_t nb12,
+    int64_t ne11, size_t row_bytes, size_t nb11, size_t nb12,
     const sycl::nd_item<3> &item_ct1) {
     const int32_t src1_row = item_ct1.get_group(2);
 
@@ -5673,18 +5673,31 @@ __dpct_inline__ static void k_copy_src1_to_contiguous(
     const int64_t i11 = id % ne11;
     const int64_t i12 = iid1;
 
-    const float * src1_row_original = (const float *)(src1_original + i11*nb11 + i12*nb12);
-    float * src1_row_contiguous = (float *)(src1_contiguous + src1_row*(sizeof(float)*ne10));
+    const char * src1_row_original = src1_original + i11*nb11 + i12*nb12;
+    char * src1_row_contiguous = src1_contiguous + (size_t) src1_row*row_bytes;
 
-    const int block = item_ct1.get_local_range(2);
-    const int tid   = item_ct1.get_local_id(2);
-    const int n4    = (int) (ne10 & ~3);
-    for (int i = tid * 4; i < n4; i += block * 4) {
-        *reinterpret_cast<sycl::float4 *>(src1_row_contiguous + i) =
-            *reinterpret_cast<const sycl::float4 *>(src1_row_original + i);
+    const size_t block = item_ct1.get_local_range(2);
+    const size_t tid   = item_ct1.get_local_id(2);
+    const uintptr_t align = (uintptr_t) src1_row_original | (uintptr_t) src1_row_contiguous;
+    size_t pos = 0;
+    if ((align & 15u) == 0) {
+        const size_t n16 = row_bytes & ~(size_t) 15;
+        for (size_t j = tid * 16; j < n16; j += block * 16) {
+            *reinterpret_cast<sycl::float4 *>(src1_row_contiguous + j) =
+                *reinterpret_cast<const sycl::float4 *>(src1_row_original + j);
+        }
+        pos = n16;
     }
-    for (int i = n4 + tid; i < ne10; i += block) {
-        src1_row_contiguous[i] = src1_row_original[i];
+    if ((align & 7u) == 0) {
+        const size_t n8 = row_bytes & ~(size_t) 7;
+        for (size_t j = pos + tid * 8; j < n8; j += block * 8) {
+            *reinterpret_cast<uint64_t *>(src1_row_contiguous + j) =
+                *reinterpret_cast<const uint64_t *>(src1_row_original + j);
+        }
+        pos = n8;
+    }
+    for (size_t j = pos + tid; j < row_bytes; j += block) {
+        src1_row_contiguous[j] = src1_row_original[j];
     }
 }
 
@@ -6113,6 +6126,7 @@ private:
     int64_t n_as, n_ids;
     int64_t ne0, ne01, ne10, ne11;
     size_t nb1, nb2, nb02, nb11, nb12;
+    size_t src1_row_size = 0;
 
     ggml_tensor src0_row, src1_row, dst_row;
     char * src0_original, * src1_original, * dst_original;
@@ -6141,6 +6155,7 @@ mmid_host_run::mmid_host_run(ggml_backend_sycl_context & ctx, ggml_tensor * dst,
     n_as(src0->ne[2]), n_ids(ids->ne[0]),
     ne0(dst->ne[0]), ne01(src0->ne[1]), ne10(src1->ne[0]), ne11(src1->ne[1]),
     nb1(dst->nb[1]), nb2(dst->nb[2]), nb02(src0->nb[2]), nb11(src1->nb[1]), nb12(src1->nb[2]),
+    src1_row_size(ggml_row_size(src1->type, src1->ne[0])),
     expert_row_counts(ctx.mmid.expert_row_counts),
     expert_row_offsets(ctx.mmid.expert_row_offsets),
     routed_row_src(ctx.mmid.routed_row_src),
@@ -6162,7 +6177,7 @@ void mmid_host_run::wait_schedule() {
 void mmid_host_run::prepare() {
     n_routed_rows = ids->ne[1] * n_ids;
 
-    src1_contiguous.alloc(ctx.pool(), sizeof(float)*n_routed_rows*ne10);
+    src1_contiguous.alloc(ctx.pool(), src1_row_size*(size_t) n_routed_rows);
     dst_contiguous.alloc(ctx.pool(), sizeof(float)*n_routed_rows*ne0);
     src1_row.data = src1_contiguous.get();
     dst_row.data  = dst_contiguous.get();
@@ -6186,13 +6201,16 @@ void mmid_host_run::prepare() {
     }
 
     if (n_valid_rows > 0) {
-        sycl::range<3> block_dims(1, 1, std::min((unsigned int) ne10, max_work_group_size));
+        const size_t src1_chunks8 = (src1_row_size + 7) / 8;
+        const size_t copy_threads = std::min<size_t>(max_work_group_size,
+            std::max<size_t>(WARP_SIZE, ((src1_chunks8 + WARP_SIZE - 1) / WARP_SIZE) * WARP_SIZE));
+        sycl::range<3> block_dims(1, 1, copy_threads);
         sycl::range<3> grid_dims(1, 1, n_valid_rows);
         char * src1_contiguous_ptr = src1_contiguous.get();
         mmid_row_mapping * dev_row_mapping_ptr = dev_row_mapping.get();
         const char * src1_ptr = src1_original;
         const int64_t ne11_l = ne11;
-        const int64_t ne10_l = ne10;
+        const size_t  src1_row_size_l = src1_row_size;
         const size_t  nb11_l = nb11;
         const size_t  nb12_l = nb12;
         stream->submit([&](sycl::handler & cgh) {
@@ -6200,7 +6218,7 @@ void mmid_host_run::prepare() {
                 sycl::nd_range<3>(grid_dims * block_dims, block_dims),
                 [=](sycl::nd_item<3> item_ct1) {
                     k_copy_src1_to_contiguous(src1_ptr, src1_contiguous_ptr, dev_row_mapping_ptr,
-                        ne11_l, ne10_l, nb11_l, nb12_l, item_ct1);
+                        ne11_l, src1_row_size_l, nb11_l, nb12_l, item_ct1);
                 });
         });
     }
@@ -6234,7 +6252,7 @@ void mmid_host_run::check_grouped() {
             continue;
         }
         const int64_t expert_row_offset = expert_row_offsets[i02];
-        const size_t nb11_cont = sizeof(float)*ne10;
+        const size_t nb11_cont = src1_row_size;
         src0_row.data = src0_original + i02*nb02;
         src1_row.data = src1_contiguous.get() + expert_row_offset*nb11_cont;
         src1_row.ne[1] = num_src1_rows;
@@ -6286,7 +6304,7 @@ void mmid_host_run::run_per_expert() {
         src0_row.data = src0_original + i02*nb02;
 
         GGML_ASSERT(nb1 == sizeof(float)*ne0);
-        const size_t nb11_cont = sizeof(float)*ne10;
+        const size_t nb11_cont = src1_row_size;
         src1_row.data = src1_contiguous.get() + expert_row_offset*nb11_cont;
         src1_row.ne[1] = num_src1_rows;
 
@@ -6346,7 +6364,7 @@ void mmid_host_run::check_fused() {
             continue;
         }
         const int64_t expert_row_offset = expert_row_offsets[i02];
-        const size_t nb11_cont = sizeof(float)*ne10;
+        const size_t nb11_cont = src1_row_size;
         src0_row.data = src0_original + i02*nb02;
         src1_row.data = src1_contiguous.get() + expert_row_offset*nb11_cont;
         src1_row.ne[1] = num_src1_rows;
