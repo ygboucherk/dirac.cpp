@@ -15,6 +15,8 @@ fix (`7a2fed4f3`), the opt-in gate_up K-slice (`3194e287a`), its check
 after `881f5e3eb` (`722a43d4c`) adds the gate_up F16 activation cache and the
 compact SITU and MoE epilogue folds (including the gate_up per-expert scale
 MUL), and records the rejected 64-row tile, K-split and float B pack below.
+The later gate_up cache-locality pass makes K-slice default with F32/F16 src1
+and records the 128x64/256 fused-tile trial below.
 
 ## Start state
 
@@ -82,7 +84,7 @@ The improvement table from the audit, with the session status:
 
 | lever | potential | status |
 |---|---:|---|
-| F16 temp per expert (fused dequant / K-slice) | +0-20% | down default (f32 acc); gate_up opt-in (`FG_SIMT=1` half2); K-slice requires F32 src1 and is bypassed by the post-head gate F16 cache; traffic win, time neutral/acceptable |
+| F16 temp per expert (fused dequant / K-slice) | +0-20% | down default (f32 acc); gate_up opt-in (`FG_SIMT=1` half2); K-slice is default with F32/F16 src1 and works with the post-head F16 cache (+1.2-1.3% pair) |
 | 128 narrow GEMMs (one grouped launch) | +5-15% | done (`MMID_SIMT`), small-N win, large-N loss |
 | In-order queue overlap | +5-10% | open |
 | Host ids readback / device schedule | +5-10% | grouped uses it; per-expert still reads |
@@ -572,9 +574,10 @@ The clock headroom is 950 -> 1200 MHz (up to +26%). The oneDNN GEMMs are
 
 ## Cache residency audit and gate_up K-slice (2026-12-14, pre-cache)
 
-The K-slice check and PPL numbers in this section are pre-cache measurements;
-the post-head gate_up F16 cache bypasses the K-slice branch (see Audit trial
-pass below).
+The K-slice check and PPL numbers in this section are pre-cache measurements.
+The post-head gate_up F16 cache initially bypassed the F32-only K-slice branch;
+the later F16 K-slice change made it active and default (see the section before
+Remaining work below).
 
 `clinfo` reports a 480 KiB global memory cache (L2), 64 KiB local memory and
 a 512 max work-group; `lscpu` reports 12 MiB L3 shared with the CPU. The main
@@ -694,8 +697,9 @@ Kept result: `-r 3 -fa off` pp1024 `41.41 +/- 0.31` t/s, +3.5% over the
 `GGML_SYCL_GATEUP_KSLICE=1` measured `41.72` against `40.69` for the old
 3 x 768 split (`-r 1`) on the build that still had direct row-map dst writes
 enabled; a final-build `-r 1` with the direct writes reverted gave `40.79`,
-inside the single-run spread, so the K-slice stays opt-in (later bypassed by
-the post-head gate F16 cache; see the Audit trial pass below).
+inside the single-run spread, so the K-slice stayed opt-in (initially bypassed
+by the post-head gate F16 cache; later enabled by default with F16 src1, see
+below).
 
 Tried and reverted:
 
@@ -754,9 +758,9 @@ Tried and reverted or left opt-in:
   43.09 t/s (slower; larger B pack and SLM).
 - Fused gate_up with the F16 activation cache: 42.41 vs 43.14 t/s (slower,
   stays `GGML_SYCL_FG_SIMT=1`). The `GGML_SYCL_GATEUP_KSLICE=1` run measured
-  42.29 vs 43.14 t/s, but the branch requires F32 src1 while the cache supplies
-  F16, so K-slice did not engage; the flag is currently a no-op on the Inkling
-  gate_up path.
+  42.29 vs 43.14 t/s, but at that point the branch required F32 src1 while
+  the cache supplied F16, so K-slice did not engage; the later F16 K-slice
+  change below makes it default and active.
 
 Not attempted: XL device-side MMID/MMQ-with-ids prefill, L dense oneDNN tuning
 and FA kernel rewrite, B-only prefetch, oneDNN wrapper caching, N bucketing
@@ -770,6 +774,30 @@ Final `-r 3 -fa off` at the cleaned build: pp512 36.96 +/- 0.05 t/s, pp1024
 41.74 +/- 0.12 t/s; an earlier build before the last scale fold and more
 thermal load measured 38.22/42.97 t/s. The relative pair results above are the
 reliable A/B evidence.
+
+## Gate_up cache-locality pass (2026-12-14)
+
+The gate_up temp is 10.1 MiB per expert, 21x the 480 KiB L2 and about 85% of
+the shared 12 MiB L3. Two cache-locality changes were tried on `-r 1 -fa off`,
+pp1024 alternating pairs unless noted.
+
+Kept:
+
+- Enable the existing K-slice slab path with F16 src1: the slab is 3.5-5.6
+  MiB and is consumed by oneDNN immediately. Check RMS relative errors:
+  IQ1_S `7.65e-7`, IQ2_XXS `7.35e-7`, IQ2_XS `7.39e-7`, IQ2_S `7.24e-7`;
+  the width/type gates and 4+5 split are unchanged. Pair averages: pp512
+  `38.01` vs `37.52` t/s (`+1.3%`) and pp1024 `42.78` vs `42.27` t/s
+  (`+1.2%`). It is now default; `GGML_SYCL_GATEUP_KSLICE=0` disables it.
+
+Tried and left out:
+
+- 128x64/256-thread fused tile with 32 N columns per thread: one decoded A
+  tile feeds 64 N columns, halving the per-expert weight decode at pp1024
+  without the 512-thread occupancy loss. pp512 `37.21` vs `37.07` t/s; pp1024
+  pairs averaged `42.53` vs `42.13` t/s. It keeps the half2 accumulator
+  accuracy cost, and the K-slice win is similar or better without that cost,
+  so the experiment was reverted.
 
 ## Remaining work
 
@@ -798,8 +826,9 @@ reliable A/B evidence.
 | Partial half2 accumulation (widen every 4 or 8 K) for the fused tile | rejected: neutral (40.89 vs 40.78), accuracy risk | - |
 | Direct row-map dst writes from the fused tile | rejected: 40.94 vs 41.80 off (slower) | - |
 | Batched oneDNN | rejected: 9.37/11.94/12.46 vs 26.21/32.77/35.97 at pp256/512/1024 | - |
-| K-slice width gate (skip decode and N <= 16/32 prefill) | done, but currently bypassed by the post-head gate F16 cache | - |
-| K-slice 4+5 superblock split (two GEMMs instead of three) | done, but currently bypassed by the post-head gate F16 cache; 41.72 vs 40.69 for 3-slice (`-r 1`, direct-dst build) | - |
+| K-slice width gate (skip decode and N <= 16/32 prefill) | done; F16 src1 now supported and default | - |
+| K-slice 4+5 superblock split (two GEMMs instead of three) | done; 41.72 vs 40.69 for 3-slice (`-r 1`, direct-dst build); default with F16 src1 (+1.2-1.3% pair) | - |
+| 128x64/256-thread fused tile (32 N cols per thread) | rejected: pp512 +0.4%, pp1024 +0.9%, keeps half2 accuracy cost | - |
 | Fix quantized src1 row offset in `ggml_sycl_op_mul_mat` (latent outside Inkling) | done (correctness) | - |
 | Q8_0 B pack: one work item per 32-value block (load block once) | done | - |
 | OneDNN PD/primitive cache | done | - |
@@ -827,8 +856,8 @@ kernel.
   t/s); the previous `49549bdd2` table gave `42.4 +/- 0.34` t/s, and an
   earlier `-r 3` run at that code gave `41.41 +/- 0.31` t/s. Commits through
   `f339f9823` did not change the default path (`7a2fed4f3` gave one pp1024 at
-  40.58 t/s). The K-slice stays opt-in and is currently bypassed by the
-  post-head gate_up F16 cache.
+  40.58 t/s). The K-slice is now default with F32/F16 src1
+  (`GGML_SYCL_GATEUP_KSLICE=0` disables it).
 - The post-head trial pass after `881f5e3eb` (gate_up F16 activation cache,
   compact SITU/epilogue, scale MUL fold) is committed as `722a43d4c`. Its
   same-session pair results are in the Audit trial pass section; the full
@@ -851,8 +880,8 @@ kernel.
   5.8998 against 5.8943 eager; half2 down 6562, separate from half2 decode)
   are from the multi-chunk `prompt2.txt` runs. The K-slice values are
   pre-cache one-chunk runs: baseline 6.7998/6.8094 against 6.7479/6.7524, with
-  the direct check at ~7e-7 RMS relative error (the post-head gate_up F16
-  cache now bypasses that K-slice branch). The controlled pair for the sink
+  the direct check at ~7e-7 RMS relative error. The F16-src1 check is also
+  ~7.2-7.6e-7 RMS relative error. The controlled pair for the sink
   fix + float4 + folds is 5.8844 -> 5.8874 on `prompt2.txt` (`-c 256`); the
   sink fix is a small correction in practice. The differences are sum-order
   or dequant rounding, not kernel bugs. The half2 decode stays opt-in.

@@ -271,12 +271,11 @@ slower than the oneDNN F16 GEMM. The half2 accumulator is not usable there: it
 derails the loop model's recurrent state (PPL 6562). The down epilogue reads
 the compact expert-major output through the routed row map, so the finish
 scatter copy is gone. The gate_up stays on oneDNN; `GGML_SYCL_FG_SIMT=1`
-makes it opt-in with half2. `GGML_SYCL_GATEUP_KSLICE=1` is the opt-in slab
-path for F32-src1 MMID calls; the post-head F16 activation cache below makes
-the gate_up rows F16, so the K-slice branch does not engage on the current
-gate_up path. The post-head audit pass also converts the F32 gate_up activation
-to F16 once per split (4.5 MiB / 4.7 MB for 1024 tokens) and gathers F16 rows
-per expert.
+makes it opt-in with half2. The gate_up K-slice slab path is default with F32
+or F16 src1 (`GGML_SYCL_GATEUP_KSLICE=0` disables it), so it engages with the
+post-head F16 activation cache below. The post-head audit pass also converts
+the F32 gate_up activation to F16 once per split (4.5 MiB / 4.7 MB for 1024
+tokens) and gathers F16 rows per expert.
 
 ### Host MMID src1 staging
 
@@ -305,24 +304,28 @@ expert-major allocation per MMID; only the extra scatter copy into the
 original dst layout is removed. Details and pair measurements are in
 `inkling2-sycl-session.md`.
 
-### Gate_up K-slice (opt-in)
+### Gate_up K-slice
 
-`GGML_SYCL_GATEUP_KSLICE=1` makes the host gate_up MMID dequantize the weight
-in K slices instead of one full F16 temp. It applies to `MUL_MAT_ID` with F32
-src1, non-reordered weights, and the gate_up types IQ1_S, IQ2_XXS, IQ2_XS and
-IQ2_S when K is a multiple of 3 superblocks (768 values) and the routed width
-is above 16. For the 9-superblock K=2304 gate_up the follow-up uses a 4+5
-superblock split (K=1024 + K=1280, two GEMMs); other multiples use
-3-superblock slabs. A slab is 3.5 MiB (3 superblocks) or up to 5.6 MiB (5
-superblocks) for the 2304 x 2304 gate_up shape; oneDNN GEMMs accumulate into
-the output with a sum post-op (`DnnlGemmWrapper::row_gemm_kslice`,
-`append_sum`). The default path was unchanged at that commit (`3194e287a`).
+The host gate_up MMID dequantizes the weight in K slices instead of one full
+F16 temp; this is default (`GGML_SYCL_GATEUP_KSLICE=0` disables it). It applies
+to `MUL_MAT_ID` with F32 or F16 src1, non-reordered weights, and the gate_up
+types IQ1_S, IQ2_XXS, IQ2_XS and IQ2_S when K is a multiple of 3 superblocks
+(768 values) and the routed width is above 16. For the 9-superblock K=2304
+gate_up the follow-up uses a 4+5 superblock split (K=1024 + K=1280, two
+GEMMs); other multiples use 3-superblock slabs. A slab is 3.5 MiB (3
+superblocks) or up to 5.6 MiB (5 superblocks) for the 2304 x 2304 gate_up
+shape, so it fits the 12 MiB L3 and is consumed immediately; oneDNN GEMMs
+accumulate into the output with a sum post-op
+(`DnnlGemmWrapper::row_gemm_kslice`, `append_sum`). The original default path
+was unchanged at commit `3194e287a`.
 
-Note: the check, RMS and PPL results below are pre-cache measurements. The
-K-slice branch requires F32 src1, while the post-head gate_up F16 activation
-cache converts the gate_up activation to F16 before the per-expert GEMM, so
-the branch (and `GGML_SYCL_GATEUP_KSLICE_CHECK`) is bypassed on the current
-Inkling gate_up path; it remains a probe for F32-src1 MMID calls.
+The F16 src1 path was enabled after the post-head cache: check RMS relative
+errors are `7.65e-7` (IQ1_S), `7.35e-7` (IQ2_XXS), `7.39e-7` (IQ2_XS) and
+`7.24e-7` (IQ2_S). Same-session `-r 1 -fa off` pairs give pp512 `38.01`
+against `37.52` t/s (`+1.3%`) and pp1024 `42.78` against `42.27` t/s
+(`+1.2%`).
+
+The earlier check, RMS and PPL results below are pre-cache measurements.
 
 The standalone probe, full temp write+GEMM per gate_up expert, was ~0.87-0.90
 ms isolated and ~0.90-0.92 ms with a K=768 slab; with continuous CPU fill into
@@ -373,10 +376,11 @@ Rejected experiments (do not retry; full measurements are in
 - Grouped SIMT at N=64: about 1.8x behind the oneDNN F16 GEMM; the width gate
   stays at average 16.
 - Fused gate_up even with the new F16 activation cache: 42.41 vs 43.14 t/s,
-  so it stays `GGML_SYCL_FG_SIMT=1`. The `GGML_SYCL_GATEUP_KSLICE=1` run
-  measured 42.29 vs 43.14 t/s, but the branch requires F32 src1 while the
-  cache supplies F16, so K-slice did not engage (the flag is a no-op on the
-  current gate_up path).
+  so it stays `GGML_SYCL_FG_SIMT=1`. The 128x64/256-thread tile with 32 N
+  columns per thread (halves the per-expert weight decode) measured pp512
+  37.21 vs 37.07 t/s and pp1024 pairs averaging 42.53 vs 42.13 t/s; it keeps
+  the half2 accumulator accuracy cost and stays out. The K-slice F16 path
+  gives a similar or better win without that cost and is default.
 - Second queue / cross-queue overlap: the driver serializes submissions
   (probe 1.00x); a second-queue per-expert pipeline regressed. Fill-thread
   pinning and depth 3 were neutral; direct O_DIRECT into the shared bank fails

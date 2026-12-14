@@ -3283,9 +3283,9 @@ catch (sycl::exception const &exc) {
 // F32 GEMMs below this size (row_diff * src1_ncols * ne10) call oneMKL directly instead of oneDNN
 static constexpr int64_t SYCL_F32_DNNL_MIN_GEMM_FLOPS = 256 * 256 * 256;
 
-// gate_up K-slice prototype: dequantize 3 superblocks (768 values) at a time
+// gate_up K-slice: dequantize superblock slabs so the F16 temp stays small enough for L3
 static bool ggml_sycl_gateup_kslice_enabled() {
-    static const bool enabled = getenv("GGML_SYCL_GATEUP_KSLICE") != nullptr;
+    static const bool enabled = ggml_sycl_get_env("GGML_SYCL_GATEUP_KSLICE", 1) != 0;
     return enabled;
 }
 #endif
@@ -3404,7 +3404,7 @@ inline void ggml_sycl_op_mul_mat_sycl(
 #if GGML_SYCL_DNNL
         if (g_ggml_sycl_enable_dnn && ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device()) &&
             ggml_sycl_gateup_kslice_enabled() && dst->op == GGML_OP_MUL_MAT_ID &&
-            src1->type == GGML_TYPE_F32 && !src0_reordered &&
+            (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16) && !src0_reordered &&
             ggml_sycl_dequantize_row_k_slice_supported(src0->type) &&
             ne10 >= 3 * QK_K && ne10 % (3 * QK_K) == 0 && src1_ncols > 16) {
             const bool split_45 = ne10 == 9 * QK_K;

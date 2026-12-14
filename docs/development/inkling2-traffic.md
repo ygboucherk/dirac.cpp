@@ -135,10 +135,11 @@ relevant working sets are:
 - down weights: 0.71 MiB for a Q2_0 expert, 1.42 MiB (1.49 MB) for an NVFP4
   expert.
 
-The gate_up K-slice (`3194e287a`, opt-in) keeps the same 130.5 GB temp traffic
-but uses a 3.5 MiB slab per expert (`49549bdd2` uses up to 5.6 MiB with the
-4+5 split). It requires F32 src1, so the post-head gate_up F16 activation
-cache bypasses it on the current gate_up path.
+The gate_up K-slice (`3194e287a`, now default with F16/F32 src1) keeps the
+same 130.5 GB temp traffic but uses a 3.5 MiB slab per expert (`49549bdd2`
+uses up to 5.6 MiB with the 4+5 split), so the slab fits the 12 MiB L3 and is
+consumed by the oneDNN GEMM immediately. The access pattern is more cache
+friendly than the full 10.1 MiB temp; the bytes are not re-tabulated.
 
 The 75.5 MB (72 MiB) compact MMID buffers and the temp account for most of the
 traffic that cannot be cache resident; full 72 MiB `src1` staging remains only
@@ -162,11 +163,11 @@ and fits L3, and the streaming object is the ~100 MB gathered `kq_b` output.
 - The host MMID src1 staging now uses the src1 type row size (`7a2fed4f3`):
   the Q8_0 down buffer falls from 36 MiB to 9.6 MiB per MMID and the extra
   non-contiguous copy is gone. Not re-tabulated.
-- The opt-in gate_up K-slice (`3194e287a`) keeps the same temp bytes but in
-  3.5 MiB slabs; the follow-up uses 4+5 superblocks (up to 5.6 MiB) when K
-  is 9 superblocks. The post-head gate_up F16 activation cache makes the
-  gate_up rows F16, which bypasses the K-slice branch (it requires F32 src1).
-  Not re-tabulated.
+- The gate_up K-slice (`3194e287a`) keeps the same temp bytes but in 3.5 MiB
+  slabs; the follow-up uses 4+5 superblocks (up to 5.6 MiB) when K is 9
+  superblocks. It now accepts F16 src1, so it works with the post-head F16
+  cache and is default; pair measurements are +1.2-1.3% at pp512/pp1024. Not
+  re-tabulated.
 - The follow-up per-expert MMID gathers each expert's src1 rows into one small
   reused buffer instead of the full 72 MiB gate_up / 9.6 MiB down src1
   staging buffer; the copy bytes are unchanged, only the buffer residency.

@@ -139,8 +139,8 @@ GGML_SYCL_FG_SIMT=1          SIMT per-matmul fused GEMM for the gate_up (the dow
 GGML_SYCL_FG_SIMT_Q8=1       fused Q8_0-src1 matmuls outside the MoE down (the down is default)
 GGML_SYCL_FG_SIMT_CHECK=1    compare the fused down with the eager path
 GGML_SYCL_FG_HALF_DECODE=1   half2 A decode in the fused tile (off by default, accuracy cost)
-GGML_SYCL_GATEUP_KSLICE=1    opt-in K-sliced gate_up dequant for F32-src1 MMID (the current gate F16 cache bypasses it)
-GGML_SYCL_GATEUP_KSLICE_CHECK=1  compare the K-sliced gate_up with the full path (also bypassed under the F16 cache)
+GGML_SYCL_GATEUP_KSLICE=0    disable the default K-sliced gate_up dequant for F32/F16-src1 MMID
+GGML_SYCL_GATEUP_KSLICE_CHECK=1  compare the K-sliced gate_up with the full path
 -fa on                       force flash attention (row lists are gathered)
 ```
 
@@ -148,15 +148,14 @@ GGML_SYCL_GATEUP_KSLICE_CHECK=1  compare the K-sliced gate_up with the full path
 With the mmap fill, the source layer is also read ahead before the copy, which
 pulls it into page cache without changing the pinned ring. The direct fill does
 not read ahead, because its whole point is to stay out of the page cache.
-`GGML_SYCL_GATEUP_KSLICE` is the opt-in gate_up K-slice: for K=2304 it uses
-the 4+5 superblock split (K=1024 + 1280), otherwise 3-superblock slabs,
-accumulated with oneDNN sum post-ops. The gate requires `src1_ncols > 16`,
-`ne10 >= 3*QK_K` and `ne10 % (3*QK_K) == 0`, on the gate_up types IQ1_S,
-IQ2_XXS, IQ2_XS and IQ2_S; `GGML_SYCL_GATEUP_KSLICE_CHECK=1` compares the
-first expert of each type with the full path. The branch also requires F32
-src1, while the post-head gate_up F16 activation cache supplies F16 rows, so
-the K-slice is currently bypassed on the Inkling gate_up path. See
-`inkling2-sycl-session.md`.
+The gate_up K-slice is enabled by default (`GGML_SYCL_GATEUP_KSLICE=0`
+disables it): for K=2304 it uses the 4+5 superblock split (K=1024 + 1280),
+otherwise 3-superblock slabs, accumulated with oneDNN sum post-ops. The gate
+requires `src1_ncols > 16`, `ne10 >= 3*QK_K` and
+`ne10 % (3*QK_K) == 0`, on the gate_up types IQ1_S, IQ2_XXS, IQ2_XS and IQ2_S,
+with F32 or F16 src1; `GGML_SYCL_GATEUP_KSLICE_CHECK=1` compares the first
+expert of each type with the full path. It engages with the post-head F16
+activation cache. See `inkling2-sycl-session.md`.
 
 The ring stores raw host bytes. There is no CPU conditioning and no Q8_0 or F32
 bank mode.
@@ -260,8 +259,8 @@ table was 36.0/40.7/33.8/30.8 off and 32.4/35.8/30.7/30.9 on. The `+3%` for
 `-ub 2048` does not reproduce; the longer row is the most sensitive to the
 GPU boost/PL1 state (near 1.2 GHz / 12-13 W at the start, ~1.0 GHz / 8 W
 sustained). An earlier `-r 3` run at `49549bdd2` gave 41.41 +/- 0.31 t/s at
-pp1024; the gate_up K-slice stays opt-in (and is bypassed by the post-head
-gate F16 cache).
+pp1024; the gate_up K-slice is now default with F16 src1 (see
+`inkling2-sycl-session.md`).
 
 ## Output reserve (`n_outputs_max`)
 
@@ -496,13 +495,14 @@ Consequences:
   still has headroom, so a deeper queue (io_uring, or more fill threads) may
   help.
 - Improve the GPU expert GEMM: the default down is fused; gate_up is oneDNN
-  with the opt-in K-slice (currently bypassed by the post-head gate F16
-  cache). The post-head pass removes the MMID dst scatter copies for the SITU
-  and MoE epilogue consumers (and the gate_up per-expert scale MUL when
+  with the default K-slice (F32/F16 src1; `GGML_SYCL_GATEUP_KSLICE=0`
+  disables it). The post-head pass removes the MMID dst scatter copies for the
+  SITU and MoE epilogue consumers (and the gate_up per-expert scale MUL when
   present), and caches the gate_up F32 activation as F16 once per split.
   Remaining work is cache hints/fill pacing, dense tuning, attention/glue
   fusion, B-only prefetch and device-side MMID; K-split, 64-row/64x64/128x64
-  tiles, float B pack, partial half2 and direct dst writes were rejected
+  tiles, float B pack, partial half2, direct dst writes and the 128x64/256
+  fused tile were rejected
   (measurements in `inkling2-sycl-session.md`). Coalesced IQ dequant, the PD
   cache and the gate_up activation cache are done.
 - Add a `test-backend-ops` case for non-contiguous q8_0 `MUL_MAT_ID` on Vulkan.

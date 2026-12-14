@@ -14,16 +14,17 @@ build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
   -p <N> -n 0 -ngl 99 -r 3 -fa off,on
 ```
 
-The default route is the fused down plus the library gate_up. The gate_up
-K-slice flag (`GGML_SYCL_GATEUP_KSLICE=1`) is for F32-src1 MMID calls; the
-F16 activation cache makes the gate_up rows F16, so the K-slice branch does
-not engage on this model's gate_up path. The tables below include the post-head
-gate_up F16 activation cache and compact MMID output folds for the SITU and
-MoE epilogue consumers (`722a43d4c`, after `881f5e3eb`), which skip the 72 MiB
+The default route is the fused down plus the library gate_up. The host gate_up
+MMID also uses the K-slice slab path by default when the width and type gates
+pass (`GGML_SYCL_GATEUP_KSLICE=0` disables it); it supports F32 and F16 src1,
+so it engages with the F16 activation cache. The tables below predate that
+change and are measured at code `722a43d4c`: they include the post-head gate_up
+F16 activation cache and compact MMID output folds for the SITU and MoE
+epilogue consumers (`722a43d4c`, after `881f5e3eb`), which skip the 72 MiB
 scatter copies and the gate_up per-expert scale MUL where present. Rejected
 experiments (64x64/128x64/64-row tiles, K-split partial-buffer tile, float B
-pack, partial half2, direct row-map dst writes, batched oneDNN) are recorded
-in `docs/development/inkling2-sycl-session.md`.
+pack, partial half2, direct row-map dst writes, batched oneDNN, 128x64/256
+fused tile) are recorded in `docs/development/inkling2-sycl-session.md`.
 
 Flash attention off (`-fa off`):
 
