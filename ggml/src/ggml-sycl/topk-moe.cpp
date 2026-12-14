@@ -629,6 +629,44 @@ static void moe_epilogue_kernel(const float * experts, const float * scale, cons
     }
 }
 
+// compact variant: experts is the row-major [valid_rows, n_embd] MMID buffer and row_map maps
+// (token, slot) to its compact row, or -1 when the slot was dropped by the router.
+static void moe_epilogue_compact_kernel(const float * experts, const int32_t * row_map, const float * scale,
+                                        const float * weights, float * dst, const int n_embd, const int n_used,
+                                        const sycl::nd_item<1> & item_ct1) {
+    const int64_t tok = item_ct1.get_group(0);
+    const int     tid = item_ct1.get_local_id(0);
+    const int     nth = item_ct1.get_local_range(0);
+
+    const int32_t * rm = row_map + tok*n_used;
+    const float * w = weights + tok*n_used;
+    const float * s = scale ? scale + tok*n_used : nullptr;
+    float       * o = dst + tok*n_embd;
+
+    int32_t rows[16];
+    float   ws[16];
+    float   ss[16];
+    for (int i = 0; i < n_used; ++i) {
+        rows[i] = rm[i];
+        ws[i] = w[i];
+        ss[i] = s ? s[i] : 1.0f;
+    }
+
+    for (int j = tid; j < n_embd; j += nth) {
+        float acc = 0.0f;
+        for (int i = 0; i < n_used; ++i) {
+            if (rows[i] < 0) {
+                continue;
+            }
+            float v = experts[(size_t) rows[i]*n_embd + j];
+            v *= ss[i];
+            v *= ws[i];
+            acc += v;
+        }
+        o[j] = acc;
+    }
+}
+
 static void ggml_sycl_op_moe_epilogue(ggml_backend_sycl_context & ctx, const ggml_sycl_moe_epilogue_args & args) {
     GGML_ASSERT(args.experts->type == GGML_TYPE_F32 && args.weights->type == GGML_TYPE_F32);
 
@@ -636,19 +674,42 @@ static void ggml_sycl_op_moe_epilogue(ggml_backend_sycl_context & ctx, const ggm
     const int n_used = (int) args.experts->ne[1];
     const int n_tok  = (int) args.experts->ne[2];
 
-    const float * experts_d = (const float *) args.experts->data;
     const float * scale_d   = args.scale ? (const float *) args.scale->data : nullptr;
     const float * weights_d = (const float *) args.weights->data;
     float       * dst_d     = (float *) args.dst->data;
-
-    const int64_t s_expert = args.experts->nb[1] / sizeof(float);
-    const int64_t s_token  = args.experts->nb[2] / sizeof(float);
 
     queue_ptr stream = ctx.stream();
     ggml_sycl_set_device(ctx.device);
 
     const sycl::range<1> block_dims(256);
     const sycl::range<1> block_nums(n_tok);
+
+    const bool use_compact = ctx.mmid.compact_valid && ctx.mmid.compact_target == args.experts &&
+        ctx.mmid.compact_n_embd == n_embd && ctx.mmid.compact_n_used == n_used &&
+        ctx.mmid.compact_n_tok == n_tok && ctx.mmid.compact_ptr != nullptr &&
+        ctx.mmid.compact_map_ptr != nullptr;
+    if (use_compact) {
+        const float   * experts_d = (const float *) ctx.mmid.compact_ptr;
+        const int32_t * row_map_d = (const int32_t *) ctx.mmid.compact_map_ptr;
+        stream->parallel_for(sycl::nd_range<1>(block_nums * block_dims, block_dims),
+                             [=](sycl::nd_item<1> item_ct1) {
+                                 moe_epilogue_compact_kernel(experts_d, row_map_d, scale_d, weights_d, dst_d,
+                                                             n_embd, n_used, item_ct1);
+                             });
+        ctx.pool().free(ctx.mmid.compact_map_ptr, ctx.mmid.compact_map_size);
+        ctx.pool().free(ctx.mmid.compact_ptr, ctx.mmid.compact_size);
+        ctx.mmid.compact_valid   = false;
+        ctx.mmid.compact_target  = nullptr;
+        ctx.mmid.compact_ptr     = nullptr;
+        ctx.mmid.compact_map_ptr = nullptr;
+        ctx.mmid.compact_size    = 0;
+        ctx.mmid.compact_map_size = 0;
+        return;
+    }
+
+    const float * experts_d = (const float *) args.experts->data;
+    const int64_t s_expert  = args.experts->nb[1] / sizeof(float);
+    const int64_t s_token   = args.experts->nb[2] / sizeof(float);
     stream->parallel_for(sycl::nd_range<1>(block_nums * block_dims, block_dims),
                          [=](sycl::nd_item<1> item_ct1) {
                              moe_epilogue_kernel(experts_d, scale_d, weights_d, dst_d, n_embd, n_used, s_expert,
@@ -759,6 +820,23 @@ static bool ggml_sycl_moe_epilogue_match(const ggml_cgraph * cgraph, int i, ggml
     args.dst     = dst;
     args.n_nodes = n_nodes;
     return true;
+}
+
+void ggml_sycl_collect_moe_epilogue_experts(const ggml_cgraph * cgraph, std::vector<const ggml_tensor *> & out) {
+    out.clear();
+    if (!g_ggml_sycl_enable_fusion) {
+        return;
+    }
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (node->op != GGML_OP_MUL) {
+            continue;
+        }
+        ggml_sycl_moe_epilogue_args args;
+        if (ggml_sycl_moe_epilogue_match(cgraph, i, args) && args.experts->op == GGML_OP_MUL_MAT_ID) {
+            out.push_back(args.experts);
+        }
+    }
 }
 
 int ggml_sycl_fuse_moe_epilogue(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i) {

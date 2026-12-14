@@ -1672,8 +1672,8 @@ static void fg_simt_tile(const block_q_t * __restrict__ x, const sycl::half * __
                          const sycl::nd_item<2> & item, const ggml_sycl_grouped_gemm_rows & dst_rows,
                          const bool half_decode) {
     using E = fg_elem<sycl::half>;
-    constexpr int ROWS = 128;
     constexpr int NC   = BN / 16;   // threads per row
+    constexpr int ROWS = WG / NC;   // one thread per 16 columns
     constexpr int KV   = FG_BK / 8; // packed half8 loads per K step
     const int    m0    = item.get_group(1) * ROWS;
     const int    tid   = item.get_local_linear_id();
@@ -1813,7 +1813,8 @@ static void fg_simt_launch(const char * src0_dd, size_t expert_stride,
                            float * dst, int M, int Npad, int K, int64_t n_tiles, int64_t groups_m,
                            dpct::queue_ptr stream, ggml_sycl_grouped_gemm_rows dst_rows, const bool half_decode) {
     stream->submit([&](sycl::handler & cgh) {
-        sycl::local_accessor<sycl::half8, 1> tile_a(128 * FG_SIMT_A_STRIDE / 8, cgh);
+        constexpr int ROWS = WG / (BN / 16);
+        sycl::local_accessor<sycl::half8, 1> tile_a(ROWS * FG_SIMT_A_STRIDE / 8, cgh);
         sycl::local_accessor<sycl::half8, 1> tile_b(FG_BK * BN / 8, cgh);
         cgh.parallel_for(
             sycl::nd_range<2>(sycl::range<2>(n_tiles, groups_m * WG), sycl::range<2>(1, WG)),
@@ -1836,7 +1837,8 @@ static void fg_simt_launch_plain(const char * src0_dd, const sycl::half * packed
                                  int M, int N, int Npad, int K, int ldd, int64_t groups_n, int64_t groups_m,
                                  dpct::queue_ptr stream, const bool half_decode, const bool acc_f32) {
     stream->submit([&](sycl::handler & cgh) {
-        sycl::local_accessor<sycl::half8, 1> tile_a(128 * FG_SIMT_A_STRIDE / 8, cgh);
+        constexpr int ROWS = WG / (BN / 16);
+        sycl::local_accessor<sycl::half8, 1> tile_a(ROWS * FG_SIMT_A_STRIDE / 8, cgh);
         sycl::local_accessor<sycl::half8, 1> tile_b(FG_BK * BN / 8, cgh);
         cgh.parallel_for(
             sycl::nd_range<2>(sycl::range<2>(groups_n, groups_m * WG), sycl::range<2>(1, WG)),
@@ -1895,6 +1897,7 @@ static void fg_simt_pack_b_plain(const T_src * y, sycl::half * packed, int N, in
         const int    kq  = idx / Npad;
         const int    n   = idx - (size_t) kq * Npad;
         sycl::half8 vals = sycl::half8(sycl::half(0.0f));
+        sycl::half * out = packed + ((size_t) kq * Npad + n) * V;
         if (n < N) {
             const T_src * in = y + (size_t) n * K + V * kq;
             if constexpr (std::is_same_v<T_src, float>) {
@@ -1905,6 +1908,9 @@ static void fg_simt_pack_b_plain(const T_src * y, sycl::half * packed, int N, in
                     vals[v]     = (sycl::half) lo[v];
                     vals[4 + v] = (sycl::half) hi[v];
                 }
+            } else if constexpr (std::is_same_v<T_src, sycl::half>) {
+                *reinterpret_cast<sycl::half8 *>(out) = *reinterpret_cast<const sycl::half8 *>(in);
+                return;
             } else {
 #pragma unroll
                 for (int v = 0; v < V; ++v) {
@@ -1912,7 +1918,6 @@ static void fg_simt_pack_b_plain(const T_src * y, sycl::half * packed, int N, in
                 }
             }
         }
-        sycl::half * out = packed + ((size_t) kq * Npad + n) * V;
         *reinterpret_cast<sycl::half8 *>(out) = vals;
     });
 }

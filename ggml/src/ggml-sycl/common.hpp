@@ -542,6 +542,23 @@ struct ggml_sycl_mmid_schedule {
     sycl::event prev_event;
     bool        prev_valid = false;
 
+    // Compact MMID output kept for the fused MoE epilogue or gate/up SITU node, which
+    // read it directly instead of the scattered MMID dst. Freed by that consumer.
+    std::vector<const ggml_tensor *> compact_targets;
+    std::vector<const ggml_tensor *> compact_situ_targets;
+    std::vector<const ggml_tensor *> compact_situ_skip_nodes;
+    std::vector<const ggml_tensor *> compact_situ_skip_targets;
+    std::vector<int32_t>             compact_slot_row;
+    bool               compact_valid    = false;
+    const ggml_tensor * compact_target  = nullptr;
+    void *             compact_ptr      = nullptr;
+    size_t             compact_size     = 0;
+    void *             compact_map_ptr  = nullptr;
+    size_t             compact_map_size = 0;
+    int64_t            compact_n_embd   = 0;
+    int64_t            compact_n_used   = 0;
+    int64_t            compact_n_tok    = 0;
+
     void begin_split(uint64_t uid) {
         // a graph without a uid still needs a distinct split, so fall back to a counter
         cur_split = uid != 0 ? uid : ++split_seq;

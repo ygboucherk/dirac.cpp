@@ -15,8 +15,13 @@ build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
 ```
 
 The default route is the fused down plus the library gate_up; the gate_up
-K-slice stays opt-in (`GGML_SYCL_GATEUP_KSLICE=1`). Details are in
-`docs/development/inkling2-sycl-session.md`.
+K-slice stays opt-in (`GGML_SYCL_GATEUP_KSLICE=1`). A post-head audit pass
+after `881f5e3eb` adds a gate_up F16 activation cache and compact MMID output
+folds for the SITU and MoE epilogue consumers (skipping the 72 MiB scatter
+copies and the gate_up per-expert scale MUL); the tables below predate it and
+are measured at `49549bdd2`. Rejected experiments (64x64/128x64/64-row tiles,
+K-split partial-buffer tile, float B pack, partial half2, direct row-map dst
+writes, batched oneDNN) are recorded in `docs/development/inkling2-sycl-session.md`.
 
 Flash attention off (`-fa off`):
 

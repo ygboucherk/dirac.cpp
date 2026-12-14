@@ -489,10 +489,14 @@ Consequences:
   still has headroom, so a deeper queue (io_uring, or more fill threads) may
   help.
 - Improve the GPU expert GEMM: the default down is fused; gate_up is oneDNN
-  with the opt-in K-slice. The remaining dst staging, cache hints/fill pacing,
-  K-split/occupancy, dense tuning and gate_up activation cache work is tracked
-  in `inkling2-sycl-session.md`; the 64x64 tile and partial half2 were
-  rejected, and coalesced IQ dequant and the PD cache are done.
+  with the opt-in K-slice. The post-head pass removes the MMID dst scatter
+  copies for the SITU and MoE epilogue consumers (and the gate_up per-expert
+  scale MUL), and caches the gate_up F32 activation as F16 once per split.
+  Remaining work is cache hints/fill pacing, dense tuning, attention/glue
+  fusion, B-only prefetch and device-side MMID; K-split, 64-row/64x64/128x64
+  tiles, float B pack, partial half2 and direct dst writes were rejected
+  (measurements in `inkling2-sycl-session.md`). Coalesced IQ dequant, the PD
+  cache and the gate_up activation cache are done.
 - Add a `test-backend-ops` case for non-contiguous q8_0 `MUL_MAT_ID` on Vulkan.
 
 ## Related documentation

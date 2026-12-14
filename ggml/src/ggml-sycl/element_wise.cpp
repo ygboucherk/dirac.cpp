@@ -1131,9 +1131,144 @@ static void situ_q8_0_kernel(
     }
 }
 
+static bool situ_compact_sources(const ggml_backend_sycl_context & ctx, const ggml_tensor * src0,
+                                 const ggml_tensor * src1, int64_t & gate_off, int64_t & up_off,
+                                 int64_t & row_stride, int64_t & n_rows, const float *& scale_out) {
+    if (!ctx.mmid.compact_valid || ctx.mmid.compact_target == nullptr ||
+        ctx.mmid.compact_ptr == nullptr || ctx.mmid.compact_map_ptr == nullptr ||
+        src0 == nullptr || src1 == nullptr || src0->op != GGML_OP_VIEW || src1->op != GGML_OP_VIEW ||
+        src0->view_src == nullptr || src0->view_src != src1->view_src ||
+        src0->view_offs % sizeof(float) != 0 || src1->view_offs % sizeof(float) != 0) {
+        return false;
+    }
+    const ggml_tensor * gu = src0->view_src;
+    const ggml_tensor * target = ctx.mmid.compact_target;
+    const ggml_tensor * scale = nullptr;
+    if (gu != target) {
+        if (gu->op != GGML_OP_MUL || gu->src[0] == nullptr || gu->src[1] == nullptr) {
+            return false;
+        }
+        if (gu->src[0] == target) {
+            scale = gu->src[1];
+        } else if (gu->src[1] == target) {
+            scale = gu->src[0];
+        } else {
+            return false;
+        }
+        if (scale->type != GGML_TYPE_F32 || !ggml_is_contiguous(scale) || scale->ne[0] != 1 ||
+            scale->ne[1] != target->ne[1] || scale->ne[2] != target->ne[2] ||
+            scale->ne[3] != target->ne[3]) {
+            return false;
+        }
+    }
+    if (ctx.mmid.compact_n_embd != target->ne[0] ||
+        ctx.mmid.compact_n_used != target->ne[1] ||
+        ctx.mmid.compact_n_tok != target->ne[2]) {
+        return false;
+    }
+    row_stride = ctx.mmid.compact_n_embd;
+    n_rows = (int64_t) ctx.mmid.compact_n_used * ctx.mmid.compact_n_tok;
+    gate_off = (int64_t) (src0->view_offs / sizeof(float));
+    up_off   = (int64_t) (src1->view_offs / sizeof(float));
+    scale_out = scale ? (const float *) scale->data : nullptr;
+    return true;
+}
+
+static void situ_f32_compact_kernel(
+        const float * experts,
+        const int32_t * row_map,
+        const float * scale,
+        float * dst,
+        const int64_t nc,
+        const int64_t n_rows,
+        const int64_t row_stride,
+        const int64_t gate_off,
+        const int64_t up_off,
+        const float beta,
+        const float lb,
+        const sycl::nd_item<1> & item_ct1) {
+    const uint64_t total = (uint64_t) nc * (uint64_t) n_rows;
+    const uint64_t gid = item_ct1.get_global_id(0);
+    const uint64_t gsz = item_ct1.get_global_range(0);
+    const uint64_t n4  = total & ~3ull;
+    for (uint64_t i = gid * 4; i < n4; i += gsz * 4) {
+        const int64_t r = (int64_t) i / nc;
+        const int64_t c = (int64_t) i - r * nc;
+        const int32_t cr = row_map[r];
+        sycl::float4 out;
+        if (cr < 0) {
+            out = sycl::float4(0.0f, 0.0f, 0.0f, 0.0f);
+        } else {
+            const float * xr = experts + (size_t) cr * row_stride + gate_off + c;
+            const float * gr = experts + (size_t) cr * row_stride + up_off + c;
+            const sycl::float4 xv = *reinterpret_cast<const sycl::float4 *>(xr);
+            const sycl::float4 gv = *reinterpret_cast<const sycl::float4 *>(gr);
+            const float sc = scale ? scale[r] : 1.0f;
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const float gate = xv[u] * sc;
+                const float up   = gv[u] * sc;
+                const float act  = beta * sycl::tanh(gate / beta) / (1.0f + sycl::exp(-gate));
+                const float aup  = lb > 0.0f ? lb * sycl::tanh(up / lb) : 0.0f;
+                out[u] = act * aup;
+            }
+        }
+        *reinterpret_cast<sycl::float4 *>(dst + i) = out;
+    }
+    for (uint64_t i = n4 + gid; i < total; i += gsz) {
+        const int64_t r = (int64_t) i / nc;
+        const int64_t c = (int64_t) i - r * nc;
+        const int32_t cr = row_map[r];
+        if (cr < 0) {
+            dst[i] = 0.0f;
+            continue;
+        }
+        const float sc   = scale ? scale[r] : 1.0f;
+        const float gate = experts[(size_t) cr * row_stride + gate_off + c] * sc;
+        const float up   = experts[(size_t) cr * row_stride + up_off + c] * sc;
+        const float act  = beta * sycl::tanh(gate / beta) / (1.0f + sycl::exp(-gate));
+        const float aup  = lb > 0.0f ? lb * sycl::tanh(up / lb) : 0.0f;
+        dst[i] = act * aup;
+    }
+}
+
 static void ggml_sycl_op_situ_f32(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const float beta = ggml_get_op_params_f32(dst, 2);
     const float lb   = ggml_get_op_params_f32(dst, 3);
+
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const int64_t nc = src0->ne[0];
+    int64_t gate_off = 0, up_off = 0, row_stride = 0, n_rows = 0;
+    const float * scale = nullptr;
+    if (dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst) &&
+        situ_compact_sources(ctx, src0, src1, gate_off, up_off, row_stride, n_rows, scale) &&
+        gate_off + nc <= row_stride && up_off + nc <= row_stride) {
+        const uint64_t total = (uint64_t) nc * (uint64_t) n_rows;
+        if (total * sizeof(float) >= (uint64_t) ggml_nbytes(dst)) {
+            const float * experts = (const float *) ctx.mmid.compact_ptr;
+            const int32_t * map = (const int32_t *) ctx.mmid.compact_map_ptr;
+            float * out = (float *) dst->data;
+            const uint32_t num_blocks = (uint32_t) ceil_div((int64_t) total, SYCL_GLU_BLOCK_SIZE);
+            const sycl::nd_range<1> launch_range(num_blocks * sycl::range<1>(SYCL_GLU_BLOCK_SIZE),
+                                                 sycl::range<1>(SYCL_GLU_BLOCK_SIZE));
+            dpct::queue_ptr stream = ctx.stream();
+            stream->parallel_for(launch_range,
+                [=](sycl::nd_item<1> item_ct1) {
+                    situ_f32_compact_kernel(experts, map, scale, out, nc, n_rows, row_stride,
+                                            gate_off, up_off, beta, lb, item_ct1);
+                });
+            ctx.pool().free(ctx.mmid.compact_map_ptr, ctx.mmid.compact_map_size);
+            ctx.pool().free(ctx.mmid.compact_ptr, ctx.mmid.compact_size);
+            ctx.mmid.compact_valid   = false;
+            ctx.mmid.compact_target  = nullptr;
+            ctx.mmid.compact_ptr     = nullptr;
+            ctx.mmid.compact_map_ptr = nullptr;
+            ctx.mmid.compact_size    = 0;
+            ctx.mmid.compact_map_size = 0;
+            return;
+        }
+    }
 
     ggml_sycl_detail::dispatch_ggml_sycl_op_fused_glu(ctx, dst,
         [beta, lb](const auto * x_ptr, const auto * g_ptr, auto * dst_ptr, uint64_t k, uint64_t n, uint64_t o0, uint64_t o1, queue_ptr main_stream) {
@@ -1158,6 +1293,53 @@ static void ggml_sycl_op_situ_f32(ggml_backend_sycl_context & ctx, ggml_tensor *
 }
 
 // the model quantises the activation to Q8_0 here, so the down projection can consume it directly
+// compact variant: reads the MMID's expert-major buffer through the routed row map.
+static void situ_q8_0_compact_kernel(
+        const float * experts,
+        const int32_t * row_map,
+        const float * scale,
+        block_q8_0 * dst,
+        const uint64_t n_blocks,
+        const int64_t blocks_per_row,
+        const int64_t row_stride,
+        const int64_t gate_off,
+        const int64_t up_off,
+        const float beta,
+        const float lb,
+        const sycl::nd_item<1> & item_ct1) {
+    SYCL_GLOBAL_ID_LOOP(n_blocks, item_ct1) {
+        const int64_t r = (int64_t) i / blocks_per_row;
+        const int64_t c = (int64_t) i - r * blocks_per_row;
+        const int32_t cr = row_map[r];
+        if (cr < 0) {
+            block_q8_0 z;
+            z.d = (sycl::half) 0.0f;
+            for (int j = 0; j < QK8_0; ++j) {
+                z.qs[j] = 0;
+            }
+            dst[i] = z;
+            continue;
+        }
+        float tmp[QK8_0];
+        const float * xr = experts + (size_t) cr * row_stride + gate_off + (int64_t) c * QK8_0;
+        const float * gr = experts + (size_t) cr * row_stride + up_off + (int64_t) c * QK8_0;
+        const float sc = scale ? scale[r] : 1.0f;
+        for (int j = 0; j < QK8_0; j += 4) {
+            const sycl::float4 xv = *reinterpret_cast<const sycl::float4 *>(xr + j);
+            const sycl::float4 gv = *reinterpret_cast<const sycl::float4 *>(gr + j);
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const float gate = xv[u] * sc;
+                const float up   = gv[u] * sc;
+                const float act  = beta * sycl::tanh(gate / beta) / (1.0f + sycl::exp(-gate));
+                const float aup  = lb > 0.0f ? lb * sycl::tanh(up / lb) : 0.0f;
+                tmp[j + u] = act * aup;
+            }
+        }
+        cpy_blck_f32_q8_0((const char *) tmp, (char *) (dst + i));
+    }
+}
+
 static void ggml_sycl_op_situ_q8_0(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -1185,6 +1367,35 @@ static void ggml_sycl_op_situ_q8_0(ggml_backend_sycl_context & ctx, ggml_tensor 
     }
 
     dpct::queue_ptr stream = ctx.stream();
+
+    int64_t gate_off = 0, up_off = 0, row_stride = 0, total_rows = 0;
+    const float * scale = nullptr;
+    if (situ_compact_sources(ctx, src0, src1, gate_off, up_off, row_stride, total_rows, scale)) {
+        const int64_t blocks_per_row = nc / QK8_0;
+        if (gate_off + nc <= row_stride && up_off + nc <= row_stride &&
+            total_rows * blocks_per_row == n_blocks) {
+            const float * experts = (const float *) ctx.mmid.compact_ptr;
+            const int32_t * map = (const int32_t *) ctx.mmid.compact_map_ptr;
+            block_q8_0 * yd = (block_q8_0 *) dst->data;
+            const uint32_t num_blocks = (uint32_t) ceil_div(n_blocks, SYCL_GLU_BLOCK_SIZE);
+            const sycl::nd_range<1> launch_range(num_blocks * sycl::range<1>(SYCL_GLU_BLOCK_SIZE),
+                                                 sycl::range<1>(SYCL_GLU_BLOCK_SIZE));
+            stream->parallel_for(launch_range,
+                [=](sycl::nd_item<1> item_ct1) {
+                    situ_q8_0_compact_kernel(experts, map, scale, yd, n_blocks, blocks_per_row, row_stride,
+                                             gate_off, up_off, beta, lb, item_ct1);
+                });
+            ctx.pool().free(ctx.mmid.compact_map_ptr, ctx.mmid.compact_map_size);
+            ctx.pool().free(ctx.mmid.compact_ptr, ctx.mmid.compact_size);
+            ctx.mmid.compact_valid   = false;
+            ctx.mmid.compact_target  = nullptr;
+            ctx.mmid.compact_ptr     = nullptr;
+            ctx.mmid.compact_map_ptr = nullptr;
+            ctx.mmid.compact_size    = 0;
+            ctx.mmid.compact_map_size = 0;
+            return;
+        }
+    }
 
     const float * x  = (const float *) src0->data;
     const float * g  = (const float *) src1->data;
