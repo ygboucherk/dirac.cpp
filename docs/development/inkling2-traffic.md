@@ -88,9 +88,10 @@ down fusion the GPU-visible total is about 272 GB (102.1 base + 135.6 temp +
 31.3 packs + 3.3 src1), so the real intensity is about 35 FLOP/byte; with the
 unfused down it is 9.64 / 337.5 = 28.6. Both are well below the ~100 FLOP/byte
 machine balance at 3 TFLOPS and 30 GB/s, so the pass is bandwidth-bound on
-paper. At the README reference head (`e9d60ee9f`, pp1024 40.7 t/s, 25.2 s)
-that is about 10.8 GB/s (44% of the 24.5 GB/s measured peak) and 383 GFLOPS
-(13% of the FP16 peak).
+paper. At the README head (`49549bdd2`, pp1024 42.4 t/s, 24.1 s) that is
+about 11.3 GB/s (46% of the 24.5 GB/s measured peak) and 399 GFLOPS (13% of
+the FP16 peak); the earlier `e9d60ee9f` reference (40.7 t/s, 25.2 s) was
+10.8 GB/s and 383 GFLOPS.
 The pass is not saturated on either roofline; it is latency/occupancy/fill
 bound, which is why the byte reductions in the fusions were speed-neutral.
 
@@ -116,14 +117,19 @@ relevant working sets are:
 
 - gate_up F16 temp: 10.1 MiB per expert (130.5 GB write+read per pass), 21x
   the L2 and about 85% of the L3;
-- MMID staging buffers: 72 MiB each for gate_up and down `src1`/`dst`, 6x
-  the L3; the down Q8_0 `src1` buffer is now 9.6 MiB after `7a2fed4f3`;
+- MMID staging buffers: full staging is 72 MiB for gate_up `src1` and 72 MiB
+  for `dst`, 6x the 12 MiB L3; the Q8_0 down `src1` buffer is 9.6 MiB after
+  `7a2fed4f3` (below the L3). The follow-up (`49549bdd2`) uses a small reused
+  `src1` buffer (largest expert rows) in the per-expert path and keeps the
+  72 MiB `dst` contiguous buffer; full `src1` staging remains for grouped and
+  debug paths;
 - packed B for the fused tile: 144 KiB for the down, 288 KiB for the gate_up;
 - down weights: 0.71 MiB for a Q2_0 expert, 1.49 MiB for the NVFP4 layer.
 
 The gate_up K-slice (`3194e287a`, opt-in) keeps the same 130.5 GB temp traffic
-but uses a 3.5 MiB slab per expert. The MMID staging buffers and the temp
-account for most of the traffic that cannot be cache resident; the small
+but uses a 3.5 MiB slab per expert (`49549bdd2` uses up to 5.6 MiB with the
+4+5 split). The full MMID staging buffers and the temp account for most of the
+traffic that cannot be cache resident; the small
 packed B buffers fit L2 when not evicted. The relative-bias source table is
 64 KiB and fits L2, Rcur is 1.5 MiB and fits L3, and the streaming object is
 the ~100 MB gathered `kq_b` output.
@@ -150,7 +156,8 @@ the ~100 MB gathered `kq_b` output.
 - The follow-up per-expert MMID gathers each expert's src1 rows into one small
   reused buffer instead of the full 72 MiB gate_up / 9.6 MiB down src1
   staging buffer; the copy bytes are unchanged, only the buffer residency.
-  Direct row-map dst writes were tried and reverted (slower). Not re-tabulated.
+  The 72 MiB dst staging buffer and its copy remain. Direct row-map dst writes
+  were tried and reverted (slower). Not re-tabulated.
 
 ## Fusion audit
 

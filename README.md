@@ -4,9 +4,9 @@
 
 Full model (`Inkling-2-Mini-UD-IQ1_S.gguf`, 7.22 GiB, 26.07 B), one
 whole-layer ring (dense + experts), depth 2 (3 slots, 1221.70 MiB
-`SYCL0_shared`), measured at build `e9d60ee9f` (code `279d0f639`) with the
-per-head flash-attention patch and the 8-row llama-bench output cap, direct
-fill:
+`SYCL0_shared`), measured at code `49549bdd2` (the binary build stamp reports
+`78e62bb20`) with the per-head flash-attention patch and the 8-row llama-bench
+output cap, direct fill:
 
 ```sh
 source /opt/intel/oneapi/setvars.sh
@@ -14,41 +14,39 @@ build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
   -p <N> -n 0 -ngl 99 -r 3 -fa off,on
 ```
 
-The later commits `7a2fed4f3`, `3194e287a` and `f339f9823` do not change the
-default path; one pp1024 run at `7a2fed4f3` gave 40.58 t/s and the gate_up
-K-slice is opt-in. The uncommitted audit follow-up measured pp1024 at
-`41.41 +/- 0.31` t/s (`-r 3 -fa off`); details are in
+The default route is the fused down plus the library gate_up; the gate_up
+K-slice stays opt-in (`GGML_SYCL_GATEUP_KSLICE=1`). Details are in
 `docs/development/inkling2-sycl-session.md`.
 
 Flash attention off (`-fa off`):
 
 | test | t/s | non-reclaimable | total memory |
 |---|---:|---:|---:|
-| pp128 | 16.5 | 1333 MiB | 8726 MiB |
-| pp256 | 26.3 | 1382 MiB | 8775 MiB |
-| pp512 | 36.0 | 1568 MiB | 8961 MiB |
-| pp1024 | 40.7 | 2062 MiB | 9455 MiB |
-| pp2048 | 33.8 | 2598 MiB | 9991 MiB |
-| pp2048 -ub 2048 | 30.8 | 3586 MiB | 10979 MiB |
+| pp128 | 15.8 | 1333 MiB | 8726 MiB |
+| pp256 | 27.0 | 1382 MiB | 8775 MiB |
+| pp512 | 37.4 | 1568 MiB | 8961 MiB |
+| pp1024 | 42.4 | 2062 MiB | 9455 MiB |
+| pp2048 | 36.5 | 2598 MiB | 9991 MiB |
+| pp2048 -ub 2048 | 32.7 | 3586 MiB | 10979 MiB |
 
 Flash attention on (`-fa on`):
 
 | test | t/s | non-reclaimable | total memory |
 |---|---:|---:|---:|
-| pp128 | 15.7 | 1328 MiB | 8721 MiB |
-| pp256 | 24.2 | 1374 MiB | 8767 MiB |
-| pp512 | 32.4 | 1534 MiB | 8927 MiB |
-| pp1024 | 35.8 | 1925 MiB | 9318 MiB |
-| pp2048 | 30.7 | 2331 MiB | 9724 MiB |
-| pp2048 -ub 2048 | 30.9 | 3052 MiB | 10445 MiB |
+| pp128 | 15.9 | 1328 MiB | 8721 MiB |
+| pp256 | 24.9 | 1374 MiB | 8767 MiB |
+| pp512 | 33.3 | 1534 MiB | 8927 MiB |
+| pp1024 | 36.5 | 1925 MiB | 9318 MiB |
+| pp2048 | 31.5 | 2331 MiB | 9724 MiB |
+| pp2048 -ub 2048 | 32.7 | 3052 MiB | 10445 MiB |
 
 The later Inkling 2 vectorization (softmax, elementwise, L2 clip, concat,
 unary-mul) and the `ADD + SOFT_MAX` / `MUL + L2_CLIP` folds are at or above
-the `730ce1c9a` table at pp512-1024 (34.5/38.4). The `-fa off` pp2048 and
-pp2048 `-ub 2048` rows
-are lower than the `93865cad3` table in this session (33.8/30.8 against
-36.2/36.3) with the same memory footprint; the `-fa on` pp2048 is slightly
-higher (30.7 against 29.1). This is consistent with the session thermal/power
+the `730ce1c9a` table at pp512-1024 (37.4/42.4 against 34.5/38.4). The
+`-fa off` pp2048 row is slightly above the `93865cad3` table in this session
+(36.5 against 36.2), and the `-fa on` pp2048 row is higher (31.5 against
+29.1); the `-fa off` pp2048 `-ub 2048` row is below that table (32.7 against
+36.3). The remaining spread is consistent with the session thermal/power
 state, not a footprint change: the iGPU starts near 1.2 GHz / 12-13 W and
 settles around 1.0 GHz / 8 W once the package reaches PL1. A first run is a
 boost sample, a `-r 3` run mixes boost and sustained, and the longer pp2048
@@ -58,37 +56,39 @@ rows are the most sustained.
 its relative-position bias into a per-head F16 mask, which the SYCL TILE and
 VEC kernels now support. FA drops the materialized score matrix, so it saves
 memory, but on this iGPU the single-sequence prefill is slower than the oneDNN
-GEMM attention: -5% at pp128, -8% at pp256, -10% at pp512, -12% at pp1024,
--9% at pp2048 and neutral at pp2048 `-ub 2048`. Use `-fa off` for prefill speed
-and `-fa on` when memory is tight. The FA percentages compare on/off within
-this session; the `93865cad3` row comparison above is a different session.
+GEMM attention: neutral at pp128, -8% at pp256, -11% at pp512, -14% at
+pp1024 and pp2048, and neutral at pp2048 `-ub 2048`. Use `-fa off` for
+prefill speed and `-fa on` when memory is tight. The FA percentages compare
+on/off within this session; the `93865cad3` row comparison above is a
+different session.
 
 Measured on a Debian 13 laptop with an Intel Core i5-1235U (Iris Xe, 80 EU) and
 8 GB of DDR4, with `platform_profile=performance` (`powerprofilesctl get` =
-performance). The earlier table was measured without the output cap. See the
-Output reserve section in `docs/development/inkling2-streaming.md` for what the
-cap changes.
+performance). Earlier sessions used a different output reserve; see the
+Output reserve section in `docs/development/inkling2-streaming.md` for what
+the cap changes.
 
 The `pp2048 -ub 2048` row processes the prompt as one ubatch instead of two; it
 fits only with the output cap. On this build it is slower than the default
-with FA off (30.8 vs 33.8 t/s) and within noise with FA on (30.9 vs 30.7 t/s);
-the larger compute buffer makes it the most memory-sensitive row.
+with FA off (32.7 vs 36.5 t/s) and slightly faster with FA on (32.7 vs 31.5
+t/s); the larger compute buffer makes it the most memory-sensitive row.
 
 The ring is 1221.70 MiB in every run; the total grows with the compute
 buffers. Non-reclaimable is the ring plus the pinned host and device compute and
 context buffers, excluding the mmap model (`CPU_Mapped`). The host has 7.5 GiB
 of RAM, so the model stays mmap-backed and the runs remain sensitive to memory
-pressure. Repeat runs spread by about ±0.5 t/s; pp128 is the noisiest (±0.6 in
-this set) and pp256 spreads by about ±0.2.
-Across sessions the same pp512 FA off test has ranged 31.4-36.0 t/s, so
+pressure. Repeat runs spread by about +/-0.5 t/s or less; pp128 FA off is the
+noisiest (+/-0.7 in this set) and pp256 spreads by about +/-0.25.
+Across sessions the same pp512 FA off test has ranged 31.4-37.4 t/s, so
 compare configurations back to back. The first rep of a run is a boost sample;
 airflow/fan and the package power limit set the sustained clock, so prefer
 `-r 3` and compare at the same thermal state.
 
 The fill now reads the model file with `O_DIRECT` instead of copying from the
 mmap, which keeps the ring out of the page cache and avoids the reclaim and
-swap writes that made these runs swap-bound. Alternating runs with the same
-output cap, `-r 3`: pp512 32.3 (direct) vs 22.1 (mmap), pp1024 37.7 vs 29.1.
+swap writes that made these runs swap-bound. At build `63356604f`, alternating
+runs with the same output cap, `-r 3`: pp512 32.3 (direct) vs 22.1 (mmap),
+pp1024 37.7 vs 29.1.
 `LLAMA_STREAM_O_DIRECT=0` restores the mmap fill. See
 `docs/development/inkling2-streaming.md` for the details.
 
@@ -151,10 +151,11 @@ numbers are in the session doc, not in the table above.
 
 The gate_up route is neutral against the head table, not a speed win. The
 same-session `-r 1` A/B is a wash (pp256 25.81 vs 26.31, pp512 33.80 vs
-34.07, pp1024 37.06 vs 37.05). The `-r 3` rows here are lower than the head
-table at pp1024 and pp2048 (35.66/31.03 against 40.7/33.8); the session is
-slower, and an earlier full-table session measured the default path at
-36.32/30.85, also below the head table. The down projection is the default
+34.07, pp1024 37.06 vs 37.05). The `-r 3` rows here are from an older
+session and lower than the current head table at pp1024 and pp2048
+(35.66/31.03 against 42.4/36.5); the session is slower, and an earlier
+full-table session measured the default path at 36.32/30.85, also below the
+head table. The down projection is the default
 fused route now: the head table above includes it, it removes 65 GB of F16
 temp, and it is neutral in time. The grouped variant and the per-type
 details are in `docs/development/inkling2-sycl.md`.

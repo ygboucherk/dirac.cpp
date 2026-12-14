@@ -8,8 +8,8 @@
 > sections supersede the top.
 
 This note records the state of the SYCL GEMM work on the Inkling 2 loop model,
-the measurements behind it, and the uncommitted grouped path. It is written for
-continuity across sessions; it is not user-facing documentation.
+the measurements behind it, and the then-uncommitted grouped path. It is
+written for continuity across sessions; it is not user-facing documentation.
 
 Last update: 2026-12-10 08:55 CET, branch `boost-alderlake-5` (start of this
 audit; see the later sections for the revert and the FA work).
@@ -389,7 +389,7 @@ Conclusions:
 
 Decision: drop option 3 and revert dd8028083.
 
-Working tree now, uncommitted and unstaged:
+Working tree at the time, uncommitted and unstaged:
 
 ```text
  M ggml/src/ggml-sycl/ggml-sycl.cpp   (inverse of dd8028083, 6 +/-)

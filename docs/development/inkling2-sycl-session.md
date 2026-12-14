@@ -10,8 +10,8 @@ fused). The code details are in `inkling2-sycl.md`; the historical GEMM audit
 is in `inkling2-sycl-gemm-audit.md`. This file is the session state, the
 measurements, and the remaining work. Updated 2026-12-14: the MoE down
 projection is the default fused route. Later commits add the Q8_0 MMID staging
-fix (`7a2fed4f3`), the opt-in gate_up K-slice (`3194e287a`) and its check
-(`f339f9823`).
+fix (`7a2fed4f3`), the opt-in gate_up K-slice (`3194e287a`), its check
+(`f339f9823`), and the audit follow-up (`49549bdd2`).
 
 ## Start state
 
@@ -23,7 +23,8 @@ fix (`7a2fed4f3`), the opt-in gate_up K-slice (`3194e287a`) and its check
 - Commits: `49c9286c2`, `7812c380b`, `71b443476`, `f7e2fcbda`,
   `dec301eba`, `f60000c50`, `f62e40cab`, `5669e96fc`, `40934b1cf`; the docs
   `c3de699e2`, `730ce1c9a`, `e11ae151d`, `4437e788a`; later `7a2fed4f3`,
-  `3194e287a`, `f339f9823`, and docs `39f3577ba`, `06110a15f`.
+  `3194e287a`, `f339f9823`, and docs `39f3577ba`, `06110a15f`, `78e62bb20`;
+  the audit follow-up and its docs are `49549bdd2`.
 - Build `build-sycl`, oneDNN 2026.1, `GGML_SYCL_F16=ON`, `GGML_SYCL_DNNL=on`.
 
 ## The 350 GFLOPS audit
@@ -80,11 +81,11 @@ The improvement table from the audit, with the session status:
 | 128 narrow GEMMs (one grouped launch) | +5-15% | done (`MMID_SIMT`), small-N win, large-N loss |
 | In-order queue overlap | +5-10% | open |
 | Host ids readback / device schedule | +5-10% | grouped uses it; per-expert still reads |
-| src1/dst contiguous copies | +2-4% | open |
+| src1/dst contiguous copies | +2-4% | per-expert src1 gather done; dst staging open; direct dst writes rejected (40.94 vs 41.80 t/s) |
 | oneDNN `jit:gemm` ceiling | +4-8% | open; batched oneDNN failed |
 | Glue traffic | +2-5% | open |
-| N bucketing / PD cache | first-run only | open |
-| oneDNN PD cache | <1% | open |
+| N bucketing / PD cache | first-run only | N bucketing open; PD cache done |
+| oneDNN PD cache | <1% | done |
 | Ring fill | ~0 | not a lever |
 
 ## What was implemented
@@ -566,8 +567,10 @@ working sets are:
 
 - gate_up F16 temp: 10.1 MiB per expert (130.5 GB write+read per pass), 21x
   the 480 KiB L2 and about 85% of the 12 MiB L3;
-- MMID staging buffers: 72 MiB each for gate_up and down `src1`/`dst`, 6x
-  the L3; the down Q8_0 `src1` buffer is now 9.6 MiB instead of 36 MiB;
+- MMID staging buffers: full staging was 72 MiB for gate_up `src1` and 72 MiB
+  for `dst`, 6x the 12 MiB L3; the Q8_0 down `src1` buffer was 9.6 MiB after
+  `7a2fed4f3` (below the L3; the fourth pass later uses a small reused `src1`
+  buffer in the per-expert path);
 - packed B for the fused tile: 144 KiB for the down, 288 KiB for the gate_up;
 - down weights: 0.71 MiB for a Q2_0 expert, 1.49 MiB for the NVFP4 layer.
 
@@ -576,7 +579,7 @@ buffer and row stride now use `ggml_row_size(src1->type, ne10)`, the copy
 reads raw row bytes with aligned 16/8-byte paths and a byte tail, the buffer
 falls from 36 MiB to 9.6 MiB, the out-of-bounds read is gone, and the extra
 non-contiguous copy inside `ggml_sycl_op_mul_mat` is skipped. One pp1024 run
-gave 40.58 t/s against the 40.7 README head, inside the noise.
+gave 40.58 t/s against the then-README head of 40.7 t/s, inside the noise.
 
 The gate_up K-slice prototype (`3194e287a`, `GGML_SYCL_GATEUP_KSLICE=1`) cuts
 the gate_up temp to a 3.5 MiB slab of 3 superblocks (768 values) and runs
@@ -588,7 +591,8 @@ gate_up types. One-chunk PPL was baseline 6.7998/6.8094 against K-slice
 6.7479/6.7524; the capital-of-France prompt answers `The capital of France is
 Paris.`. The full-model pp1024 result was reported acceptable.
 
-Still open from the cache audit: the 72 MiB MMID staging buffers (direct dst
+Still open at the cache-audit point (several items are resolved or rejected
+in the fourth pass below): the 72 MiB MMID staging buffers (direct dst
 row-map writes for the down, per-expert activation gather for the gate_up),
 a 64x64 fused tile with 256 threads (halves weight decode for N <= 64, 9 KiB
 SLM), partial half2 accumulation (widen every 4 or 8 K), oneDNN PD caching
@@ -596,6 +600,9 @@ SLM), partial half2 accumulation (widen every 4 or 8 K), oneDNN PD caching
 hints, and the RELBIAS head reuse.
 
 ### Second audit pass
+
+Findings recorded at the time; the fourth pass records which are now done or
+rejected.
 
 - K-slice has no `src1_ncols` gate. `mmid_run_host_decode()` passes a dst whose
   op is still `MUL_MAT_ID`, so with `GGML_SYCL_GATEUP_KSLICE=1` it also runs
@@ -620,10 +627,10 @@ hints, and the RELBIAS head reuse.
   `src1_ddf_i` with `ne10 * ggml_type_size(src1->type)` instead of
   `ggml_row_size(src1->type, ne10)`. It is 32x too large for Q8_0 and only
   works here because the per-expert MMID offset is zero.
-- Smaller candidates: the Q8_0 down pack still stages 9.6 MiB into
-  `src1_contiguous` and loads each 34-byte block four times per row; gate_up
-  activation conversion is not cached across experts; dense oneDNN tuning
-  remains.
+- Smaller candidates at the time: the Q8_0 down pack still staged 9.6 MiB
+  into `src1_contiguous` and loaded each 34-byte block four times per row
+  (both fixed in the fourth pass); gate_up activation conversion is not cached
+  across experts; dense oneDNN tuning remains.
 
 ### Third audit pass
 
@@ -632,18 +639,21 @@ hints, and the RELBIAS head reuse.
   scattered. Swapping to `ib = tid/4, il = tid%4` makes the output `8*tid`
   contiguous and makes the `qs` reads contiguous; it applies to full and
   K-slice dequant and the IQ3 attention types. The analogous swap applies to
-  q4_0/q4_1. This is an open code change, not yet benchmarked.
+  q4_0/q4_1. This mapping is applied in the fourth pass.
 
 ### Fourth pass, keep/revert results (2026-12-14)
 
-Baseline `-r 3 -fa off` pp1024 at `78e62bb20` was `40.00 +/- 0.40` t/s.
-Screening below uses `-r 1` unless marked; the `-r 1` spread is about 1-2%.
+Baseline `-r 3 -fa off` pp1024 was `40.00 +/- 0.40` t/s (source at
+`78e62bb20`; the binary's build stamp reported `e9d60ee9f`). Screening below
+uses `-r 1` unless marked; the `-r 1` spread is about 1-2%.
 
 Kept:
 
 - IQ/q4 dequant coalescing mapping applied to the full and K-slice helpers,
-  the IQ3 attention types and mxfp4 (`dequantize.hpp`). The K-slice check and
-  the 380-token completion agree with the pre-change path.
+  the IQ3 attention types and mxfp4 (`dequantize.hpp`). The K-slice check
+  passes and the 380-token greedy completion is coherent; the K-slice
+  continuation differs from the default (`Oct 30` vs `Oct 8`), consistent with
+  accumulation order, and no separate pre-change binary A/B was run.
 - oneDNN matmul PD/primitive cache in the backend context, keyed by shape,
   strides, types, accumulate and engine (cap 256 entries).
 - Q8_0 B pack: one work item per 32-value block instead of four 8-value items,
@@ -652,7 +662,8 @@ Kept:
   K-slice enabled, the 9-block K=2304 gate_up uses a 4+5 superblock split
   (K=1024 + K=1280, two GEMMs) instead of 3 x 768. Check RMS relative errors
   are `7.56e-7`, `7.50e-7`, `7.21e-7`, `7.18e-7` for IQ1_S, IQ2_XXS, IQ2_XS,
-  IQ2_S; a 380-token greedy completion matches the default path.
+  IQ2_S; a 380-token greedy completion is coherent but differs from the
+  default continuation (`Oct 30` vs `Oct 8`) with the accumulation order.
 - Per-expert `src1` gather: the per-expert MMID path gathers each expert's
   rows into one small buffer (at most the largest expert count) instead of
   staging the whole 72 MiB gate_up / 9.6 MiB down `src1` buffer. Grouped and
@@ -662,10 +673,12 @@ Kept:
   `ne10 * ggml_type_size(src1->type)`.
 
 Kept result: `-r 3 -fa off` pp1024 `41.41 +/- 0.31` t/s, +3.5% over the
-40.00 baseline. K-slice 4+5 with `GGML_SYCL_GATEUP_KSLICE=1` measured
-`41.72` against `40.69` for the old 3 x 768 split (`-r 1`); a later `-r 1`
-with the final build gave `40.79`, inside the single-run spread, so the
-K-slice stays opt-in.
+40.00 baseline; committed as `49549bdd2` (the binary's build stamp was
+`78e62bb20`). K-slice 4+5 with
+`GGML_SYCL_GATEUP_KSLICE=1` measured `41.72` against `40.69` for the old
+3 x 768 split (`-r 1`) on the build that still had direct row-map dst writes
+enabled; a final-build `-r 1` with the direct writes reverted gave `40.79`,
+inside the single-run spread, so the K-slice stays opt-in.
 
 Tried and reverted:
 
@@ -697,7 +710,7 @@ prefetch/double buffer, fill pacing/cache hints.
 | Partial half2 accumulation (widen every 4 or 8 K) for the fused tile | rejected: neutral (40.89 vs 40.78), accuracy risk | - |
 | Cache hints / fill pacing (`annotated_ptr`, `large_data`, fill threads) | +? | S-M |
 | K-slice width gate (skip decode and N <= 16/32 prefill) | done | - |
-| K-slice 4+5 superblock split (two GEMMs instead of three) | done; 41.72 vs 40.69 for 3-slice (`-r 1`) | - |
+| K-slice 4+5 superblock split (two GEMMs instead of three) | done; 41.72 vs 40.69 for 3-slice (`-r 1`, direct-dst build) | - |
 | Fix quantized src1 row offset in `ggml_sycl_op_mul_mat` (latent outside Inkling) | done (correctness) | - |
 | Q8_0 B pack: one work item per 32-value block (load block once) | done | - |
 | Gate_up F16 activation cache (4.7 MiB for 1024 tokens) | +? | M |
@@ -723,11 +736,12 @@ is not reachable without XMX or a better GEMM kernel.
 
 ## Caveats
 
-- `-r 1` numbers are noisy on the shared machine. The README table is the
-  `-r 3` reference and was measured at `e9d60ee9f`. The later commits do not
-  change the default path; `7a2fed4f3` gave one pp1024 at 40.58 t/s and the
-  K-slice is opt-in.
-- Same pp512 FA off has ranged 31.4-36.0 t/s across sessions. The pp1024
+- `-r 1` numbers are noisy on the shared machine. The README head table at
+  `49549bdd2` is the `-r 3` reference (`-fa off` pp1024 `42.4 +/- 0.34`
+  t/s); an earlier `-r 3` run at the same code gave `41.41 +/- 0.31` t/s.
+  Commits through `f339f9823` did not change the default path (`7a2fed4f3`
+  gave one pp1024 at 40.58 t/s). The K-slice stays opt-in.
+- Same pp512 FA off has ranged 31.4-37.4 t/s across sessions. The pp1024
   numbers drift by 1-2 t/s between sessions.
 - The GPU starts near 1.2 GHz / 12-13 W and settles around 1.0 GHz / 8 W at
   the package PL1. The first rep is a boost sample, the longer pp2048 rows

@@ -106,10 +106,11 @@ The extra local buffer halves the work-groups resident per EU, and the staging
 is still serial in the same threads, so the saved barrier does not pay for the
 lost occupancy.
 
-The remaining lever is the vectorized B load / prefetch (issue the next B load
-into registers or a small staging area without doubling the A buffer). The
-FA-on gap (~7%) is larger than the FA-off gap (~1.5%) and needs a separate look.
-The prototype is kept as the reference for those, not as a default path.
+The remaining lever is B-only prefetch / double buffering (issue the next B
+load into registers or a small staging area without doubling the A buffer);
+the vectorized B load is already in place. The FA-on gap (~7%) is larger than
+the FA-off gap (~1.5%) and needs a separate look. The prototype is kept as the
+reference for those, not as a default path.
 
 ### Per-matmul SIMT fused GEMM
 
@@ -158,9 +159,10 @@ the gate exists. The grouped route stays behind its env; the MoE down is the
 only default fused route.
 
 The table predates the default down route. On the current build the base column
-already contains the fused down; the README head is 40.7 t/s. An earlier
-same-session pair measured 40.33 against 40.10 +- 0.21 for the eager down, so
-the time is neutral and the win is the 65 GB of traffic.
+already contains the fused down; the README head is 42.4 t/s (40.7 at the
+earlier `e9d60ee9f` reference). An earlier same-session pair measured 40.33
+against 40.10 +- 0.21 for the eager down, so the time is neutral and the win
+is the 65 GB of traffic.
 
 A 128x64 tile with 512 threads was measured and is slower
 (22.3/29.3/31.6 t/s), so the tile stays 128x32 with 256 threads.
@@ -207,7 +209,8 @@ contiguous and src1 is either a contiguous vector or one scalar. The L2 clip
 reads the per-head scale during the norm, and the separate mul is folded into
 it. The concat dim1 copy is `float4`; the unary-mul gate is `float4`. The
 `ADD + SOFT_MAX` attention-bias and `MUL + L2_CLIP` chains are fused. The
-current pp reference is the README head table at `e9d60ee9f`.
+current pp reference is the README head table at `49549bdd2` (pp1024
+42.4 t/s; earlier `e9d60ee9f` reference 40.7 t/s).
 
 The fusion audit: the GLU is already fused through
 `ggml_situ_split_q8_0` (the down consumes Q8_0), so the remaining GLU-into-down
@@ -260,15 +263,20 @@ oneDNN; `GGML_SYCL_FG_SIMT=1` makes it opt-in with half2, and
 
 ### Host MMID src1 staging
 
-`mmid_host_run` sizes `src1_contiguous` and the per-expert row stride with
-`ggml_row_size(src1->type, ne10)` instead of `sizeof(float) * ne10`.
-`k_copy_src1_to_contiguous` copies raw row bytes with aligned 16-byte and
-8-byte paths plus a byte tail, and the launch size follows the row bytes.
-The Q8_0 down MMID stages 9.6 MiB per MMID instead of 36 MiB, does not read
-past the last source row, and leaves `src1_row` contiguous at the Q8_0 row
-size, so `ggml_sycl_op_mul_mat` skips its extra non-contiguous copy. The F32
-gate_up path is unchanged. Commit `7a2fed4f3`. One warm pp1024 run gave
-40.58 t/s against the 40.7 README head, inside the noise.
+`mmid_host_run` sizes its rows with `ggml_row_size(src1->type, ne10)` instead
+of `sizeof(float) * ne10`. `k_copy_src1_to_contiguous` copies raw row bytes
+with aligned 16-byte and 8-byte paths plus a byte tail, and the launch size
+follows the row bytes. For the full staging path, the Q8_0 down MMID stages
+9.6 MiB per MMID instead of 36 MiB, does not read past the last source row,
+and leaves `src1_row` contiguous at the Q8_0 row size, so
+`ggml_sycl_op_mul_mat` skips its extra non-contiguous copy. Commit
+`7a2fed4f3`. One warm pp1024 run gave 40.58 t/s against the then-README head
+of 40.7 t/s, inside the noise.
+
+The follow-up (`49549bdd2`) keeps full `src1_contiguous` staging only for
+grouped and debug check paths via `stage_src1_all()`. The per-expert path
+gathers each expert's rows into one small reused `src1_expert` buffer sized
+for the largest expert, for both the F32 gate_up and Q8_0 down paths.
 
 ### Gate_up K-slice (opt-in)
 
@@ -287,8 +295,8 @@ The standalone probe, full temp write+GEMM per gate_up expert, was ~0.87-0.90
 ms isolated and ~0.90-0.92 ms with a K=768 slab; with continuous CPU fill into
 shared USM it was ~1.14 ms full against ~0.90 ms for K=768. K=128 and K=256
 slabs were slower because the extra oneDNN calls and sum post-ops cost more
-than the cache gain. The full-model pp1024 result was reported acceptable, but
-no timing table is recorded here.
+than the cache gain. The full-model pp1024 result was reported acceptable at
+commit `3194e287a`; the follow-up numbers are below.
 
 `GGML_SYCL_GATEUP_KSLICE_CHECK=1` compares the first K-sliced expert of each
 type against full dequant plus oneDNN. RMS relative errors were `7.57e-7`
@@ -317,7 +325,7 @@ The audit deliberately leaves these scalar: the plain unary ops
 (sigmoid/log/clamp), `scale_f32`, `k_sum_rows_f32`, the conv state kernel
 (only `n_conv-1 = 3` tokens per conv), and the RELBIAS `col` broadcast
 (L1-served). `CTRL_NORM` is dead. The other open second-audit items
-(MMID staging removal, cache hints/fill pacing) and the gate_up F16 activation
+(dst staging removal, cache hints/fill pacing) and the gate_up F16 activation
 cache are in `inkling2-sycl-session.md`.
 
 ## Why the F16 build was slower pre-ring
