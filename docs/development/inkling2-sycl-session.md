@@ -23,7 +23,7 @@ fix (`7a2fed4f3`), the opt-in gate_up K-slice (`3194e287a`) and its check
 - Commits: `49c9286c2`, `7812c380b`, `71b443476`, `f7e2fcbda`,
   `dec301eba`, `f60000c50`, `f62e40cab`, `5669e96fc`, `40934b1cf`; the docs
   `c3de699e2`, `730ce1c9a`, `e11ae151d`, `4437e788a`; later `7a2fed4f3`,
-  `3194e287a`, `f339f9823`.
+  `3194e287a`, `f339f9823`, and docs `39f3577ba`, `06110a15f`.
 - Build `build-sycl`, oneDNN 2026.1, `GGML_SYCL_F16=ON`, `GGML_SYCL_DNNL=on`.
 
 ## The 350 GFLOPS audit
@@ -59,8 +59,11 @@ The causes, in order:
 4. The host reads the router ids back per layer (`ev.wait()`), sorts, and
    launches 256 expert GEMMs. The measured expert path at pp1024 was 15.3 s,
    of which 13.3 s was the host waiting and 2.0 s the host launch.
-5. The src1/dst contiguous copies add ~11 GB/ubatch. The glue (relbias,
-   short conv, mix, control, clip/norm) is 39 GB with almost no FLOPs.
+5. The MMID src1/dst staging copies add roughly 20-30 GB per pp1024 pass
+   (the 72 MiB buffers and their read/write/scatter paths), not ~11 GB/ubatch;
+   this is part of the ~31.3 GB packs term in `inkling2-traffic.md`. The glue
+   (relbias, short conv, mix, control, clip/norm) is 39 GB with almost no
+   FLOPs.
 6. oneDNN `jit:gemm` is 1.14 TFLOPS at N=1024, ~40% of the 3 TFLOPS peak; the
    expert width is ~30%. That is the library ceiling on this iGPU.
 7. The ring fill (14.6 GB/ubatch at 2.4-2.9 GB/s) shares DDR and CPU with the
@@ -73,7 +76,7 @@ The improvement table from the audit, with the session status:
 
 | lever | potential | status |
 |---|---:|---|
-| F16 temp per expert (fused dequant) | +0-20% | down default (f32 acc), gate_up opt-in; traffic win, time neutral |
+| F16 temp per expert (fused dequant / K-slice) | +0-20% | down default (f32 acc); gate_up opt-in (`FG_SIMT=1` half2, or `GATEUP_KSLICE=1`); traffic win, time neutral/acceptable |
 | 128 narrow GEMMs (one grouped launch) | +5-15% | done (`MMID_SIMT`), small-N win, large-N loss |
 | In-order queue overlap | +5-10% | open |
 | Host ids readback / device schedule | +5-10% | grouped uses it; per-expert still reads |
@@ -622,6 +625,15 @@ hints, and the RELBIAS head reuse.
   activation conversion is not cached across experts; dense oneDNN tuning
   remains.
 
+### Third audit pass
+
+- The scalar IQ dequant helpers use `il = tid/8, ib = tid%8` and write
+  `32*ib + 8*il`; on the 16-wide subgroup this leaves 16-byte stores
+  scattered. Swapping to `ib = tid/4, il = tid%4` makes the output `8*tid`
+  contiguous and makes the `qs` reads contiguous; it applies to full and
+  K-slice dequant and the IQ3 attention types. The analogous swap applies to
+  q4_0/q4_1. This is an open code change, not yet benchmarked.
+
 ## Remaining work
 
 | item | potential | effort |
@@ -644,7 +656,8 @@ hints, and the RELBIAS head reuse.
 | Attention/glue fusion audit: relbias+softmax/QK, norm+add | +2-4% | M-L |
 | `get_rows`, strided `cpy`, `set_rows` | +1-2% | M |
 | B-only prefetch / double buffer | +1-3% | M |
-| N bucketing / PD cache (three K-slice calls make the PD cache more useful) | first-run only | S |
+| N bucketing | first-run only | S |
+| oneDNN PD/primitive cache (K-slice creates 3 PDs per expert, 18432 calls/pass) | steady-state, <1% for default | S |
 | Make the gate_up N dispatch the default (still needs both envs) | +1% at pp512 | S |
 
 The audit leaves these scalar on purpose: the plain unary ops
@@ -675,15 +688,15 @@ is not reachable without XMX or a better GEMM kernel.
   `intel_pstate` `max_perf_pct=100` and `platform_profile=performance` were
   fine. Restoring `policy0/scaling_max_freq` to 4400000 returned pp512 to the
   32-35 range. Check `cpu0` before trusting a slow run.
-- The PPL is model-sensitive: default 5.8692; glue 5.8948; f32 fused 5.8986;
-  half2 decode 5.9432. The current default down is 5.8998 against 5.8943 eager;
-  the half2 accumulation on the down is 6562, separate from the half2 decode.
-  The controlled pair for the sink fix + float4 + folds
-  is 5.8844 -> 5.8874 on `prompt2.txt` (`-c 256`); the sink fix is a small
-  correction in practice. The differences are sum-order or dequant rounding,
-  not kernel bugs. The half2 decode stays opt-in. The K-slice one-chunk PPL is
-  baseline 6.7998/6.8094 against 6.7479/6.7524, with the direct check at
-  ~7e-7 RMS relative error.
+- The PPL is model-sensitive. The earlier 5.8-5.9 values (default 5.8692;
+  glue 5.8948; f32 fused 5.8986; half2 decode 5.9432; current default down
+  5.8998 against 5.8943 eager; half2 down 6562, separate from half2 decode)
+  are from the multi-chunk `prompt2.txt` runs. The K-slice values are
+  one-chunk runs: baseline 6.7998/6.8094 against 6.7479/6.7524, with the
+  direct check at ~7e-7 RMS relative error. The controlled pair for the sink
+  fix + float4 + folds is 5.8844 -> 5.8874 on `prompt2.txt` (`-c 256`); the
+  sink fix is a small correction in practice. The differences are sum-order
+  or dequant rounding, not kernel bugs. The half2 decode stays opt-in.
 - The GLU is already fused through `ggml_situ_split_q8_0`; the down consumes
   Q8_0. The `CTRL_NORM` matcher is dead: `control()` splits the down
   projection instead of the `RMS_NORM RMS_NORM CONCAT`. The down + weighted

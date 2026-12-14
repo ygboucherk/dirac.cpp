@@ -131,11 +131,14 @@ LLAMA_PINNED_BUDGET_MIB=<n>  total pinned budget, caps the ring
 GGML_SYCL_MMVQ_IQ_TILED=1    tiled IQ1_S/Q2_0 dense prefill
 GGML_SYCL_MMVQ_IQ_TILED_MAX_N=16  tiled path only up to this many columns
 GGML_SYCL_XMX_GATHER_TYPES=<mask>  XMX gather type mask (bits 15/16 off; the SIMT down does not use it)
+GGML_SYCL_MMID_SCHED=1       device-scheduled MMID route (default 1, bitmask)
+GGML_SYCL_MMID_TIMING=1      log MMID host wait/sort/launch timings
 GGML_SYCL_MMID_CHECK=1       compare grouped and per-expert MMID outputs
 GGML_SYCL_MMID_SIMT=1        SIMT grouped expert GEMM prototype (small-N win, see inkling2-sycl.md)
 GGML_SYCL_FG_SIMT=1          SIMT per-matmul fused GEMM for the gate_up (the down is default, see inkling2-sycl.md)
 GGML_SYCL_FG_SIMT_Q8=1       fused Q8_0-src1 matmuls outside the MoE down (the down is default)
 GGML_SYCL_FG_SIMT_CHECK=1    compare the fused down with the eager path
+GGML_SYCL_FG_HALF_DECODE=1   half2 A decode in the fused tile (off by default, accuracy cost)
 GGML_SYCL_GATEUP_KSLICE=1    opt-in K-sliced gate_up dequant (3 x 768 slab, see inkling2-sycl.md)
 GGML_SYCL_GATEUP_KSLICE_CHECK=1  compare the K-sliced gate_up with the full path
 -fa on                       force flash attention (row lists are gathered)
@@ -249,7 +252,9 @@ These are pre-FA numbers. The current table is the README head table at
 33.8, `pp2048 -ub 2048` 30.8, and `-fa on` 32.4/35.8/30.7/30.9 t/s. The
 `+3%` for `-ub 2048` does not reproduce there; the longer row is the most
 sensitive to the GPU boost/PL1 state (near 1.2 GHz / 12-13 W at the start,
-~1.0 GHz / 8 W sustained).
+~1.0 GHz / 8 W sustained). The later commits `7a2fed4f3`, `3194e287a` and
+`f339f9823` do not change the default path; one pp1024 run at `7a2fed4f3`
+gave 40.58 t/s and the gate_up K-slice is opt-in.
 
 ## Output reserve (`n_outputs_max`)
 
@@ -483,9 +488,9 @@ Consequences:
 - The direct fill uses one synchronous `pread` stream per fill thread; the drive
   still has headroom, so a deeper queue (io_uring, or more fill threads) may
   help.
-- Improve the GPU expert GEMM for Q8_0/int8. The device-side expert schedule
-  exists and the SIMT grouped tile is at parity (32.0 vs 32.4 t/s at pp512, FA
-  off); the remaining work is the fused A-stage / dot, not the schedule.
+- Improve the GPU expert GEMM: the default down is fused; gate_up is oneDNN
+  with the opt-in K-slice. The open cache/staging, 64x64 tile, coalesced IQ
+  dequant and PD-cache work is tracked in `inkling2-sycl-session.md`.
 - Add a `test-backend-ops` case for non-contiguous q8_0 `MUL_MAT_ID` on Vulkan.
 
 ## Related documentation

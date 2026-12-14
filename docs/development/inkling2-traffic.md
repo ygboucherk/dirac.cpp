@@ -88,8 +88,9 @@ down fusion the GPU-visible total is about 272 GB (102.1 base + 135.6 temp +
 31.3 packs + 3.3 src1), so the real intensity is about 35 FLOP/byte; with the
 unfused down it is 9.64 / 337.5 = 28.6. Both are well below the ~100 FLOP/byte
 machine balance at 3 TFLOPS and 30 GB/s, so the pass is bandwidth-bound on
-paper. At the current head (pp1024 40.7 t/s, 25.2 s) that is about 10.8 GB/s
-(44% of the 24.5 GB/s measured peak) and 383 GFLOPS (13% of the FP16 peak).
+paper. At the README reference head (`e9d60ee9f`, pp1024 40.7 t/s, 25.2 s)
+that is about 10.8 GB/s (44% of the 24.5 GB/s measured peak) and 383 GFLOPS
+(13% of the FP16 peak).
 The pass is not saturated on either roofline; it is latency/occupancy/fill
 bound, which is why the byte reductions in the fusions were speed-neutral.
 

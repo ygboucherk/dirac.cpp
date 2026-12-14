@@ -14,6 +14,10 @@ build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
   -p <N> -n 0 -ngl 99 -r 3 -fa off,on
 ```
 
+The later commits `7a2fed4f3`, `3194e287a` and `f339f9823` do not change the
+default path; one pp1024 run at `7a2fed4f3` gave 40.58 t/s and the gate_up
+K-slice is opt-in.
+
 Flash attention off (`-fa off`):
 
 | test | t/s | non-reclaimable | total memory |

@@ -306,7 +306,9 @@ its own oneDNN primitive descriptor until a PD cache is added.
 The audit deliberately leaves these scalar: the plain unary ops
 (sigmoid/log/clamp), `scale_f32`, `k_sum_rows_f32`, the conv state kernel
 (only `n_conv-1 = 3` tokens per conv), and the RELBIAS `col` broadcast
-(L1-served). `CTRL_NORM` is dead.
+(L1-served). `CTRL_NORM` is dead. The other open second-audit items
+(64x64 tile, MMID staging removal, cache hints/fill pacing, PD cache) and the
+third-audit IQ dequant coalescing note are in `inkling2-sycl-session.md`.
 
 ## Why the F16 build was slower pre-ring
 
