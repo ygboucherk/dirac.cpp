@@ -12,9 +12,9 @@ measurements, and the remaining work. Updated 2026-12-14: the MoE down
 projection is the default fused route. Later commits add the Q8_0 MMID staging
 fix (`7a2fed4f3`), the opt-in gate_up K-slice (`3194e287a`), its check
 (`f339f9823`), and the audit follow-up (`49549bdd2`). The post-head trial pass
-after `881f5e3eb` adds the gate_up F16 activation cache and the compact SITU
-and MoE epilogue folds (including the gate_up per-expert scale MUL), and
-records the rejected 64-row tile, K-split and float B pack below.
+after `881f5e3eb` (`722a43d4c`) adds the gate_up F16 activation cache and the
+compact SITU and MoE epilogue folds (including the gate_up per-expert scale
+MUL), and records the rejected 64-row tile, K-split and float B pack below.
 
 ## Start state
 
@@ -27,7 +27,8 @@ records the rejected 64-row tile, K-split and float B pack below.
   `dec301eba`, `f60000c50`, `f62e40cab`, `5669e96fc`, `40934b1cf`; the docs
   `c3de699e2`, `730ce1c9a`, `e11ae151d`, `4437e788a`; later `7a2fed4f3`,
   `3194e287a`, `f339f9823`, and docs `39f3577ba`, `06110a15f`, `78e62bb20`;
-  the audit follow-up and its docs are `49549bdd2`.
+  the audit follow-up and its docs are `49549bdd2`; the post-head trial pass
+  and its docs are `722a43d4c`.
 - Build `build-sycl`, oneDNN 2026.1, `GGML_SYCL_F16=ON`, `GGML_SYCL_DNNL=on`.
 
 ## The 350 GFLOPS audit
@@ -81,7 +82,7 @@ The improvement table from the audit, with the session status:
 
 | lever | potential | status |
 |---|---:|---|
-| F16 temp per expert (fused dequant / K-slice) | +0-20% | down default (f32 acc); gate_up opt-in (`FG_SIMT=1` half2, or `GATEUP_KSLICE=1`); traffic win, time neutral/acceptable |
+| F16 temp per expert (fused dequant / K-slice) | +0-20% | down default (f32 acc); gate_up opt-in (`FG_SIMT=1` half2); K-slice requires F32 src1 and is bypassed by the post-head gate F16 cache; traffic win, time neutral/acceptable |
 | 128 narrow GEMMs (one grouped launch) | +5-15% | done (`MMID_SIMT`), small-N win, large-N loss |
 | In-order queue overlap | +5-10% | open |
 | Host ids readback / device schedule | +5-10% | grouped uses it; per-expert still reads |
@@ -392,7 +393,7 @@ Correctness:
   the down derailed the loop model: `[1]7.06, [2]1188, [3]6562`, PPL 6562. The
   first chunk was normal; the recurrent state amplified the error from chunk 2.
 - A fused-vs-eager check on the same pass (`GGML_SYCL_FG_SIMT_CHECK=1`, Q2_0
-  experts; the NVFP4 layer is covered by the PPL run) showed the kernel was
+  experts; the NVFP4 experts are covered by the PPL run) showed the kernel was
   close: RMS relative error 3e-4, mean absolute 0.3-0.8 on values
   around 3000, max 1.5%. That is half precision, not a layout bug. The check must
   copy the pooled device buffers to the host before the compare; reading the
@@ -505,9 +506,10 @@ The clock headroom is 950 -> 1200 MHz (up to +26%). The oneDNN GEMMs are
 ## Fusion audit
 
 - The GLU is fused: `build_moe_ffn` uses `ggml_situ_split_q8_0`
-  (`GGML_SITU_Q8_0=1`) on layers whose down weight is Q2_0/NVFP4 and F32
-  `ggml_situ_split` on the other layers; the compact SITU fold handles both.
-  The F32 GLU pass is gone on the Q8_0 layers. The remaining GLU-into-down
+  (`GGML_SITU_Q8_0=1`) when the down weight is Q2_0 or NVFP4; all 48 layer
+  executions of this model use those down types, so all use the Q8_0 split.
+  F32 `ggml_situ_split` is the fallback for other down types/configs; the
+  compact SITU fold handles both. The remaining GLU-into-down
   would read the gate/up F32 in the down B pack and save about 2 GB. The
   `ggml_situ_split_q8_0` op used to write a full F32 `tmp` and read it back
   before the quantize (about 1 GB per pp1024 pass). The SYCL kernel now
@@ -581,7 +583,8 @@ working sets are:
   `7a2fed4f3` (below the L3; the fourth pass later uses a small reused `src1`
   buffer in the per-expert path);
 - packed B for the fused tile: 144 KiB for the down, 288 KiB for the gate_up;
-- down weights: 0.71 MiB for a Q2_0 expert, 1.49 MiB for the NVFP4 layer.
+- down weights: 0.71 MiB for a Q2_0 expert, 1.42 MiB (1.49 MB) for an NVFP4
+  expert.
 
 The Q8_0 host MMID src1 copy was the first fix (`7a2fed4f3`): the staging
 buffer and row stride now use `ggml_row_size(src1->type, ne10)`, the copy
@@ -687,7 +690,8 @@ Kept result: `-r 3 -fa off` pp1024 `41.41 +/- 0.31` t/s, +3.5% over the
 `GGML_SYCL_GATEUP_KSLICE=1` measured `41.72` against `40.69` for the old
 3 x 768 split (`-r 1`) on the build that still had direct row-map dst writes
 enabled; a final-build `-r 1` with the direct writes reverted gave `40.79`,
-inside the single-run spread, so the K-slice stays opt-in.
+inside the single-run spread, so the K-slice stays opt-in (later bypassed by
+the post-head gate F16 cache; see the Audit trial pass below).
 
 Tried and reverted:
 
@@ -716,18 +720,20 @@ pairs, not absolute numbers.
 Kept:
 
 - Gate_up F16 activation cache in the per-expert MMID path: the F32 activation
-  (one shared token row per top-k slot) is converted to F16 once per split and
-  the per-expert gather copies F16 rows instead of gathering and converting
-  each duplicate row. Pair: 41.65 vs 40.81 t/s (+2.1%). Backend ops and the
-  model completion pass.
+  (one row per token, shared by its top-k expert slots) is converted to F16
+  once per split and the per-expert gather copies F16 rows instead of
+  gathering and converting each duplicate row. Pair: 41.65 vs 40.81 t/s
+  (+2.1%). Backend ops and the model completion pass.
 - Compact MMID output for the SITU node, both Q8_0 and F32, including the
   per-expert scale MUL that `build_lora_mm_id` inserts: the graph pre-scan
   matches SITU whose gate/up views (directly or through that scale MUL) are the
   only readers of the MMID output; the MMID skips the scatter copy, the scale
   MUL node is skipped, and SITU reads the compact expert-major buffer with the
   row map and applies the scale per row. This covers all 48 layer executions
-  (the earlier Q8-only match covered 4 per pass); remove about 7 GB/pass of
-  scatter copy plus the scale MUL traffic. Scale-fold pair: 41.96 vs 41.53 t/s
+  (the earlier Q8-only matcher covered 4 per pass; the other 44 per pass were
+  wrapped in the per-expert scale MUL and were rejected before that fold was
+  added); remove about 7 GB/pass of scatter copy plus the scale MUL traffic.
+  Scale-fold pair: 41.96 vs 41.53 t/s
   (+1.0%); the Q8-only compact pair was 43.15 vs 41.11 then 42.72 vs 42.78
   (neutral within drift). Completion still answers Paris.
 - Compact MMID output for the down MoE epilogue: the epilogue reads the
@@ -743,8 +749,10 @@ Tried and reverted or left opt-in:
 - Float B pack for the Q8_0 down tile (no half->float casts): 42.11 vs
   43.09 t/s (slower; larger B pack and SLM).
 - Fused gate_up with the F16 activation cache: 42.41 vs 43.14 t/s (slower,
-  stays `GGML_SYCL_FG_SIMT=1`); K-slice: 42.29 vs 43.14 t/s (slower, stays
-  `GGML_SYCL_GATEUP_KSLICE=1`).
+  stays `GGML_SYCL_FG_SIMT=1`). The `GGML_SYCL_GATEUP_KSLICE=1` run measured
+  42.29 vs 43.14 t/s, but the branch requires F32 src1 while the cache supplies
+  F16, so K-slice did not engage; the flag is currently a no-op on the Inkling
+  gate_up path.
 
 Not attempted: XL device-side MMID/MMQ-with-ids prefill, L dense oneDNN tuning
 and FA kernel rewrite, B-only prefetch, oneDNN wrapper caching, N bucketing
@@ -755,9 +763,9 @@ N=64) remain in the sections above and are consolidated in
 `inkling2-sycl.md`.
 
 Final `-r 3 -fa off` at the cleaned build: pp512 36.96 +/- 0.05 t/s, pp1024
-41.74 +/- 0.12 t/s; an earlier run of the same tree before the last scale fold
-and more thermal load measured 38.22/42.97 t/s. The relative pair results above
-are the reliable A/B evidence.
+41.74 +/- 0.12 t/s; an earlier build before the last scale fold and more
+thermal load measured 38.22/42.97 t/s. The relative pair results above are the
+reliable A/B evidence.
 
 ## Remaining work
 
@@ -776,8 +784,8 @@ are the reliable A/B evidence.
 | Make the gate_up N dispatch the default (still needs both envs) | +1% at pp512 | S |
 | K-split the per-matmul tile | rejected post-head: 2/3 split neutral (43.21/43.32 vs 43.32) | - |
 | Down MMID weighted sum / dst staging | done post-head: compact epilogue reads the expert-major buffer through the row map; finish scatter skipped | - |
-| Gate_up compact SITU + scale MUL fold (Q8_0 and F32) | done post-head: all 48 layer executions; scatter plus scale MUL traffic skipped | - |
-| Gate_up F16 activation cache (4.7 MiB for 1024 tokens) | done post-head: +2.1% pair (41.65 vs 40.81) | - |
+| Gate_up compact SITU + scale MUL fold (Q8_0 and F32) | done post-head: supports Q8_0 and F32; all 48 model layer executions use Q8_0; scatter plus scale MUL traffic skipped | - |
+| Gate_up F16 activation cache (4.5 MiB / 4.7 MB for 1024 tokens) | done post-head: +2.1% pair (41.65 vs 40.81) | - |
 | 64-row fused tile with 128 threads | rejected post-head: 42.26 vs 43.14 (slower) | - |
 | Float B pack for Q8_0 down | rejected post-head: 42.11 vs 43.09 (slower) | - |
 | Fused gate_up with F16 activation cache | left opt-in: 42.41 vs 43.14 (slower) | - |
@@ -786,8 +794,8 @@ are the reliable A/B evidence.
 | Partial half2 accumulation (widen every 4 or 8 K) for the fused tile | rejected: neutral (40.89 vs 40.78), accuracy risk | - |
 | Direct row-map dst writes from the fused tile | rejected: 40.94 vs 41.80 off (slower) | - |
 | Batched oneDNN | rejected: 9.37/11.94/12.46 vs 26.21/32.77/35.97 at pp256/512/1024 | - |
-| K-slice width gate (skip decode and N <= 16/32 prefill) | done | - |
-| K-slice 4+5 superblock split (two GEMMs instead of three) | done; 41.72 vs 40.69 for 3-slice (`-r 1`, direct-dst build) | - |
+| K-slice width gate (skip decode and N <= 16/32 prefill) | done, but currently bypassed by the post-head gate F16 cache | - |
+| K-slice 4+5 superblock split (two GEMMs instead of three) | done, but currently bypassed by the post-head gate F16 cache; 41.72 vs 40.69 for 3-slice (`-r 1`, direct-dst build) | - |
 | Fix quantized src1 row offset in `ggml_sycl_op_mul_mat` (latent outside Inkling) | done (correctness) | - |
 | Q8_0 B pack: one work item per 32-value block (load block once) | done | - |
 | OneDNN PD/primitive cache | done | - |
@@ -802,8 +810,10 @@ for the quantized types; the Inkling embedding and output volumes are small.
 K-split is now rejected; the remaining double-digit structural candidates are
 device-side MMID/MMQ-with-ids prefill (XL) and cross-queue overlap (blocked by
 the driver). The README head is 42.4 t/s at pp1024 (`49549bdd2`); the
-post-head compact/caching folds are worth about 1-2% in same-session pairs.
-The 3 TFLOPS peak is not reachable without XMX or a better GEMM kernel.
+post-head compact/caching folds are worth roughly 1-4% in same-session pairs
+(individual kept pairs: gate cache +2.1%, scale fold +1.0%, epilogue +0.65%;
+not additive). The 3 TFLOPS peak is not reachable without XMX or a better GEMM
+kernel.
 
 ## Caveats
 
@@ -811,12 +821,13 @@ The 3 TFLOPS peak is not reachable without XMX or a better GEMM kernel.
   `49549bdd2` is the `-r 3` reference (`-fa off` pp1024 `42.4 +/- 0.34`
   t/s); an earlier `-r 3` run at the same code gave `41.41 +/- 0.31` t/s.
   Commits through `f339f9823` did not change the default path (`7a2fed4f3`
-  gave one pp1024 at 40.58 t/s). The K-slice stays opt-in.
+  gave one pp1024 at 40.58 t/s). The K-slice stays opt-in and is currently
+  bypassed by the post-head gate_up F16 cache.
 - The post-head trial pass after `881f5e3eb` (gate_up F16 activation cache,
-  compact SITU/epilogue, scale MUL fold) is uncommitted in this workspace.
-  Its same-session pair results are in the Audit trial pass section; the
-  cleaned build measured `41.74 +/- 0.12` t/s at pp1024 (`-r 3 -fa off`) while
-  the host was drifting down.
+  compact SITU/epilogue, scale MUL fold) is committed as `722a43d4c`. Its
+  same-session pair results are in the Audit trial pass section; the cleaned
+  build measured `41.74 +/- 0.12` t/s at pp1024 (`-r 3 -fa off`) while the
+  host was drifting down.
 - Same pp512 FA off has ranged 31.4-37.4 t/s across sessions. The pp1024
   numbers drift by 1-2 t/s between sessions.
 - The GPU starts near 1.2 GHz / 12-13 W and settles around 1.0 GHz / 8 W at
@@ -832,14 +843,16 @@ The 3 TFLOPS peak is not reachable without XMX or a better GEMM kernel.
   glue 5.8948; f32 fused 5.8986; half2 decode 5.9432; current default down
   5.8998 against 5.8943 eager; half2 down 6562, separate from half2 decode)
   are from the multi-chunk `prompt2.txt` runs. The K-slice values are
-  one-chunk runs: baseline 6.7998/6.8094 against 6.7479/6.7524, with the
-  direct check at ~7e-7 RMS relative error. The controlled pair for the sink
+  pre-cache one-chunk runs: baseline 6.7998/6.8094 against 6.7479/6.7524, with
+  the direct check at ~7e-7 RMS relative error (the post-head gate_up F16
+  cache now bypasses that K-slice branch). The controlled pair for the sink
   fix + float4 + folds is 5.8844 -> 5.8874 on `prompt2.txt` (`-c 256`); the
   sink fix is a small correction in practice. The differences are sum-order
   or dequant rounding, not kernel bugs. The half2 decode stays opt-in.
-- The GLU is fused through `ggml_situ_split_q8_0` on layers whose down weight
-  is Q2_0/NVFP4; other layers use F32 `ggml_situ_split`. The compact SITU fold
-  handles both, including the per-expert scale MUL. The `CTRL_NORM` matcher is
+- The GLU is fused through `ggml_situ_split_q8_0` on the Q2_0/NVFP4 down
+  layers; all 48 layer executions in this model use that path, while F32
+  `ggml_situ_split` is the fallback for other down types/configs. The compact
+  SITU fold handles both, including the per-expert scale MUL. The `CTRL_NORM` matcher is
   dead: `control()` splits the down projection instead of the
   `RMS_NORM RMS_NORM CONCAT`. The down + weighted sum is fused through the
   compact epilogue; the chain is

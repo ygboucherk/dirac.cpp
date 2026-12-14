@@ -106,8 +106,9 @@ The extra local buffer halves the work-groups resident per EU, and the staging
 is still serial in the same threads, so the saved barrier does not pay for the
 lost occupancy.
 
-The remaining lever is B-only prefetch / double buffering (issue the next B
-load into registers or a small staging area without doubling the A buffer);
+One remaining lever in the fused tile is B-only prefetch / double buffering
+(issue the next B load into registers or a small staging area without doubling
+the A buffer);
 the vectorized B load is already in place. The FA-on gap (~7%) is larger than
 the FA-off gap (~1.5%) and needs a separate look. The prototype is kept as the
 reference for those, not as a default path.
@@ -212,10 +213,12 @@ it. The concat dim1 copy is `float4`; the unary-mul gate is `float4`. The
 current pp reference is the README head table at `49549bdd2` (pp1024
 42.4 t/s; earlier `e9d60ee9f` reference 40.7 t/s).
 
-The fusion audit: the GLU is fused through `ggml_situ_split_q8_0` on layers
-whose down weight is Q2_0/NVFP4 and through F32 `ggml_situ_split` on the other
-layers; the compact SITU fold handles both and skips the gate_up scatter copy
-and the per-expert scale MUL. The remaining GLU-into-down would read the
+The fusion audit: the GLU is fused through `ggml_situ_split_q8_0` when the
+down weight is Q2_0 or NVFP4; all 48 layer executions of this model use those
+down types, so all use the Q8_0 split in the default graph. F32
+`ggml_situ_split` is the fallback for other down types/configs; the compact
+SITU fold handles both and skips the gate_up scatter copy and the per-expert
+scale MUL. The remaining GLU-into-down would read the
 gate/up F32 in the down B pack and save about 2 GB. The SiTU+Q8_0 op used to
 write a full F32 `tmp` and read it back before the quantize (about 1 GB per
 pp1024 pass). The SYCL kernel now computes a whole Q8_0 block per work item:
@@ -267,10 +270,12 @@ slower than the oneDNN F16 GEMM. The half2 accumulator is not usable there: it
 derails the loop model's recurrent state (PPL 6562). The down epilogue reads
 the compact expert-major output through the routed row map, so the finish
 scatter copy is gone. The gate_up stays on oneDNN; `GGML_SYCL_FG_SIMT=1`
-makes it opt-in with half2, and `GGML_SYCL_GATEUP_KSLICE=1` gives the oneDNN
-route a cache-sized F16 slab. The post-head audit pass also converts the F32
-gate_up activation to F16 once per split (4.7 MiB for 1024 tokens) and gathers
-F16 rows per expert.
+makes it opt-in with half2. `GGML_SYCL_GATEUP_KSLICE=1` is the opt-in slab
+path for F32-src1 MMID calls; the post-head F16 activation cache below makes
+the gate_up rows F16, so the K-slice branch does not engage on the current
+gate_up path. The post-head audit pass also converts the F32 gate_up activation
+to F16 once per split (4.5 MiB / 4.7 MB for 1024 tokens) and gathers F16 rows
+per expert.
 
 ### Host MMID src1 staging
 
@@ -287,15 +292,17 @@ of 40.7 t/s, inside the noise.
 The follow-up (`49549bdd2`) keeps full `src1_contiguous` staging only for
 grouped and debug check paths via `stage_src1_all()`. The per-expert path
 gathers each expert's rows into one small reused `src1_expert` buffer sized
-for the largest expert, for both the F32 gate_up and Q8_0 down paths.
+for the largest expert, for the Q8_0 down and gate_up paths (the post-head
+cache converts the F32 gate_up activation to F16 once, then gathers F16 rows).
 
 The post-head audit pass converts the contiguous F32 gate_up activation to
 F16 once per split and gathers F16 rows, and folds the MMID dst scatter copy
 for the MoE epilogue and the SITU node (Q8_0 and F32, including the per-expert
 scale MUL). The SITU and epilogue consumers read the compact buffer through
-the routed row map. The compact buffer is still one 75.5 MiB expert-major
-allocation per MMID; only the extra scatter copy into the original dst layout
-is removed. Details and pair measurements are in `inkling2-sycl-session.md`.
+the routed row map. The compact buffer is still one 75.5 MB (72 MiB)
+expert-major allocation per MMID; only the extra scatter copy into the
+original dst layout is removed. Details and pair measurements are in
+`inkling2-sycl-session.md`.
 
 ### Gate_up K-slice (opt-in)
 
@@ -308,7 +315,7 @@ superblock split (K=1024 + K=1280, two GEMMs); other multiples use
 3-superblock slabs. A slab is 3.5 MiB (3 superblocks) or up to 5.6 MiB (5
 superblocks) for the 2304 x 2304 gate_up shape; oneDNN GEMMs accumulate into
 the output with a sum post-op (`DnnlGemmWrapper::row_gemm_kslice`,
-`append_sum`). The default path is unchanged. Commit `3194e287a`.
+`append_sum`). The default path was unchanged at that commit (`3194e287a`).
 
 The standalone probe, full temp write+GEMM per gate_up expert, was ~0.87-0.90
 ms isolated and ~0.90-0.92 ms with a K=768 slab; with continuous CPU fill into
@@ -335,6 +342,11 @@ Per-expert MMID now gathers each expert's `src1` rows into a small reused
 buffer instead of staging the full 72 MiB gate_up / 9.6 MiB down buffer;
 grouped and check paths still stage the full buffer.
 
+Note: the K-slice branch requires F32 src1. The post-head gate_up F16
+activation cache converts the gate_up activation to F16 before the per-expert
+GEMM, so the branch (and `GGML_SYCL_GATEUP_KSLICE_CHECK`) is bypassed on the
+current Inkling gate_up path; it remains a probe for F32-src1 MMID calls.
+
 Rejected experiments (do not retry; full measurements are in
 `inkling2-sycl-session.md`):
 
@@ -358,8 +370,11 @@ Rejected experiments (do not retry; full measurements are in
   26.21/32.77/35.97; the A temp, Npad padding and pack/copy eat the GEMM win.
 - Grouped SIMT at N=64: about 1.8x behind the oneDNN F16 GEMM; the width gate
   stays at average 16.
-- Fused gate_up even with the new F16 activation cache: 42.41 vs 43.14 t/s;
-  K-slice: 42.29 vs 43.14 t/s. Both stay opt-in.
+- Fused gate_up even with the new F16 activation cache: 42.41 vs 43.14 t/s,
+  so it stays `GGML_SYCL_FG_SIMT=1`. The `GGML_SYCL_GATEUP_KSLICE=1` run
+  measured 42.29 vs 43.14 t/s, but the branch requires F32 src1 while the
+  cache supplies F16, so K-slice did not engage (the flag is a no-op on the
+  current gate_up path).
 - Second queue / cross-queue overlap: the driver serializes submissions
   (probe 1.00x); a second-queue per-expert pipeline regressed. Fill-thread
   pinning and depth 3 were neutral; direct O_DIRECT into the shared bank fails
@@ -378,7 +393,8 @@ fusion, device-side MMID) are in `inkling2-sycl-session.md`.
 Historical: this was measured with the experts on the GPU (`-ncmoe 99`),
 before the whole-layer ring. The current build is `GGML_SYCL_F16=ON`. The
 library F16 route is the default for the gate_up and the dense projections; the
-NVFP4 down is the fused default, with the library F16 route as its fallback.
+Q2_0/NVFP4 down is the fused default, with the library F16 route as its
+fallback.
 
 The Alder Lake GT2 iGPU has no XMX matrix engines. In
 `ggml-sycl/fused-gemm.hpp` the ADL target is assigned `FG_AOT_SG 0`. As a
@@ -521,7 +537,7 @@ dp4a path was removed.
 
 ## Streaming the experts from disk
 
-The model is 7.22 GiB and the host has 7.6 GiB of RAM, so the experts have to be
+The model is 7.22 GiB and the host has 7.5 GiB of RAM, so the experts have to be
 streamed from the NVMe drive. The earlier MoE cache (`--moe-cache-mib`, now
 removed) was meant for this: the CPU reads the missing experts from the mmap and
 uploads them into a device buffer that the GPU computes from. The numbers below
@@ -537,7 +553,7 @@ thread, about 10 GB/s on four threads.
 ### Do not fault in the whole mapping
 
 `llama_mmap` used `MAP_POPULATE` whenever prefetching was enabled, so loading
-the 7.4 GiB file faulted in all of it. On a 7.6 GiB host that leaves no room
+the 7.4 GiB file faulted in all of it. On a 7.5 GiB host that leaves no room
 for the device buffers, and it is why `pp1024 -ub 1024` was OOM-killed. The
 mapping is now populated only when it fits in `MemAvailable`:
 

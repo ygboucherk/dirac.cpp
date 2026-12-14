@@ -87,13 +87,14 @@ These ratios exclude the F16 temp and the MMID packs. With the current default
 down fusion the GPU-visible total is about 272 GB (102.1 base + 135.6 temp +
 31.3 packs + 3.3 src1), so the real intensity is about 35 FLOP/byte; with the
 unfused down it is 9.64 / 337.5 = 28.6. Both are well below the ~100 FLOP/byte
-machine balance at 3 TFLOPS and 30 GB/s, so the pass is bandwidth-bound on
-paper. At the README head (`49549bdd2`, pp1024 42.4 t/s, 24.1 s) that is
-about 11.3 GB/s (46% of the 24.5 GB/s measured peak) and 399 GFLOPS (13% of
-the FP16 peak); the earlier `e9d60ee9f` reference (40.7 t/s, 25.2 s) was
-10.8 GB/s and 383 GFLOPS.
-The pass is not saturated on either roofline; it is latency/occupancy/fill
-bound, which is why the byte reductions in the fusions were speed-neutral.
+machine balance at 3 TFLOPS and 30 GB/s, so the roofline says the pass is
+memory-bound in theory. Measured bandwidth is only 46% of peak, though: at the
+README head (`49549bdd2`, pp1024 42.4 t/s, 24.1 s) that is about 11.3 GB/s
+(46% of the 24.5 GB/s measured peak) and 399 GFLOPS (13% of the FP16 peak);
+the earlier `e9d60ee9f` reference (40.7 t/s, 25.2 s) was 10.8 GB/s and
+383 GFLOPS. The pass is not saturated on either roofline; it is
+latency/occupancy/fill bound, which is why the byte reductions in the fusions
+were speed-neutral.
 
 ## What is not counted
 
@@ -122,18 +123,20 @@ relevant working sets are:
   `7a2fed4f3` (below the L3). The follow-up (`49549bdd2`) uses a small reused
   `src1` buffer (largest expert rows) in the per-expert path; full `src1`
   staging remains for grouped and debug paths. The post-head compact folds
-  still write one 75.5 MiB expert-major buffer per MMID for the epilogue/SITU
-  consumers, but skip the extra 72 MiB scatter copy into the original dst
-  layout. The gate_up F16 activation cache adds one 4.7 MiB buffer per split
-  (fits the 12 MiB L3);
+  still write one 75.5 MB (72 MiB) expert-major buffer per MMID for the
+  epilogue/SITU consumers, but skip the extra 72 MiB scatter copy into the
+  original dst layout. The gate_up F16 activation cache adds one 4.5 MiB (4.7 MB) buffer
+  per split (fits the 12 MiB L3);
 - packed B for the fused tile: 144 KiB for the down, 288 KiB for the gate_up;
-- down weights: 0.71 MiB for a Q2_0 expert, 1.49 MiB for the NVFP4 layer.
+- down weights: 0.71 MiB for a Q2_0 expert, 1.42 MiB (1.49 MB) for an NVFP4
+  expert.
 
 The gate_up K-slice (`3194e287a`, opt-in) keeps the same 130.5 GB temp traffic
 but uses a 3.5 MiB slab per expert (`49549bdd2` uses up to 5.6 MiB with the
-4+5 split). The 75.5 MiB compact MMID buffers and the temp account for most of
-the traffic that cannot be cache resident; full 72 MiB `src1` staging remains
-only for grouped and debug paths. The small packed B buffers fit L2 when not
+4+5 split). It requires F32 src1, so the post-head gate_up F16 activation
+cache bypasses it on the current gate_up path. The 75.5 MB (72 MiB) compact
+MMID buffers and the temp account for most of the traffic that cannot be cache
+resident; full 72 MiB `src1` staging remains only for grouped and debug paths. The small packed B buffers fit L2 when not
 evicted. The relative-bias source table is 64 KiB and fits L2, Rcur is 1.5 MiB
 and fits L3, and the streaming object is the ~100 MB gathered `kq_b` output.
 
@@ -155,7 +158,9 @@ and fits L3, and the streaming object is the ~100 MB gathered `kq_b` output.
   non-contiguous copy is gone. Not re-tabulated.
 - The opt-in gate_up K-slice (`3194e287a`) keeps the same temp bytes but in
   3.5 MiB slabs; the follow-up uses 4+5 superblocks (up to 5.6 MiB) when K
-  is 9 superblocks. Not re-tabulated.
+  is 9 superblocks. The post-head gate_up F16 activation cache makes the
+  gate_up rows F16, which bypasses the K-slice branch (it requires F32 src1).
+  Not re-tabulated.
 - The follow-up per-expert MMID gathers each expert's src1 rows into one small
   reused buffer instead of the full 72 MiB gate_up / 9.6 MiB down src1
   staging buffer; the copy bytes are unchanged, only the buffer residency.
@@ -165,17 +170,19 @@ and fits L3, and the streaming object is the ~100 MB gathered `kq_b` output.
   is only consumed by SITU), and cache the gate_up F16 activation once per
   split. About 7 GB/pass of gate_up scatter and 7 GB/pass of down scatter are
   removed, plus the gate_up scale MUL read/write when present; the compact
-  75.5 MiB expert-major buffer is still written. Not re-tabulated.
+  75.5 MB (72 MiB) expert-major buffer is still written. Not re-tabulated.
 
 ## Fusion audit
 
 The GLU is already fused. `build_moe_ffn` uses `ggml_situ_split_q8_0` (SiTU
-and Q8_0 in one op) on layers whose down weight is Q2_0/NVFP4, and the down
-consumes Q8_0 there; the other layers use F32 `ggml_situ_split`. Both feed the
-compact SITU fold, which reads the gate_up MMID output through the row map and
-applies the per-expert scale MUL inline; the 72 MiB scatter copy and the scale
-MUL pass are gone (not re-tabulated). The remaining GLU-into-down would read
-the gate/up F32 in the down B pack and apply SiTU there, saving about 2 GB.
+and Q8_0 in one op) when the down weight is Q2_0 or NVFP4; all 48 layer
+executions of this model use those down types, so all use the Q8_0 split and
+the down consumes Q8_0 there. F32 `ggml_situ_split` is the fallback for other
+down types/configs; the compact SITU fold handles both. It reads the gate_up
+MMID output through the row map and applies the per-expert scale MUL inline;
+the 72 MiB scatter copy and the scale MUL pass where present are gone (not
+re-tabulated). The remaining GLU-into-down would read the gate/up F32 in the
+down B pack and apply SiTU there, saving about 2 GB.
 The SiTU+Q8_0 op itself used to write a full F32 `tmp` and read it back before
 the quantize; the audit estimated about 1 GB per pp1024 pass. The SYCL kernel
 now computes a whole Q8_0 block per work item and writes it directly, so the

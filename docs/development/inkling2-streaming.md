@@ -139,8 +139,8 @@ GGML_SYCL_FG_SIMT=1          SIMT per-matmul fused GEMM for the gate_up (the dow
 GGML_SYCL_FG_SIMT_Q8=1       fused Q8_0-src1 matmuls outside the MoE down (the down is default)
 GGML_SYCL_FG_SIMT_CHECK=1    compare the fused down with the eager path
 GGML_SYCL_FG_HALF_DECODE=1   half2 A decode in the fused tile (off by default, accuracy cost)
-GGML_SYCL_GATEUP_KSLICE=1    opt-in K-sliced gate_up dequant (4+5 split for K=2304, see inkling2-sycl.md)
-GGML_SYCL_GATEUP_KSLICE_CHECK=1  compare the K-sliced gate_up with the full path
+GGML_SYCL_GATEUP_KSLICE=1    opt-in K-sliced gate_up dequant for F32-src1 MMID (the current gate F16 cache bypasses it)
+GGML_SYCL_GATEUP_KSLICE_CHECK=1  compare the K-sliced gate_up with the full path (also bypassed under the F16 cache)
 -fa on                       force flash attention (row lists are gathered)
 ```
 
@@ -152,7 +152,9 @@ not read ahead, because its whole point is to stay out of the page cache.
 the 4+5 superblock split (K=1024 + 1280), otherwise 3-superblock slabs,
 accumulated with oneDNN sum post-ops. The gate requires `src1_ncols > 16` and
 `ne10 >= 3*QK_K`; `GGML_SYCL_GATEUP_KSLICE_CHECK=1` compares the first expert
-of each type with the full path. See `inkling2-sycl-session.md`.
+of each type with the full path. The branch also requires F32 src1, while the
+post-head gate_up F16 activation cache supplies F16 rows, so the K-slice is
+currently bypassed on the Inkling gate_up path. See `inkling2-sycl-session.md`.
 
 The ring stores raw host bytes. There is no CPU conditioning and no Q8_0 or F32
 bank mode.
@@ -182,9 +184,10 @@ count. The cache logs the slot size, the slot count and the bank size.
 
 The looped model uses `ggml_flash_attn_ext_rows`. The SYCL FA path gathers the
 K/V rows named by the row list into contiguous F16 buffers before the dense
-kernel. The gather is correct, but FA stays opt-in: the automatic probe still
-disables it, so pass `-fa on`. Its speedup over the manual attention path has
-not been measured yet.
+kernel. The per-head mask patch makes `-fa auto` enable FA for this model; the
+gather is correct, but FA is slower than the manual oneDNN attention path at
+pp1024 (-14% in the head table), so use `-fa off` for prefill speed and
+`-fa on` only when memory is tight. The README head tables carry both rows.
 
 ## Parallel prefetch
 
@@ -254,7 +257,7 @@ These are pre-FA numbers. The README head table at `49549bdd2` gives
 reproduce; the longer row is the most sensitive to the GPU boost/PL1 state
 (near 1.2 GHz / 12-13 W at the start, ~1.0 GHz / 8 W sustained). An earlier
 `-r 3` run at `49549bdd2` gave 41.41 +/- 0.31 t/s at pp1024; the gate_up
-K-slice stays opt-in.
+K-slice stays opt-in (and is bypassed by the post-head gate F16 cache).
 
 ## Output reserve (`n_outputs_max`)
 
@@ -489,9 +492,10 @@ Consequences:
   still has headroom, so a deeper queue (io_uring, or more fill threads) may
   help.
 - Improve the GPU expert GEMM: the default down is fused; gate_up is oneDNN
-  with the opt-in K-slice. The post-head pass removes the MMID dst scatter
-  copies for the SITU and MoE epilogue consumers (and the gate_up per-expert
-  scale MUL), and caches the gate_up F32 activation as F16 once per split.
+  with the opt-in K-slice (currently bypassed by the post-head gate F16
+  cache). The post-head pass removes the MMID dst scatter copies for the SITU
+  and MoE epilogue consumers (and the gate_up per-expert scale MUL when
+  present), and caches the gate_up F32 activation as F16 once per split.
   Remaining work is cache hints/fill pacing, dense tuning, attention/glue
   fusion, B-only prefetch and device-side MMID; K-split, 64-row/64x64/128x64
   tiles, float B pack, partial half2 and direct dst writes were rejected
