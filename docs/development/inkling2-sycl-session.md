@@ -823,6 +823,39 @@ A read-only audit of the prefill path noted these unmeasured candidates:
 These are code-level observations, not benchmarked results; the audit's
 ease and FLOP-gain estimates were estimates, not measurements.
 
+## Audit fix pass (2026-12-15, uncommitted at measurement time)
+
+Kept:
+
+- Softmax for ncols wider than one work-group (attention ncols=1024) now keeps
+  the activation values in shared memory instead of making repeated global
+  passes over `dst`; the shared-memory size includes the reduction scratch.
+  This is the largest win.
+- `ADD + SOFT_MAX` feeding the batched KQV matmul is fused: softmax writes F16
+  directly and the KQV matmul consumes it without the F32 score tensor
+  conversion.
+- Inkling glue: RELBIAS processes four kv columns per work item and reuses the
+  Rcur dot column; CONV processes 16 tokens sequentially per work item, reuses
+  the sliding input window, writes the recurrent state in the same launch, and
+  uses a small per-block halo buffer for the in-place alias case instead of
+  copying the whole output; MIX dispatches the actual state-count bucket and
+  uses warp reductions; SITU Q8_0 compact uses a 2D grid without the 64-bit
+  division; the compact MoE epilogue caches row/scale/weight in shared memory.
+- `DnnlGemmWrapper` reuses its cached memory objects and passes exec args
+  directly to `dnnl_primitive_execute`; the PD cache limit is 512 entries.
+
+Measured on `-r 1 -fa off` (same session, after the fixes): pp512 `39.48` t/s,
+pp1024 `49.78` t/s (`-fa on` pp1024 `41.99`). One-chunk PPL on a 4 KB text
+file (`-c 256 --chunks 1 -fa off`) was `3.4561` against CPU `3.4505`, and
+`test-backend-ops -o SOFT_MAX` passes 214/214.
+
+Tried and reverted:
+
+- 128x64 SIMT down tile with 32 N columns per thread and f32 accumulation:
+  pp512 `27.29` vs `39.58` t/s with the old 128x32 tile; much slower, so the
+  down tile stays 128x32. The gate_up K-slice and down f32 accuracy cost stay
+  as before.
+
 ## Remaining work
 
 | item | potential | effort |

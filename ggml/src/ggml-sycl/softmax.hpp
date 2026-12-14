@@ -20,6 +20,8 @@
 void ggml_sycl_op_soft_max(ggml_backend_sycl_context &ctx, ggml_tensor *dst);
 
 bool ggml_sycl_op_soft_max_add_fused(ggml_backend_sycl_context & ctx, ggml_tensor * add, ggml_tensor * sm);
+bool ggml_sycl_op_soft_max_add_to_f16(ggml_backend_sycl_context & ctx, ggml_tensor * add, ggml_tensor * sm,
+                                      sycl::half * dst_f16);
 
 void ggml_sycl_op_soft_max_back(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 

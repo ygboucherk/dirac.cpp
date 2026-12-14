@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <utility>
 #include <cmath>
+#include <type_traits>
 
 
 template <typename T> static __dpct_inline__ float t2f32(T val) {
@@ -62,12 +63,12 @@ static __dpct_inline__ float soft_max_sink(const float * sinks, const soft_max_p
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wpass-failed"
 #endif // __clang__
-template <bool use_shared, int ncols_template, int block_size_template, typename T>
+template <bool use_shared, int ncols_template, int block_size_template, typename T, typename T_dst>
 static void soft_max_f32(const float *         x,
                          const T *             mask,
                          const float *         bias,
                          const float *         sinks,
-                         float *               dst,
+                         T_dst *               dst,
                          const soft_max_params p,
                          const bool            vec4,
                          uint8_t *             dpct_local) {
@@ -109,7 +110,7 @@ static void soft_max_f32(const float *         x,
     float * buf_iw = (float *) dpct_local;
 
     // shared memory buffer to cache values between iterations:
-    float *vals = use_shared ? buf_iw + sycl::max(nwarps, WARP_SIZE) : dst;
+    float *vals = use_shared ? buf_iw + sycl::max(nwarps, WARP_SIZE) : reinterpret_cast<float *>(dst);
     const float sk_val = soft_max_sink(sinks, p, i01, i02, i03);
     float max_val = sinks ? sk_val : -INFINITY;
     if (vec4) {
@@ -216,8 +217,15 @@ static void soft_max_f32(const float *         x,
 #pragma unroll
         for (int i = tid; i < n4; i += block_size) {
             const int col = 4*i;
-            *reinterpret_cast<sycl::float4 *>(dst + col) = sycl::float4(
-                vals[col + 0]*inv_sum, vals[col + 1]*inv_sum, vals[col + 2]*inv_sum, vals[col + 3]*inv_sum);
+            if constexpr (std::is_same_v<T_dst, float>) {
+                *reinterpret_cast<sycl::float4 *>(dst + col) = sycl::float4(
+                    vals[col + 0]*inv_sum, vals[col + 1]*inv_sum, vals[col + 2]*inv_sum, vals[col + 3]*inv_sum);
+            } else {
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    dst[col + u] = static_cast<T_dst>(vals[col + u] * inv_sum);
+                }
+            }
         }
         return;
     }
@@ -229,7 +237,7 @@ static void soft_max_f32(const float *         x,
             return;
         }
 
-        dst[col] = vals[col] * inv_sum;
+        dst[col] = static_cast<T_dst>(vals[col] * inv_sum);
     }
 }
 #ifdef __clang__
@@ -259,12 +267,12 @@ static void soft_max_back_f32(const float *grad, const float *dstf, float *dst,
     }
 }
 
-template <int... Ns, typename T>
+template <int... Ns, typename T_mask, typename T_dst>
 static void launch_soft_max_kernels(const float *           x,
-                                    const T *               mask,
+                                    const T_mask *          mask,
                                     const float *           bias,
                                     const float *           sinks,
-                                    float *                 dst,
+                                    T_dst *                 dst,
                                     const soft_max_params & p,
                                     const bool              vec4,
                                     dpct::queue_ptr         stream,
@@ -320,9 +328,9 @@ static void launch_soft_max_kernels(const float *           x,
     });
 }
 
-template <typename T>
-static void soft_max_f32_sycl(const float *x, const T *mask, const float *bias,
-                              const float *sinks, float *dst,
+template <typename T_mask, typename T_dst>
+static void soft_max_f32_sycl(const float *x, const T_mask *mask, const float *bias,
+                              const float *sinks, T_dst *dst,
                               const soft_max_params &params,
                               dpct::queue_ptr stream, int device) {
     int nth = WARP_SIZE;
@@ -338,8 +346,10 @@ static void soft_max_f32_sycl(const float *x, const T *mask, const float *bias,
 
     const dpct::dim3 block_dims(nth, 1, 1);
     const dpct::dim3 block_nums(params.ne01, params.ne02, params.ne03);
+    const size_t nwarps_threads = (size_t) nth / WARP_SIZE;
+    const size_t pad_floats = nwarps_threads > (size_t) WARP_SIZE ? nwarps_threads : (size_t) WARP_SIZE;
     const size_t nbytes_shared =
-        (GGML_PAD(ncols_x, WARP_SIZE) + WARP_SIZE) * sizeof(float);
+        (GGML_PAD(ncols_x, WARP_SIZE) + pad_floats) * sizeof(float);
 
     const int id       = get_current_device_id();
     const size_t smpbo = ggml_sycl_info().devices[id].smpbo;
@@ -348,10 +358,27 @@ static void soft_max_f32_sycl(const float *x, const T *mask, const float *bias,
         launch_soft_max_kernels<32, 64, 128, 256, 512, 1024, 2048, 4096>(
             x, mask, bias, sinks, dst, params, vec4, stream, block_dims, block_nums,
             nbytes_shared);
-    } else {
+    } else if (nbytes_shared <= smpbo) {
+        stream->submit([&](sycl::handler & cgh) {
+            sycl::local_accessor<uint8_t, 1> dpct_local_acc_ct1(
+                sycl::range<1>(nbytes_shared), cgh);
+
+            cgh.parallel_for(
+                sycl::nd_range<3>(block_nums * block_dims, block_dims),
+                [=](sycl::nd_item<3> item_ct1)
+                    [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                    soft_max_f32<true, 0, 0>(
+                        x, mask, bias, sinks, dst, params, vec4,
+                        dpct_local_acc_ct1
+                            .get_multi_ptr<sycl::access::decorated::no>()
+                            .get());
+                    GGML_UNUSED(item_ct1);
+                });
+        });
+    } else if constexpr (std::is_same_v<T_dst, float>) {
         const size_t nbytes_shared_low = WARP_SIZE * sizeof(float);
 
-        stream->submit([&](sycl::handler &cgh) {
+        stream->submit([&](sycl::handler & cgh) {
             sycl::local_accessor<uint8_t, 1> dpct_local_acc_ct1(
                 sycl::range<1>(nbytes_shared_low), cgh);
 
@@ -367,6 +394,8 @@ static void soft_max_f32_sycl(const float *x, const T *mask, const float *bias,
                     GGML_UNUSED(item_ct1);
                 });
         });
+    } else {
+        GGML_ABORT("softmax to half needs shared memory");
     }
 }
 
@@ -387,8 +416,9 @@ static void soft_max_back_f32_sycl(const float *   grad,
                          });
 }
 
-static void ggml_sycl_op_soft_max_impl(ggml_backend_sycl_context & ctx, ggml_tensor * dst,
-                                       const ggml_tensor * src0, const float * bias) {
+template <typename T_dst>
+static void ggml_sycl_op_soft_max_impl_typed(ggml_backend_sycl_context & ctx, const ggml_tensor * dst,
+                                             const ggml_tensor * src0, const float * bias, T_dst * dst_d) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
 
     const ggml_tensor * src1 = dst->src[1];
@@ -397,7 +427,6 @@ static void ggml_sycl_op_soft_max_impl(ggml_backend_sycl_context & ctx, ggml_ten
     const float * src0_d = (const float *) src0->data;
     const void  * src1_d = src1 ? (const void *) src1->data : nullptr;
     const void  * src2_d = src2 ? (const void *) src2->data : nullptr;
-    float       *  dst_d = (float *) dst->data;
 
     dpct::queue_ptr stream = ctx.stream();
 
@@ -475,6 +504,36 @@ static void ggml_sycl_op_soft_max_impl(ggml_backend_sycl_context & ctx, ggml_ten
         soft_max_f32_sycl(src0_d, (const float *)src1_d, bias, (const float *)src2_d,
                           dst_d, params, stream, ctx.device);
     }
+}
+
+static void ggml_sycl_op_soft_max_impl(ggml_backend_sycl_context & ctx, const ggml_tensor * dst,
+                                       const ggml_tensor * src0, const float * bias) {
+    ggml_sycl_op_soft_max_impl_typed<float>(ctx, dst, src0, bias, (float *) dst->data);
+}
+
+bool ggml_sycl_op_soft_max_add_to_f16(ggml_backend_sycl_context & ctx, ggml_tensor * add, ggml_tensor * sm,
+                                      sycl::half * dst_f16) {
+    if (!ctx.stream()) {
+        return false;
+    }
+    const ggml_tensor * a = add->src[0];
+    const ggml_tensor * b = add->src[1];
+    if (!a || !b || sm->src[0] != add || sm->op != GGML_OP_SOFT_MAX || sm->type != GGML_TYPE_F32 ||
+        a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 || !ggml_are_same_shape(a, sm) ||
+        !ggml_are_same_shape(b, sm) || !ggml_is_contiguous(a) || !ggml_is_contiguous(b) ||
+        a->nb[0] != sizeof(float) || b->nb[0] != sizeof(float)) {
+        return false;
+    }
+    const int id = get_current_device_id();
+    const size_t smpbo = ggml_sycl_info().devices[id].smpbo;
+    const int64_t ncols = a->ne[0];
+    const size_t nbytes_shared = ((size_t) GGML_PAD(ncols, WARP_SIZE) +
+        (size_t) (ggml_sycl_info().max_work_group_sizes[id] / WARP_SIZE)) * sizeof(float);
+    if (nbytes_shared > smpbo) {
+        return false;
+    }
+    ggml_sycl_op_soft_max_impl_typed<sycl::half>(ctx, sm, a, (const float *) b->data, dst_f16);
+    return true;
 }
 
 void ggml_sycl_op_soft_max(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {

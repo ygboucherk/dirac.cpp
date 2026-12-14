@@ -7519,6 +7519,61 @@ static void ggml_sycl_collect_situ_compact_targets(const ggml_cgraph * cgraph,
     }
 }
 
+// ADD(bias) + SOFT_MAX feeding the batched KQV matmul: write the scores to F16
+// once instead of materialising F32 and converting them in the matmul.
+static bool ggml_sycl_try_soft_max_add_mul_mat_fused(ggml_backend_sycl_context & ctx,
+                                                     const ggml_cgraph * cgraph, int i) {
+    if (i + 2 >= cgraph->n_nodes) {
+        return false;
+    }
+    ggml_tensor * add = cgraph->nodes[i];
+    ggml_tensor * sm  = cgraph->nodes[i + 1];
+    ggml_tensor * mm  = cgraph->nodes[i + 2];
+    if (add->op != GGML_OP_ADD || sm->op != GGML_OP_SOFT_MAX || mm->op != GGML_OP_MUL_MAT) {
+        return false;
+    }
+    if (sm->src[0] != add || mm->src[1] != sm) {
+        return false;
+    }
+    if ((sm->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, i + 1) != 1) {
+        return false;
+    }
+    const ggml_tensor * a = add->src[0];
+    const ggml_tensor * b = add->src[1];
+    const ggml_tensor * w = mm->src[0];
+    if (!a || !b || !w || a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 ||
+        sm->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 ||
+        !ggml_are_same_shape(a, sm) || !ggml_are_same_shape(b, sm) ||
+        !ggml_is_contiguous(a) || !ggml_is_contiguous(b) || !ggml_is_contiguous(sm) ||
+        a->nb[0] != sizeof(float) || b->nb[0] != sizeof(float) || sm->nb[0] != sizeof(float)) {
+        return false;
+    }
+    if (w->type != GGML_TYPE_F16 || ggml_backend_buffer_is_sycl_split(w->buffer) ||
+        ggml_is_transposed(w) || ggml_is_transposed(sm) || !ggml_is_contiguous(mm) ||
+        sm->ne[1] <= 1 || sm->ne[2] * sm->ne[3] <= 1) {
+        return false;
+    }
+    const size_t n_el = (size_t) ggml_nelements(sm);
+    ggml_sycl_pool_alloc<sycl::half> sm_f16(ctx.pool(), n_el);
+    sycl::half * f16 = sm_f16.get();
+    if (f16 == nullptr) {
+        return false;
+    }
+    if (!ggml_sycl_op_soft_max_add_to_f16(ctx, add, sm, f16)) {
+        return false;
+    }
+    ggml_tensor src1_f16 = *sm;
+    src1_f16.type  = GGML_TYPE_F16;
+    src1_f16.data  = f16;
+    src1_f16.view_src = nullptr;
+    src1_f16.nb[0] = sizeof(sycl::half);
+    src1_f16.nb[1] = sm->ne[0] * src1_f16.nb[0];
+    src1_f16.nb[2] = sm->ne[1] * src1_f16.nb[1];
+    src1_f16.nb[3] = sm->ne[2] * src1_f16.nb[2];
+    ggml_sycl_mul_mat_batched_sycl(ctx, w, &src1_f16, mm);
+    return true;
+}
+
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
     sycl_ctx->mmid.begin_split(cgraph->uid);
     sycl_ctx->f16_cache.clear();
@@ -7577,6 +7632,12 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 i += gdn_nodes_to_skip;
                 continue;
             }
+        }
+        if (node->op == GGML_OP_ADD &&
+            ggml_sycl_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_SOFT_MAX }, {}) &&
+            ggml_sycl_try_soft_max_add_mul_mat_fused(*sycl_ctx, cgraph, i)) {
+            i += 2;
+            continue;
         }
         if (node->op == GGML_OP_ADD &&
             ggml_sycl_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_SOFT_MAX }, {}) &&

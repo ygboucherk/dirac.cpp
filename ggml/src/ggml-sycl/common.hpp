@@ -721,6 +721,10 @@ struct ggml_backend_sycl_context {
         dnnl_matmul_key key;
         dnnl::matmul::primitive_desc pd;
         dnnl::matmul prim;
+        dnnl::memory a_mem;
+        dnnl::memory b_mem;
+        dnnl::memory c_mem;
+        dnnl::memory sp_mem;
     };
     std::vector<dnnl_matmul_entry> dnnl_matmul_cache;
     dnnl::stream stream_dnnl(int device, int _stream) {

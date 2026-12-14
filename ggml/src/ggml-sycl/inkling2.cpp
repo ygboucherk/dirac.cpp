@@ -555,7 +555,7 @@ static void inkling2_mix_kernel(sycl::queue * q, const float * p_ptr, const floa
         sycl::local_accessor<float, 1> weights(sycl::range<1>(MAX_STATES*NQ), cgh);
 
         cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>(n_tok*WG), sycl::range<1>(WG)),
-            [=](sycl::nd_item<1> item) {
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
                 const int t   = item.get_group(0);
                 const int tid = item.get_local_id(0);
 
@@ -611,16 +611,21 @@ static void inkling2_mix_kernel(sycl::queue * q, const float * p_ptr, const floa
                 }
 
                 for (int k = 0; k < NK; ++k) {
-                    partial[tid*NK + k] = acc[k];
+                    partial[k*WG + tid] = acc[k];
                 }
                 item.barrier(sycl::access::fence_space::local_space);
 
-                if (tid < NK) {
+                const int warp = tid / WARP_SIZE;
+                const int lane = tid % WARP_SIZE;
+                for (int k = warp; k < NK; k += WG / WARP_SIZE) {
                     float s = 0.0f;
-                    for (int w = 0; w < WG; ++w) {
-                        s += partial[w*NK + tid];
+                    for (int w = lane; w < WG; w += WARP_SIZE) {
+                        s += partial[k*WG + w];
                     }
-                    partial[tid] = s;
+                    s = warp_reduce_sum<WARP_SIZE>(s);
+                    if (lane == 0) {
+                        partial[k*WG] = s;
+                    }
                 }
                 item.barrier(sycl::access::fence_space::local_space);
 
@@ -633,7 +638,7 @@ static void inkling2_mix_kernel(sycl::queue * q, const float * p_ptr, const floa
                     float max_logit = -INFINITY;
                     for (int l = 0; l < MAX_STATES; ++l) {
                         if (l < n_states) {
-                            const float d = partial[1 + l*NQ + j];
+                            const float d = partial[(1 + l*NQ + j)*WG];
                             logit[l] = scale*(l < n_p ? d : d*x_scale);
                             max_logit = sycl::fmax(max_logit, logit[l]);
                         }
@@ -702,34 +707,83 @@ static void inkling2_relbias_kernel(sycl::queue * q, const float * tab_ptr, cons
                                     T_dst * dst_ptr, int n_kv, int n_rows, int n_tok, int n_head, int n_rel,
                                     int64_t tab_s1, int64_t cur_s1, int64_t cur_s2, int64_t pos_s1,
                                     int64_t sink_s1, int64_t sink_s2, int64_t mask_s1) {
-    q->parallel_for(sycl::range<3>(n_kv, n_tok, n_head), [=](sycl::item<3> item) {
-        const int kv = item[0];
-        const int t  = item[1];
-        const int h  = item[2];
+    constexpr int KV_TILE = 4;
+    const int n_kv_tiles = (n_kv + KV_TILE - 1) / KV_TILE;
+    q->parallel_for(sycl::range<3>(n_kv_tiles, n_tok, n_head), [=](sycl::item<3> item) {
+        const int kv0 = item[0] * KV_TILE;
+        const int t   = item[1];
+        const int h   = item[2];
 
-        const int d = std::min(std::max(pos_ptr[t*pos_s1 + kv], 0), n_rows - 1);
-        const float * row = tab_ptr + (int64_t) d*tab_s1;
         const float * col = cur_ptr + (int64_t) h*cur_s1 + (int64_t) t*cur_s2;
+        const int     nv  = std::min(KV_TILE, n_kv - kv0);
+        const float * rows[KV_TILE];
+#pragma unroll
+        for (int k = 0; k < KV_TILE; ++k) {
+            const int kv = std::min(kv0 + k, n_kv - 1);
+            const int d  = std::min(std::max(pos_ptr[t*pos_s1 + kv], 0), n_rows - 1);
+            rows[k] = tab_ptr + (int64_t) d*tab_s1;
+        }
 
-        float b = 0.0f;
+        float          b[KV_TILE];
+        sycl::float4   b4[KV_TILE];
+#pragma unroll
+        for (int k = 0; k < KV_TILE; ++k) {
+            b[k]  = 0.0f;
+            b4[k] = sycl::float4(0.0f);
+        }
         int r = 0;
-        sycl::float4 b4 = sycl::float4(0.0f);
         for (; r + 4 <= n_rel; r += 4) {
-            const sycl::float4 rv = *reinterpret_cast<const sycl::float4 *>(row + r);
             const sycl::float4 cv = *reinterpret_cast<const sycl::float4 *>(col + r);
-            b4 = b4 + rv * cv;
+#pragma unroll
+            for (int k = 0; k < KV_TILE; ++k) {
+                const sycl::float4 rv = *reinterpret_cast<const sycl::float4 *>(rows[k] + r);
+                b4[k] = b4[k] + rv * cv;
+            }
         }
-        b = b4.x() + b4.y() + b4.z() + b4.w();
+#pragma unroll
+        for (int k = 0; k < KV_TILE; ++k) {
+            b[k] = b4[k].x() + b4[k].y() + b4[k].z() + b4[k].w();
+        }
         for (; r < n_rel; ++r) {
-            b += row[r]*col[r];
+            const float cv = col[r];
+#pragma unroll
+            for (int k = 0; k < KV_TILE; ++k) {
+                b[k] += rows[k][r] * cv;
+            }
         }
+        float sink_v = 0.0f;
         if constexpr (has_sink) {
-            b -= sink_ptr[(int64_t) h*sink_s1 + (int64_t) t*sink_s2];
+            sink_v = sink_ptr[(int64_t) h*sink_s1 + (int64_t) t*sink_s2];
         }
-        if constexpr (has_mask) {
-            b += static_cast<float>(mask_ptr[t*mask_s1 + kv]);
+#pragma unroll
+        for (int k = 0; k < KV_TILE; ++k) {
+            if (k < nv) {
+                if constexpr (has_sink) {
+                    b[k] -= sink_v;
+                }
+                if constexpr (has_mask) {
+                    b[k] += static_cast<float>(mask_ptr[t*mask_s1 + kv0 + k]);
+                }
+            }
         }
-        dst_ptr[((int64_t) h*n_tok + t)*n_kv + kv] = static_cast<T_dst>(b);
+        T_dst * out = dst_ptr + ((int64_t) h*n_tok + t)*n_kv + kv0;
+        if (std::is_same_v<T_dst, float> && nv == KV_TILE &&
+            (((uintptr_t) out) % (KV_TILE * sizeof(T_dst))) == 0) {
+            alignas(16) T_dst o[KV_TILE];
+#pragma unroll
+            for (int k = 0; k < KV_TILE; ++k) {
+                o[k] = static_cast<T_dst>(b[k]);
+            }
+            *reinterpret_cast<sycl::vec<T_dst, KV_TILE> *>(out) =
+                *reinterpret_cast<const sycl::vec<T_dst, KV_TILE> *>(o);
+        } else {
+#pragma unroll
+            for (int k = 0; k < KV_TILE; ++k) {
+                if (k < nv) {
+                    out[k] = static_cast<T_dst>(b[k]);
+                }
+            }
+        }
     });
 }
 
@@ -738,11 +792,15 @@ static void inkling2_relbias_kernel(sycl::queue * q, const float * tab_ptr, cons
 template <bool has_residual, int NC, bool has_dynamic>
 static void inkling2_conv_kernel(sycl::queue * q, const float * past, const float * cur, const float * w,
                                  const float * residual, const float * dynamic, int d_per_head,
-                                 int64_t dyn_s1, int64_t dyn_s2, float * dst, int n_col, int nc, int nch,
-                                 int n_tok, int n_seq, int64_t past_c, int64_t past_s, int64_t cur_t,
-                                 int64_t cur_s, int64_t w_c, int64_t res_t, int64_t dst_t, float scale) {
+                                 int64_t dyn_s1, int64_t dyn_s2, float * dst, float * cell, const float * halo,
+                                 int64_t halo_b_stride, int64_t halo_s_stride, int n_col, int nc,
+                                 int nch, int n_tok, int n_seq, int64_t past_c, int64_t past_s, int64_t cur_t,
+                                 int64_t cur_s, int64_t w_c, int64_t res_t, int64_t dst_t, int64_t cell_s,
+                                 float scale) {
     const size_t c4n = (size_t) nch / 4;
-    const size_t total = c4n * n_tok * n_seq;
+    constexpr int BT = 16;
+    const size_t tblocks = NC > 0 ? (size_t) ((n_tok + BT - 1) / BT) : (size_t) n_tok;
+    const size_t total = c4n * tblocks * n_seq;
     const size_t wg = 256;
     const size_t ng = (total + wg - 1) / wg;
 
@@ -753,90 +811,187 @@ static void inkling2_conv_kernel(sycl::queue * q, const float * past, const floa
                 return;
             }
             const int c4 = idx % c4n;
-            const int t  = (idx / c4n) % n_tok;
-            const int s  = idx / (c4n * n_tok);
+            const size_t tb = (idx / c4n) % tblocks;
+            const int s  = (int) (idx / (c4n * tblocks));
             const int c0 = c4 * 4;
 
-            const int tok = s*n_tok + t;
-            const float * dt = nullptr;
-            if constexpr (has_dynamic) {
-                const int head = c0 / d_per_head;
-                dt = dynamic + (int64_t) tok*dyn_s2 + (int64_t) head*dyn_s1;
-            }
-
-            sycl::float4 sum4 = sycl::float4(0.0f);
-            auto tap = [&](int i0, int n) {
-                const int ti = t + i0;
+            auto read_past_row = [&](int ti) {
                 sycl::float4 x4;
-                if (ti < n_col) {
-                    #pragma unroll
-                    for (int u = 0; u < 4; ++u) {
-                        x4[u] = past[(int64_t) s*past_s + (int64_t) (c0 + u)*past_c + ti];
-                    }
-                } else {
-                    x4 = *reinterpret_cast<const sycl::float4 *>(cur + (int64_t) s*cur_s + (int64_t) (ti - n_col)*cur_t + c0);
-                }
-                sycl::float4 w4;
-                #pragma unroll
+#pragma unroll
                 for (int u = 0; u < 4; ++u) {
-                    w4[u] = w[(int64_t) (c0 + u)*w_c + i0];
+                    x4[u] = past[(int64_t) s*past_s + (int64_t) (c0 + u)*past_c + ti];
                 }
-                if constexpr (has_dynamic) {
-                    w4 = w4 + sycl::float4(dt[n - 1 - i0]);
+                return x4;
+            };
+            auto store_state = [&]() {
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    const int c = c0 + u;
+                    for (int k = 0; k < n_col; ++k) {
+                        const int ti = n_tok + k;
+                        const float x = ti < n_col
+                            ? past[(int64_t) s*past_s + (int64_t) c*past_c + ti]
+                            : cur[(int64_t) s*cur_s + (int64_t) (ti - n_col)*cur_t + c];
+                        cell[(int64_t) (c*n_col + k) + (int64_t) s*cell_s] = x;
+                    }
                 }
-                sum4 = sum4 + x4 * w4;
             };
 
             if constexpr (NC > 0) {
-                #pragma unroll
+                const int t0 = (int) tb * BT;
+                const int t1 = std::min(t0 + BT, n_tok);
+                sycl::float4 win[NC];
+#pragma unroll
+                for (int k = 1; k < NC; ++k) {
+                    const int r = t0 - NC + k;
+                    if (r < 0) {
+                        win[k] = read_past_row(r + n_col);
+                    } else if (halo != nullptr) {
+                        const float * hp = halo + (int64_t) s*halo_s_stride + (int64_t) (tb - 1)*halo_b_stride +
+                                           (int64_t) c4*(NC - 1)*4 + (k - 1)*4;
+                        win[k] = *reinterpret_cast<const sycl::float4 *>(hp);
+                    } else {
+                        win[k] = *reinterpret_cast<const sycl::float4 *>(cur + (int64_t) s*cur_s + (int64_t) r*cur_t + c0);
+                    }
+                }
+                sycl::float4 wv[NC];
+#pragma unroll
                 for (int i0 = 0; i0 < NC; ++i0) {
-                    tap(i0, NC);
+#pragma unroll
+                    for (int u = 0; u < 4; ++u) {
+                        wv[i0][u] = w[(int64_t) (c0 + u)*w_c + i0];
+                    }
+                }
+                if (t0 + BT >= n_tok) {
+                    store_state();
+                }
+                const int head = has_dynamic ? (c0 / d_per_head) : 0;
+                for (int t = t0; t < t1; ++t) {
+                    win[0] = win[1];
+#pragma unroll
+                    for (int k = 1; k < NC - 1; ++k) {
+                        win[k] = win[k + 1];
+                    }
+                    win[NC - 1] = *reinterpret_cast<const sycl::float4 *>(
+                        cur + (int64_t) s*cur_s + (int64_t) t*cur_t + c0);
+                    sycl::float4 dv = sycl::float4(0.0f);
+                    if constexpr (has_dynamic != 0) {
+                        const int tok = s*n_tok + t;
+                        const float * dt = dynamic + (int64_t) tok*dyn_s2 + (int64_t) head*dyn_s1;
+                        if (NC == 4) {
+                            dv = *reinterpret_cast<const sycl::float4 *>(dt);
+                        } else {
+#pragma unroll
+                            for (int k = 0; k < NC; ++k) {
+                                dv[k] = dt[k];
+                            }
+                        }
+                    }
+                    sycl::float4 sum4 = sycl::float4(0.0f);
+#pragma unroll
+                    for (int i0 = 0; i0 < NC; ++i0) {
+                        sycl::float4 w4 = wv[i0];
+                        if constexpr (has_dynamic != 0) {
+                            w4 = w4 + sycl::float4(dv[NC - 1 - i0]);
+                        }
+                        sum4 = sum4 + win[i0] * w4;
+                    }
+                    const sycl::float4 x0 = win[NC - 1];
+                    const sycl::float4 a4 = x0 + sum4;
+                    const sycl::float4 b4 = a4 * scale;
+                    sycl::float4 y4 = b4;
+                    if constexpr (has_residual) {
+                        const sycl::float4 r4 = *reinterpret_cast<const sycl::float4 *>(
+                            residual + (int64_t) (s*n_tok + t)*res_t + c0);
+                        y4 = r4 + b4;
+                    }
+                    *reinterpret_cast<sycl::float4 *>(dst + (int64_t) (s*n_tok + t)*dst_t + c0) = y4;
                 }
             } else {
+                const int t = (int) tb;
+                const int tok = s*n_tok + t;
+                const float * dt = nullptr;
+                if constexpr (has_dynamic) {
+                    const int head = c0 / d_per_head;
+                    dt = dynamic + (int64_t) tok*dyn_s2 + (int64_t) head*dyn_s1;
+                }
+                sycl::float4 sum4 = sycl::float4(0.0f);
+                auto tap = [&](int i0, int n) {
+                    const int ti = t + i0;
+                    sycl::float4 x4;
+                    if (ti < n_col) {
+                        x4 = read_past_row(ti);
+                    } else {
+                        x4 = *reinterpret_cast<const sycl::float4 *>(
+                            cur + (int64_t) s*cur_s + (int64_t) (ti - n_col)*cur_t + c0);
+                    }
+                    sycl::float4 w4;
+#pragma unroll
+                    for (int u = 0; u < 4; ++u) {
+                        w4[u] = w[(int64_t) (c0 + u)*w_c + i0];
+                    }
+                    if constexpr (has_dynamic) {
+                        w4 = w4 + sycl::float4(dt[n - 1 - i0]);
+                    }
+                    sum4 = sum4 + x4 * w4;
+                };
                 for (int i0 = 0; i0 < nc; ++i0) {
                     tap(i0, nc);
                 }
+                const sycl::float4 x0 = *reinterpret_cast<const sycl::float4 *>(
+                    cur + (int64_t) s*cur_s + (int64_t) t*cur_t + c0);
+                const sycl::float4 a4 = x0 + sum4;
+                const sycl::float4 b4 = a4 * scale;
+                sycl::float4 y4 = b4;
+                if constexpr (has_residual) {
+                    const sycl::float4 r4 = *reinterpret_cast<const sycl::float4 *>(
+                        residual + (int64_t) (s*n_tok + t)*res_t + c0);
+                    y4 = r4 + b4;
+                }
+                *reinterpret_cast<sycl::float4 *>(dst + (int64_t) (s*n_tok + t)*dst_t + c0) = y4;
+                if (t == n_tok - 1) {
+                    store_state();
+                }
             }
-
-            const sycl::float4 x0 = *reinterpret_cast<const sycl::float4 *>(cur + (int64_t) s*cur_s + (int64_t) t*cur_t + c0);
-            const sycl::float4 a4 = x0 + sum4;
-            const sycl::float4 b4 = a4 * scale;
-            sycl::float4 y4 = b4;
-            if constexpr (has_residual) {
-                const sycl::float4 r4 = *reinterpret_cast<const sycl::float4 *>(residual + (int64_t) (s*n_tok + t)*res_t + c0);
-                y4 = r4 + b4;
-            }
-            *reinterpret_cast<sycl::float4 *>(dst + (int64_t) (s*n_tok + t)*dst_t + c0) = y4;
         });
     });
 }
 
-static void inkling2_conv_state_kernel(sycl::queue * q, const float * past, const float * cur, float * cell,
-                                       int n_col, int nch, int n_tok, int n_seq, int64_t past_c, int64_t past_s,
-                                       int64_t cur_t, int64_t cur_s, int64_t cell_s) {
-    const size_t total = (size_t) nch * n_col * n_seq;
+static void inkling2_conv_halo_kernel(sycl::queue * q, const float * cur, float * halo, int c4n, int n_tok,
+                                      int n_seq, int n_col, int nc_taps, int64_t cur_t, int64_t cur_s,
+                                      int64_t halo_b_stride, int64_t halo_s_stride) {
+    constexpr int BT = 16;
+    const int nblocks = (n_tok + BT - 1) / BT;
+    if (nblocks <= 1) {
+        return;
+    }
+    const int n_halo = nblocks - 1;
+    const size_t total = (size_t) c4n * n_halo * n_seq;
     const size_t wg = 256;
     const size_t ng = (total + wg - 1) / wg;
-
-    q->submit([&](sycl::handler & cgh) {
-        cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>(ng*wg), sycl::range<1>(wg)), [=](sycl::nd_item<1> item) {
-            const size_t idx = item.get_global_id(0);
-            if (idx >= total) {
-                return;
+    q->parallel_for(sycl::nd_range<1>(sycl::range<1>(ng*wg), sycl::range<1>(wg)), [=](sycl::nd_item<1> item) {
+        const size_t idx = item.get_global_id(0);
+        if (idx >= total) {
+            return;
+        }
+        const int c4 = (int) (idx % c4n);
+        const int b  = (int) ((idx / c4n) % n_halo) + 1;
+        const int s  = (int) (idx / ((size_t) c4n * n_halo));
+        const int t0 = b * BT;
+        const int c0 = c4 * 4;
+        float * hp = halo + (int64_t) s*halo_s_stride + (int64_t) (b - 1)*halo_b_stride +
+                     (int64_t) c4*(nc_taps - 1)*4;
+#pragma unroll
+        for (int k = 0; k < 3; ++k) {
+            if (k < nc_taps - 1) {
+                const int row = t0 - nc_taps + 1 + k;
+                for (int u = 0; u < 4; ++u) {
+                    hp[k*4 + u] = cur[(int64_t) s*cur_s + (int64_t) row*cur_t + c0 + u];
+                }
             }
-            const int c = idx % nch;
-            const int k = (idx / nch) % n_col;
-            const int s = idx / ((size_t) nch * n_col);
-
-            const int ti = n_tok + k;
-            const float x = ti < n_col
-                ? past[(int64_t) s*past_s + (int64_t) c*past_c + ti]
-                : cur[(int64_t) s*cur_s + (int64_t) (ti - n_col)*cur_t + c];
-            cell[(int64_t) (c*n_col + k) + (int64_t) s*cell_s] = x;
-        });
+        }
     });
 }
-
 
 static void inkling2_ctrl_norm_kernel(sycl::queue * q, const float * a, const float * b, float * dst,
                                       int n, int n_tok, int64_t a_s1, int64_t b_s1, int64_t dst_s1,
@@ -950,14 +1105,26 @@ void ggml_sycl_inkling2_fused(ggml_backend_sycl_context & ctx, const ggml_sycl_i
             const float * qd = (const float *) q_t->data;
             float       * yd = (float *) args.dst->data;
 
-            switch (n_q) {
-                case 1: inkling2_mix_kernel<8, 1>(q, pd, xd, qd, yd, n, n_states, p_s1, p_s2, x_s2, q_s1, eps, scale, n_tok); break;
-                case 2: inkling2_mix_kernel<8, 2>(q, pd, xd, qd, yd, n, n_states, p_s1, p_s2, x_s2, q_s1, eps, scale, n_tok); break;
-                case 3: inkling2_mix_kernel<8, 3>(q, pd, xd, qd, yd, n, n_states, p_s1, p_s2, x_s2, q_s1, eps, scale, n_tok); break;
-                case 4: inkling2_mix_kernel<8, 4>(q, pd, xd, qd, yd, n, n_states, p_s1, p_s2, x_s2, q_s1, eps, scale, n_tok); break;
-                default: GGML_ABORT("fatal error");
-
+            const int max_states = n_states <= 1 ? 1 : (n_states <= 2 ? 2 : (n_states <= 4 ? 4 : 8));
+#define INKLING2_MIX_LAUNCH(MS, NQ) \
+            inkling2_mix_kernel<MS, NQ>(q, pd, xd, qd, yd, n, n_states, p_s1, p_s2, x_s2, q_s1, eps, scale, n_tok)
+#define INKLING2_MIX_NQ(MS) \
+            switch (n_q) { \
+                case 1: INKLING2_MIX_LAUNCH(MS, 1); break; \
+                case 2: INKLING2_MIX_LAUNCH(MS, 2); break; \
+                case 3: INKLING2_MIX_LAUNCH(MS, 3); break; \
+                case 4: INKLING2_MIX_LAUNCH(MS, 4); break; \
+                default: GGML_ABORT("fatal error"); \
             }
+            switch (max_states) {
+                case 1: INKLING2_MIX_NQ(1); break;
+                case 2: INKLING2_MIX_NQ(2); break;
+                case 4: INKLING2_MIX_NQ(4); break;
+                case 8: INKLING2_MIX_NQ(8); break;
+                default: GGML_ABORT("fatal error");
+            }
+#undef INKLING2_MIX_NQ
+#undef INKLING2_MIX_LAUNCH
         } break;
 
         case GGML_SYCL_INKLING2_CTRL_NORM: {
@@ -1072,11 +1239,35 @@ void ggml_sycl_inkling2_fused(ggml_backend_sycl_context & ctx, const ggml_sycl_i
             const int64_t dyn_s1 = dyn ? dyn->nb[1]/sizeof(float) : 0;
             const int64_t dyn_s2 = dyn ? dyn->nb[2]/sizeof(float) : 0;
 
-            float * dd = (float *) (args.conv_direct ? args.dst->data : res->data);
+            const bool alias_cur = inkling2_overlap(args.dst, cur);
+            const bool alias_dyn = dyn && inkling2_overlap(args.dst, dyn);
+            const bool inplace_alias = alias_cur && !alias_dyn && args.dst->data != res->data && nc == 4;
+            float * dd = (float *) ((args.conv_direct || inplace_alias) ? args.dst->data : res->data);
+
+            ggml_sycl_pool_alloc<float> conv_halo(ctx.pool());
+            const float * halo_ptr = nullptr;
+            int64_t halo_b_stride = 0;
+            int64_t halo_s_stride = 0;
+            if (inplace_alias && nc == 4) {
+                constexpr int BT = 16;
+                const int nblocks = (n_tok + BT - 1) / BT;
+                const int c4n = nch / 4;
+                if (nblocks > 1) {
+                    const int64_t n_halo = nblocks - 1;
+                    halo_b_stride = (int64_t) (nc - 1) * 4 * c4n;
+                    halo_s_stride = n_halo * halo_b_stride;
+                    const size_t n_el = (size_t) n_seq * (size_t) halo_s_stride;
+                    float * hp = conv_halo.alloc(n_el);
+                    halo_ptr = hp;
+                    inkling2_conv_halo_kernel(q, cd, hp, c4n, n_tok, n_seq, n_col, nc,
+                                              cur_t, cur_s, halo_b_stride, halo_s_stride);
+                }
+            }
 
 #define INKLING2_CONV_LAUNCH(HR, NC, HD) \
-            inkling2_conv_kernel<HR, NC, HD>(q, pd, cd, wd, rd, yd, d_per_head, dyn_s1, dyn_s2, dd, \
-                n_col, nc, nch, n_tok, n_seq, past_c, past_s, cur_t, cur_s, w_c, res_t, dst_t, scale)
+            inkling2_conv_kernel<HR, NC, HD>(q, pd, cd, wd, rd, yd, d_per_head, dyn_s1, dyn_s2, dd, ed, \
+                (NC > 0 ? halo_ptr : nullptr), halo_b_stride, halo_s_stride, \
+                n_col, nc, nch, n_tok, n_seq, past_c, past_s, cur_t, cur_s, w_c, res_t, dst_t, cell_s, scale)
 
             // dynamic taps x residual x compile-time tap count
             const int key = (dyn ? 4 : 0) | (residual ? 2 : 0) | (nc == 4 ? 1 : 0);
@@ -1092,10 +1283,8 @@ void ggml_sycl_inkling2_fused(ggml_backend_sycl_context & ctx, const ggml_sycl_i
                 default: GGML_ABORT("fatal error");
             }
 #undef INKLING2_CONV_LAUNCH
-            inkling2_conv_state_kernel(q, pd, cd, ed, n_col, nch, n_tok, n_seq,
-                past_c, past_s, cur_t, cur_s, cell_s);
 
-            if (!args.conv_direct && args.dst->data != res->data) {
+            if (!args.conv_direct && !inplace_alias && args.dst->data != res->data) {
                 q->memcpy(args.dst->data, res->data, ggml_nbytes(args.dst));
             }
         } break;

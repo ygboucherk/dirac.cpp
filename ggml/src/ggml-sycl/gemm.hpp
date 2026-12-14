@@ -75,45 +75,50 @@ public:
         key.ba = batches_a; key.bb = batches_b;
         key.accumulate = accumulate;
         key.eng = (const void *) eng.get();
-        dnnl::matmul::primitive_desc * pd_ptr = nullptr;
-        dnnl::matmul * prim_ptr = nullptr;
+        ggml_backend_sycl_context::dnnl_matmul_entry * entry_ptr = nullptr;
         for (auto & e : ctx.dnnl_matmul_cache) {
             if (e.key == key) {
-                pd_ptr = &e.pd;
-                prim_ptr = &e.prim;
+                entry_ptr = &e;
                 break;
             }
         }
-        if (pd_ptr == nullptr) {
-            if (ctx.dnnl_matmul_cache.size() >= 256) {
+        if (entry_ptr == nullptr) {
+            if (ctx.dnnl_matmul_cache.size() >= 512) {
                 ctx.dnnl_matmul_cache.clear();
             }
             dnnl::matmul::primitive_desc pd(eng, a_in_md, b_in_md, c_md, primitive_attr);
             dnnl::matmul prim(pd);
-            ctx.dnnl_matmul_cache.push_back({ key, pd, prim });
-            pd_ptr = &ctx.dnnl_matmul_cache.back().pd;
-            prim_ptr = &ctx.dnnl_matmul_cache.back().prim;
+            ggml_backend_sycl_context::dnnl_matmul_entry entry;
+            entry.key = key;
+            entry.pd = pd;
+            entry.prim = prim;
+            entry.a_mem = dnnl::memory(a_in_md, eng, DNNL_MEMORY_NONE);
+            entry.b_mem = dnnl::memory(b_in_md, eng, DNNL_MEMORY_NONE);
+            entry.c_mem = dnnl::memory(c_md, eng, DNNL_MEMORY_NONE);
+            entry.sp_mem = dnnl::memory(pd.scratchpad_desc(), eng, DNNL_MEMORY_NONE);
+            ctx.dnnl_matmul_cache.push_back(std::move(entry));
+            entry_ptr = &ctx.dnnl_matmul_cache.back();
         }
-        auto & matmul_pd = *pd_ptr;
-        auto & matmul_prim = *prim_ptr;
+        auto & entry = *entry_ptr;
+        entry.a_mem.set_data_handle(const_cast<void *>(a));
+        entry.b_mem.set_data_handle(const_cast<void *>(b));
+        entry.c_mem.set_data_handle(c);
 
-        auto a_mem = dnnl::memory(a_in_md, eng, const_cast<void*>(a));
-        auto b_mem = dnnl::memory(b_in_md, eng, const_cast<void*>(b));
-        auto c_mem = dnnl::memory(matmul_pd.dst_desc(), eng, c);
-
-        const auto scratchpad_md = matmul_pd.scratchpad_desc();
+        const auto scratchpad_md = entry.pd.scratchpad_desc();
         ggml_sycl_pool_alloc<uint8_t> scratchpad(ctx.pool());
-        void * scratchpad_ptr = scratchpad_md.get_size() > 0 ? scratchpad.alloc(scratchpad_md.get_size()) : nullptr;
-        auto scratchpad_mem = dnnl::memory(scratchpad_md, eng, scratchpad_ptr);
-
-        std::unordered_map<int, dnnl::memory> matmul_args;
-        matmul_args.insert({ DNNL_ARG_SRC, a_mem });
-        matmul_args.insert({ DNNL_ARG_WEIGHTS, b_mem });
-
-        matmul_args.insert({ DNNL_ARG_DST, c_mem });
-        matmul_args.insert({ DNNL_ARG_SCRATCHPAD, scratchpad_mem });
-
-        matmul_prim.execute(stream, matmul_args);
+        if (scratchpad_md.get_size() > 0) {
+            void * scratchpad_ptr = scratchpad.alloc(scratchpad_md.get_size());
+            entry.sp_mem.set_data_handle(scratchpad_ptr);
+        }
+        dnnl_exec_arg_t exec_args[4] = {
+            { DNNL_ARG_SRC, entry.a_mem.get() },
+            { DNNL_ARG_WEIGHTS, entry.b_mem.get() },
+            { DNNL_ARG_DST, entry.c_mem.get() },
+            { DNNL_ARG_SCRATCHPAD, entry.sp_mem.get() },
+        };
+        dnnl::error::wrap_c_api(
+            dnnl_primitive_execute(entry.prim.get(), stream.get(), 4, exec_args),
+            "could not execute matmul");
     }
 
     static void row_gemm(ggml_backend_sycl_context & ctx, int m, int n, int k,

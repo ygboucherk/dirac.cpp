@@ -633,34 +633,30 @@ static void moe_epilogue_kernel(const float * experts, const float * scale, cons
 // (token, slot) to its compact row, or -1 when the slot was dropped by the router.
 static void moe_epilogue_compact_kernel(const float * experts, const int32_t * row_map, const float * scale,
                                         const float * weights, float * dst, const int n_embd, const int n_used,
+                                        int32_t * l_rows, float * l_ws, float * l_ss,
                                         const sycl::nd_item<1> & item_ct1) {
     const int64_t tok = item_ct1.get_group(0);
     const int     tid = item_ct1.get_local_id(0);
     const int     nth = item_ct1.get_local_range(0);
 
-    const int32_t * rm = row_map + tok*n_used;
-    const float * w = weights + tok*n_used;
-    const float * s = scale ? scale + tok*n_used : nullptr;
-    float       * o = dst + tok*n_embd;
-
-    int32_t rows[16];
-    float   ws[16];
-    float   ss[16];
-    for (int i = 0; i < n_used; ++i) {
-        rows[i] = rm[i];
-        ws[i] = w[i];
-        ss[i] = s ? s[i] : 1.0f;
+    if (tid < n_used) {
+        l_rows[tid] = row_map[tok*n_used + tid];
+        l_ws[tid]   = weights[tok*n_used + tid];
+        l_ss[tid]   = scale ? scale[tok*n_used + tid] : 1.0f;
     }
+    item_ct1.barrier(sycl::access::fence_space::local_space);
 
+    float * o = dst + tok*n_embd;
     for (int j = tid; j < n_embd; j += nth) {
         float acc = 0.0f;
         for (int i = 0; i < n_used; ++i) {
-            if (rows[i] < 0) {
+            const int32_t row = l_rows[i];
+            if (row < 0) {
                 continue;
             }
-            float v = experts[(size_t) rows[i]*n_embd + j];
-            v *= ss[i];
-            v *= ws[i];
+            float v = experts[(size_t) row*n_embd + j];
+            v *= l_ss[i];
+            v *= l_ws[i];
             acc += v;
         }
         o[j] = acc;
@@ -691,11 +687,20 @@ static void ggml_sycl_op_moe_epilogue(ggml_backend_sycl_context & ctx, const ggm
     if (use_compact) {
         const float   * experts_d = (const float *) ctx.mmid.compact_ptr;
         const int32_t * row_map_d = (const int32_t *) ctx.mmid.compact_map_ptr;
-        stream->parallel_for(sycl::nd_range<1>(block_nums * block_dims, block_dims),
+        stream->submit([&](sycl::handler & cgh) {
+            sycl::local_accessor<int32_t, 1> l_rows(n_used, cgh);
+            sycl::local_accessor<float, 1>   l_ws(n_used, cgh);
+            sycl::local_accessor<float, 1>   l_ss(n_used, cgh);
+            cgh.parallel_for(sycl::nd_range<1>(block_nums * block_dims, block_dims),
                              [=](sycl::nd_item<1> item_ct1) {
                                  moe_epilogue_compact_kernel(experts_d, row_map_d, scale_d, weights_d, dst_d,
-                                                             n_embd, n_used, item_ct1);
+                                                             n_embd, n_used,
+                                                             l_rows.get_multi_ptr<sycl::access::decorated::no>().get(),
+                                                             l_ws.get_multi_ptr<sycl::access::decorated::no>().get(),
+                                                             l_ss.get_multi_ptr<sycl::access::decorated::no>().get(),
+                                                             item_ct1);
                              });
+        });
         ctx.pool().free(ctx.mmid.compact_map_ptr, ctx.mmid.compact_map_size);
         ctx.pool().free(ctx.mmid.compact_ptr, ctx.mmid.compact_size);
         ctx.mmid.compact_valid   = false;
