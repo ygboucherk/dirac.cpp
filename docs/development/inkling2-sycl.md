@@ -119,12 +119,18 @@ covers the routed expert width; wide dense projections still decline and
 keep the library GEMM. The B stage loads one half8 per packed column instead
 of one half per column, which is worth about 1-3%.
 
-The Q2_0 and NVFP4 downs are opt-in through the gather mask. NVFP4 is correct
-in both paths. Q2_0 is correct in the per-matmul path (PPL 5.8749 against
-5.8692) but its grouped tile does not match it on the looped model (PPL
-200058), so the grouped path declines Q2_0 and the per-expert loop handles it
-with the fused per-matmul call when `FG_SIMT=1`, otherwise with the library
-F16 route.
+The MoE down (Q8_0 activation, Q2_0/NVFP4 weight) is the default fused route
+on a device without XMX (the SIMT fallback): no env, the Q8_0 B pack and the
+f32 accumulator. It removes the down's 65 GB
+F16 temp; the gate_up's 130 GB remains. The gate_up (F32/F16/BF16 activation)
+stays opt-in through `GGML_SYCL_FG_SIMT=1`, with the half2 accumulator. The
+down needs f32 accumulation: half2 over 16 K values derails the loop model's
+recurrent state (PPL 6562), while f32 gives PPL 5.8998 against 5.8943 eager.
+
+The gather mask (`GGML_SYCL_XMX_GATHER_TYPES`) no longer gates the down: it is
+checked only on the XMX combo path, and the SIMT fallback has its own type and
+shape gate. The masked Q2_0/NVFP4 grouped tile still declines (the looped model
+PPL 200058), so the per-expert per-matmul call is what runs.
 
 The A decode has an opt-in half2 path, `GGML_SYCL_FG_HALF_DECODE=1`. It does
 the IQ scale product and the dequant FMA in half2; the default is the f32
@@ -143,10 +149,16 @@ Same host, `-fa off`, `-r 1` (single runs on a shared machine):
 The grouped route is used only while the average routed width is at most 16
 (pp256); above that the per-expert per-matmul route is used. The per-matmul
 tile also requires more than 16 columns, so the 16-wide down experts stay on
-the library GEMM. The grouped route alone is the best pp256 (26.81); the
-combined config is 26.43 there and 33.09/35.96 at pp512/1024. Without the
+the library GEMM at pp256. The grouped route alone is the best pp256 (26.81);
+the combined config is 26.43 there and 33.09/35.96 at pp512/1024. Without the
 width gate the grouped route lost about 7% at pp1024 (34.83), which is why
-the gate exists. Both stay behind their env and are not defaults.
+the gate exists. The grouped route stays behind its env; the MoE down is the
+only default fused route.
+
+The table predates the default down route. On the current build the base column
+already contains the fused down; one warm pp1024 is 40.33 t/s against 40.10
++- 0.21 for the eager down, so the time is neutral and the win is the 65 GB of
+traffic.
 
 A 128x64 tile with 512 threads was measured and is slower
 (22.3/29.3/31.6 t/s), so the tile stays 128x32 with 256 threads.
@@ -230,6 +242,13 @@ gate), so the host path runs: ids readback, host counting sort, pack, one librar
 GEMM per expert, scatter. The CUDA backend instead takes an MMQ/MMVQ kernel with the
 ids as an argument (one launch, ids compacted on the device); SYCL has no
 MMQ-with-ids prefill path.
+
+The MoE down projection is fused by default: src1 is Q8_0 and the weight is
+Q2_0/NVFP4, so it uses the Q8_0 B pack and the f32 accumulator. It removes the
+down's 65 GB F16 temp, but the time is neutral because the f32 accumulator is
+slower than the oneDNN F16 GEMM. The half2 accumulator is not usable there: it
+derails the loop model's recurrent state (PPL 6562). The gate_up stays on
+oneDNN; `GGML_SYCL_FG_SIMT=1` makes it opt-in with half2.
 
 The audit deliberately leaves these scalar: the plain unary ops
 (sigmoid/log/clamp), `scale_f32`, `k_sum_rows_f32`, the conv state kernel

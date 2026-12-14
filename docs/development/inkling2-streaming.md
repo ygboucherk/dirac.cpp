@@ -130,10 +130,12 @@ LLAMA_STREAM_O_DIRECT=0      fill from the mmap instead of a direct file read
 LLAMA_PINNED_BUDGET_MIB=<n>  total pinned budget, caps the ring
 GGML_SYCL_MMVQ_IQ_TILED=1    tiled IQ1_S/Q2_0 dense prefill
 GGML_SYCL_MMVQ_IQ_TILED_MAX_N=16  tiled path only up to this many columns
-GGML_SYCL_XMX_GATHER_TYPES=<mask>  Q2_0/NVFP4 grouped GEMM opt-in (bits 15/16, default off)
+GGML_SYCL_XMX_GATHER_TYPES=<mask>  XMX gather type mask (bits 15/16 off; the SIMT down does not use it)
 GGML_SYCL_MMID_CHECK=1       compare grouped and per-expert MMID outputs
 GGML_SYCL_MMID_SIMT=1        SIMT grouped expert GEMM prototype (small-N win, see inkling2-sycl.md)
-GGML_SYCL_FG_SIMT=1          SIMT per-matmul fused GEMM (neutral at pp1024, see inkling2-sycl.md)
+GGML_SYCL_FG_SIMT=1          SIMT per-matmul fused GEMM for the gate_up (the down is default, see inkling2-sycl.md)
+GGML_SYCL_FG_SIMT_Q8=1       fused Q8_0-src1 matmuls outside the MoE down (the down is default)
+GGML_SYCL_FG_SIMT_CHECK=1    compare the fused down with the eager path
 -fa on                       force flash attention (row lists are gathered)
 ```
 

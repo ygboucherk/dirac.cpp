@@ -42,10 +42,11 @@ fill 12 GB/s, shared-to-device 75 GB/s (warm, upper bounds).
 The causes, in order:
 
 1. Every expert GEMM materializes the weight as F16 first. The temp is 15.9
-   MB per expert pair; over 6144 pairs per ubatch that is ~98 GB written and
-   ~98 GB read back, ~195 GB round trip. The F16 temp halves the arithmetic
-   intensity from ~64 to ~31 FLOP/byte, so the expert roofline drops from
-   ~1.9 to ~0.9 TFLOPS.
+   MB per expert pair; over 6144 pairs per ubatch that is 200.8 GB write+read
+   (gate_up 130.5, down 65.2, dense 5.2; see `inkling2-traffic.md`). The down is
+   fused by default now, so the current temp is 135.6 GB. The F16 temp halves
+   the arithmetic intensity from ~64 to ~31 FLOP/byte, so the expert roofline
+   drops from ~1.9 to ~0.9 TFLOPS.
 2. The MoE is 128 narrow GEMMs per MMID, N~64, launched serially. At a 64x64
    oneDNN tile that is 36 work-groups for 80 EUs; the device is underfilled.
 3. The backend uses a single in-order queue. Dequant, GEMM, dequant, GEMM
@@ -67,7 +68,7 @@ The improvement table from the audit, with the session status:
 
 | lever | potential | status |
 |---|---:|---|
-| F16 temp per expert (fused dequant) | +0-20% | done (`FG_SIMT`), neutral at pp1024 |
+| F16 temp per expert (fused dequant) | +0-20% | down default (f32 acc), gate_up opt-in; traffic win, time neutral |
 | 128 narrow GEMMs (one grouped launch) | +5-15% | done (`MMID_SIMT`), small-N win, large-N loss |
 | In-order queue overlap | +5-10% | open |
 | Host ids readback / device schedule | +5-10% | grouped uses it; per-expert still reads |
@@ -169,7 +170,8 @@ gate declines it, so `MMID_SIMT=1` alone is the library route. PPL with both
 envs is 5.8810, the same as before the dot update.
 
 Down fused, `FG_SIMT=1` + mask 131071: pp512 34.33 vs 34.23, pp1024 37.41
-vs 37.37; neutral.
+vs 37.37; neutral. (Historical; the current default down route is in the
+down-only section below.)
 
 PPL: baseline 5.8692; grouped 5.8628; per-matmul 7.7410 against 7.7726 on
 the longer text; down fused 5.8749; NVFP4 grouped 5.8724; Q2_0 grouped
@@ -261,8 +263,8 @@ down) loop over up to 128 experts and launch one GEMM per non-empty expert,
 7,204 in total. Of the 8,084 `mul_mat` calls, 5,965 log two `to_fp16`
 conversions (src1 activation and src0 weight) and 136 log one. The wide
 chunks take the library GEMM, which dequantizes the full expert weight to F16
-per call: that is the src0 part of the 12,066 conversions and the ~86 GB temp
-round trip.
+per call: that is the src0 part of the 12,066 conversions and the 200.8 GB temp
+round trip (135.6 GB with the default down fusion).
 
 CPU/GPU split, same pass shape (36.3 t/s, 28.2 s wall). GPU render busy from
 `/proc/<pid>/fdinfo` (`drm-engine-render`), oneDNN GEMM from
@@ -302,8 +304,9 @@ routed rows per expert on average (`FG_SIMT_GROUPED_MAX_AVG`). pp1024 has about 
 (8192 routed rows over 128 experts).
 
 Forcing it (`GGML_SYCL_MMID_SIMT=1` plus a raised width gate) takes only the gate_up
-MMID: the down weights have `K = n_ff = 1152`, not a multiple of QK_K, so
-`ggml_sycl_fused_dequant_gemm_type_ok` declines them and the down stays on the host.
+MMID: the down's src1 is Q8_0 and the grouped route takes F32 only, so the down
+stays on the host. The earlier K=1152 note is wrong: the type gate accepts Q2_0 at
+K % 64 == 0 and 1152 passes. See the down-only section below.
 pp1024 was 19.48 t/s against 35-37.5 with the host path, and the down's schedule
 wait doubled behind the slower grouped gate_up. Widening the grouped tile from BN=32
 to BN=64 with the same gate gave 20.33 t/s: the wider tile halves the A restaging,
@@ -338,6 +341,58 @@ compacted on the device by `mmid.cu`), and the host-sort path is only the fallba
 that cannot be graph-captured. SYCL has the fused MMVQ for decode and the host path
 for prefill, but no MMQ-with-ids prefill path. Porting it means a grouped MMQ tile
 that consumes the device schedule; the grouped SIMT result above is the bar.
+
+## Down-only fused decode (default, bandwidth win)
+
+The down MMID is the smaller part of the F16 temp: 65.2 GB of the 200.8 GB
+write+read (gate_up 130.5, dense 5.2). It is the default route for the MoE down;
+the gate_up stays on oneDNN. The earlier K=1152 note was wrong: the type gate
+accepts Q2_0 at K % 64 == 0, and 1152 passes. The blockers were the activation
+type (the GLU writes Q8_0 and the fused B pack took F32/F16/BF16 only) and the
+gather mask (the default `GGML_SYCL_XMX_GATHER_TYPES` 0x7FFF has no Q2_0/NVFP4
+bits).
+
+The default is confined to `dst->op == MUL_MAT_ID`, src1 Q8_0 and src0 Q2_0 or
+NVFP4. Other Q8_0 activations need `GGML_SYCL_FG_SIMT_Q8=1`, and the F32/F16/BF16
+gate_up needs `GGML_SYCL_FG_SIMT=1`. The XMX gather mask is no longer checked
+before the SIMT fallback, only on the XMX combo path.
+
+Correctness:
+
+- The SIMT tile used to accumulate 16 K products in half2 before widening to F32.
+  That is acceptable for the gate_up (PPL 5.9336 with `GGML_SYCL_FG_SIMT=1`) but
+  the down derailed the loop model: `[1]7.06, [2]1188, [3]6562`, PPL 6562. The
+  first chunk was normal; the recurrent state amplified the error from chunk 2.
+- A fused-vs-eager check on the same pass (`GGML_SYCL_FG_SIMT_CHECK=1`) showed the
+  kernel was close: RMS relative error 3e-4, mean absolute 0.3-0.8 on values
+  around 3000, max 1.5%. That is half precision, not a layout bug. The check must
+  copy the pooled device buffers to the host before the compare; reading the
+  pool pointer on the host faults.
+- The down now takes the float2 accumulator (template `ACC_F32`); the gate_up
+  keeps half2. The default pass gives PPL 5.8998 (`[1]7.12, [2]5.85, [3]5.90`)
+  against 5.8943 eager on the same build, inside the run-to-run spread. A
+  456-token prefill answers the capital-of-France prompt with
+  `The capital of France is Paris.`
+
+Traffic effect: the default F16 temp drops from 200.8 GB to 135.6 GB (gate_up
+130.5 + dense 5.2), so the GPU-visible total falls from ~337.5 GB to ~272.3 GB
+(19% less). The down dequant was 65 GB, about 1.9 s of the pass, but the
+F32-accumulating tile is slower than the oneDNN F16 GEMM: one warm pp1024 gives
+40.33 t/s against 40.10 +- 0.21 for the eager down. The win is the traffic, not
+the clock, and it is inside the run noise.
+
+The hard result stays: any future fused expert route for this model must
+accumulate in F32, or widen more often than every 16 K, including the gate_up's
+130 GB if that route is made default.
+
+```sh
+# default: the down MMID is fused, no env
+build-sycl/bin/llama-bench -m ... -p 1024 -n 0 -ngl 99 -r 1 -fa off
+
+# opt-in: the f32/f16/bf16 gate_up, or non-MMID Q8_0 activations
+GGML_SYCL_FG_SIMT=1 build-sycl/bin/llama-bench ...
+GGML_SYCL_FG_SIMT_Q8=1 build-sycl/bin/llama-bench ...
+```
 
 SIMD: the hot GEMM uses packed fp16 (oneDNN `attr-fpmath:f16`), the glue
 uses `float4`/`half8` and 32-wide sub-groups, so the vector width is used.

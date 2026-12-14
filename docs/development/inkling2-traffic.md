@@ -61,10 +61,11 @@ reductions in the fusions were speed-neutral.
 
 ## What is not counted
 
-- The library GEMM's per-call F16 dequant temp. The quantized expert weight is
-  dequantized to F16 and read back, roughly 86 GB of extra write+read per
-  ubatch (see `inkling2-sycl-gemm-audit.md`). The table counts the quantized
-  weight read only.
+- The library GEMM's per-call F16 dequant temp. The quantized weights are
+  dequantized to F16 and read back: 50.21 G elements per pass, 200.8 GB
+  write+read (gate_up 130.5, down 65.2, dense 5.2). The table counts only the
+  quantized weight read. The down is fused by default now, so the current temp
+  is 135.6 GB (gate_up + dense); 200.8 GB is the unfused down.
 - The CPU ring fill: about 15 GB from disk plus the ring write, on the CPU,
   sharing the same DDR.
 - Cache hits: the small tensors are L2/L3 resident; the 100 MB bias table and
