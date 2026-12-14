@@ -55,7 +55,9 @@ address cannot match a different activation. It is cleared at the start of each
 split. A buffer that is too small for a later slice is retired and freed in the
 context destructor, after the queue drains, because a queued command may still
 read it. It is limited to `dst->op == GGML_OP_MUL_MAT` and `src1->type == F32`,
-so the per-expert `MUL_MAT_ID` loop is not cached.
+so the dense cache does not cover the per-expert `MUL_MAT_ID` loop; the host
+per-expert gate_up path has a separate F32-to-F16 activation cache per split
+(below).
 
 The NVFP4 expert downs ask for BF16 accumulation (`ggml_prec_set_acc`). The
 fused down accumulates in F32, which is more precise, and the NVFP4 -> half
@@ -159,12 +161,13 @@ width gate the grouped route lost about 7% at pp1024 (34.83), which is why
 the gate exists. The grouped route stays behind its env; the MoE down is the
 only default fused route.
 
-The table predates the default down route. On the current build the base column
-already contains the fused down; the README head is 43.0 t/s at `722a43d4c`
-(42.4 at `49549bdd2`; 40.7 at the earlier `e9d60ee9f` reference). An earlier
-same-session pair measured 40.33
-against 40.10 +- 0.21 for the eager down, so the time is neutral and the win
-is the 65 GB of traffic.
+The table predates the default down route; on the current build the base
+column already contains the fused down. The README head at `722a43d4c` (before
+the `4969c2a5a` K-slice default; the K-slice pair adds +1.2-1.3% at
+pp512/pp1024) is 43.0 t/s at pp1024 (42.4 at `49549bdd2`; 40.7 at the earlier
+`e9d60ee9f` reference). An earlier same-session pair measured 40.33 against
+40.10 +- 0.21 for the eager down, so the time is neutral and the win is the
+65 GB of traffic.
 
 A 128x64 tile with 512 threads was measured and is slower
 (22.3/29.3/31.6 t/s), so the tile stays 128x32 with 256 threads.
@@ -210,9 +213,10 @@ The `binbcast` add/mul/sub/div run `float4` when the innermost dim is
 contiguous and src1 is either a contiguous vector or one scalar. The L2 clip
 reads the per-head scale during the norm, and the separate mul is folded into
 it. The concat dim1 copy is `float4`; the unary-mul gate is `float4`. The
-`ADD + SOFT_MAX` attention-bias and `MUL + L2_CLIP` chains are fused. The
-current pp reference is the README head table at `722a43d4c` (pp1024
-43.0 t/s; 42.4 at `49549bdd2`; earlier `e9d60ee9f` reference 40.7 t/s).
+`ADD + SOFT_MAX` attention-bias and `MUL + L2_CLIP` chains are fused. The pp
+reference is the README head table at `722a43d4c` (pp1024 43.0 t/s; 42.4 at
+`49549bdd2`; earlier `e9d60ee9f` reference 40.7 t/s), measured before the
+`4969c2a5a` K-slice default (+1.2-1.3% in pp512/pp1024 pairs).
 
 The fusion audit: the GLU is fused through `ggml_situ_split_q8_0` when the
 down weight is Q2_0 or NVFP4; all 48 layer executions of this model use those
@@ -325,7 +329,7 @@ errors are `7.65e-7` (IQ1_S), `7.35e-7` (IQ2_XXS), `7.39e-7` (IQ2_XS) and
 against `37.52` t/s (`+1.3%`) and pp1024 `42.78` against `42.27` t/s
 (`+1.2%`).
 
-The earlier check, RMS and PPL results below are pre-cache measurements.
+Pre-cache measurements:
 
 The standalone probe, full temp write+GEMM per gate_up expert, was ~0.87-0.90
 ms isolated and ~0.90-0.92 ms with a K=768 slab; with continuous CPU fill into
@@ -334,18 +338,18 @@ slabs were slower because the extra oneDNN calls and sum post-ops cost more
 than the cache gain. The full-model pp1024 result was reported acceptable at
 commit `3194e287a`; the follow-up numbers are below.
 
-`GGML_SYCL_GATEUP_KSLICE_CHECK=1` compares the first K-sliced expert of each
-type against full dequant plus oneDNN. RMS relative errors were `7.57e-7`
-(IQ1_S), `7.56e-7` (IQ2_XXS), `7.28e-7` (IQ2_XS) and `6.98e-7` (IQ2_S); the
-differences are F32 accumulation order. One-chunk PPL (`prompt2.txt`, `-c 256`,
-`--chunks 1`, `-fa off`) gave baseline `6.7998/6.8094` against K-slice
+The pre-cache `GGML_SYCL_GATEUP_KSLICE_CHECK=1` comparison measured the first
+K-sliced expert of each type against full dequant plus oneDNN. RMS relative
+errors were `7.57e-7` (IQ1_S), `7.56e-7` (IQ2_XXS), `7.28e-7` (IQ2_XS) and
+`6.98e-7` (IQ2_S); the differences are F32 accumulation order. One-chunk PPL
+(`prompt2.txt`, `-c 256`, `--chunks 1`, `-fa off`) gave baseline `6.7998/6.8094` against K-slice
 `6.7479/6.7524`; the small shift is consistent with routing sensitivity to
 the accumulation order. The capital-of-France prompt answers
 `The capital of France is Paris.`. Commit `f339f9823`.
 
 The audit follow-up added the `src1_ncols > 16` width gate and the 4+5
-superblock split (K=1024 + 1280 when K is 9 superblocks); check RMS relative
-errors stay around `7.2-7.6e-7`. The oneDNN matmul PD/primitive is now cached
+superblock split (K=1024 + 1280 when K is 9 superblocks); pre-cache check RMS
+relative errors stay around `7.2-7.6e-7`. The oneDNN matmul PD/primitive is now cached
 in the context, and the Q8_0 B pack loads each 32-value block once. The IQ/q4
 dequant helpers use the coalesced `il = tid % 4, ib = tid / 4` mapping.
 Per-expert MMID now gathers each expert's `src1` rows into a small reused

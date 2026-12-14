@@ -4,8 +4,8 @@
 
 Full model (`Inkling-2-Mini-UD-IQ1_S.gguf`, 7.22 GiB, 26.07 B), one
 whole-layer ring (dense + experts), depth 2 (3 slots, 1221.70 MiB
-`SYCL0_shared`), measured at code `722a43d4c` (docs head `268bac6bc`; the
-binary build stamp reports `881f5e3eb`) with the per-head flash-attention patch
+`SYCL0_shared`), measured at code `722a43d4c` (docs head at measurement
+`268bac6bc`; the binary build stamp reports `881f5e3eb`) with the per-head flash-attention patch
 and the 8-row llama-bench output cap, direct fill:
 
 ```sh
@@ -14,8 +14,8 @@ build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
   -p <N> -n 0 -ngl 99 -r 3 -fa off,on
 ```
 
-The default route is the fused down plus the library gate_up. The host gate_up
-MMID also uses the K-slice slab path by default when the width and type gates
+The default route is the fused down plus the library/K-slice gate_up. The host
+gate_up MMID uses the K-slice slab path by default when the width and type gates
 pass (`GGML_SYCL_GATEUP_KSLICE=0` disables it); it supports F32 and F16 src1,
 so it engages with the F16 activation cache. The tables below predate that
 change and are measured at code `722a43d4c`: they include the post-head gate_up

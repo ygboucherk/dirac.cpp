@@ -69,8 +69,8 @@ MUL 3.8, RMS_NORM 3.2, UNARY 3.1, ADD 2.8, SSM_CONV 2.6, and the rest 1.5.
 The dequant is 50.21 G weight elements per pass, about 170.6 Gop at 2-5
 integer ops per element: iq2_xxs 16.99 G, q2_0 15.29, iq2_xs 7.47, iq1_s
 5.44, iq2_s 2.72, nvfp4 1.02, q8_0 0.86, q6_K 0.25, q5_K 0.09, q4_K 0.07,
-iq3_xxs 0.02. The F16 temp is 200.8 GB write+read (135.6 GB with the default
-down fusion).
+iq3_xxs 0.02. The F16 temp is 200.8 GB write+read (135.6 GB with the down
+fusion; this snapshot predates the gate_up K-slice default).
 
 The executed arithmetic is therefore about 9.92 TFLOP-equivalent (9.716 GEMM +
 0.030 elementwise + 0.171 dequant), or 9.49 GFLOP per token. The dequant
@@ -86,27 +86,34 @@ control 0.09, router 0.03, the rest negligible.
 - `-fa off`: 9.64 / 102.1 = **94 FLOP/byte** for the base table
 - `-fa on`: 9.64 / 77.9 = **124 FLOP/byte** for the base table
 
-These ratios exclude the F16 temp and the MMID packs. With the current default
-down fusion the GPU-visible total is about 272 GB (102.1 base + 135.6 temp +
-31.3 packs + 3.3 src1), so the real intensity is about 35 FLOP/byte; with the
-unfused down it is 9.64 / 337.5 = 28.6. Both are well below the ~100 FLOP/byte
-machine balance at 3 TFLOPS and 30 GB/s, so the roofline says the pass is
-memory-bound in theory. Measured bandwidth is only 47% of peak, though: at the
-README head (`722a43d4c`, pp1024 43.0 t/s, 23.8 s) that is about 11.4 GB/s
-(47% of the 24.5 GB/s measured peak) and 404 GFLOPS (13% of the FP16 peak);
-the previous `49549bdd2` reference (42.4 t/s, 24.1 s) was 11.3 GB/s and
-399 GFLOPS, and the earlier `e9d60ee9f` reference (40.7 t/s, 25.2 s) was
-10.8 GB/s and 383 GFLOPS. The pass is not saturated on either roofline; it is
-latency/occupancy/fill bound, which is why the byte reductions in the fusions
-were speed-neutral.
+These ratios exclude the F16 temp and the MMID packs. In this pre-K-slice
+snapshot, with the down fusion, the GPU-visible total is about 272 GB (102.1
+base + 135.6 temp + 31.3 packs + 3.3 src1), so the modeled intensity is about
+35 FLOP/byte; with the unfused down it is 9.64 / 337.5 = 28.6. Both are well
+below the nominal ~100 FLOP/byte machine balance at 3 TFLOPS and 30 GB/s, so
+the roofline says the pass is memory-bound in theory. Effective traffic is only
+47% of the older 24.5 GB/s prefill baseline used here: at the README head
+(`722a43d4c`, pp1024 43.0 t/s, 23.8 s) that is about 11.4 GB/s (47% of
+24.5 GB/s) and 404 GFLOPS (13% of the FP16 peak); the previous `49549bdd2`
+reference (42.4 t/s, 24.1 s) was 11.3 GB/s and 399 GFLOPS, and the earlier
+`e9d60ee9f` reference (40.7 t/s, 25.2 s) was 10.8 GB/s and 383 GFLOPS. The
+GPU-only memory-stream probe in `inkling2-sycl-session.md` reached 56.2 GB/s
+under different conditions, so the measured baselines range from 24.5 to
+56.2 GB/s depending on workload and the 47% share is not a hardware-limit claim.
+Since `4969c2a5a` the gate_up K-slice is default with F32/F16 src1 and consumes
+3.5-5.6 MiB L3-resident slabs; the 130.5 GB temp and the 272 GB total are
+therefore an upper bound and are not re-tabulated hardware traffic. The pass
+is not saturated on either roofline; it is latency/occupancy/fill bound, which
+is why the byte reductions in the fusions were speed-neutral.
 
 ## What is not counted
 
 - The library GEMM's per-call F16 dequant temp. The quantized weights are
   dequantized to F16 and read back: 50.21 G elements per pass, 200.8 GB
   write+read (gate_up 130.5, down 65.2, dense 5.2). The table counts only the
-  quantized weight read. The down is fused by default now, so the current temp
-  is 135.6 GB (gate_up + dense); 200.8 GB is the unfused down.
+  quantized weight read. In this snapshot the down is fused, so the temp is
+  135.6 GB (gate_up + dense, before the gate_up K-slice default); 200.8 GB is
+  the unfused down.
 - The CPU ring fill: about 15 GB from disk plus the ring write, on the CPU,
   sharing the same DDR.
 - Cache hits: the small tensors are L2/L3 resident. The relative-bias source
@@ -121,7 +128,8 @@ a 512 max work-group; `lscpu` reports 12 MiB L3 shared with the CPU. The
 relevant working sets are:
 
 - gate_up F16 temp: 10.1 MiB per expert (130.5 GB write+read per pass), 21x
-  the L2 and about 85% of the L3;
+  the L2 and about 85% of the L3 for the full temp; the default K-slice uses
+  the 3.5-5.6 MiB slabs below;
 - MMID buffers: full staging is 72 MiB for gate_up `src1` and 72 MiB for
   `dst`, 6x the 12 MiB L3; the Q8_0 down `src1` buffer is 9.6 MiB after
   `7a2fed4f3` (below the L3). The follow-up (`49549bdd2`) uses a small reused
@@ -141,9 +149,10 @@ uses up to 5.6 MiB with the 4+5 split), so the slab fits the 12 MiB L3 and is
 consumed by the oneDNN GEMM immediately. The access pattern is more cache
 friendly than the full 10.1 MiB temp; the bytes are not re-tabulated.
 
-The 75.5 MB (72 MiB) compact MMID buffers and the temp account for most of the
-traffic that cannot be cache resident; full 72 MiB `src1` staging remains only
-for grouped and debug paths. The small packed B buffers fit L2 when not
+The 75.5 MB (72 MiB) compact MMID buffers and the full gate_up temp account for
+most of the traffic that cannot be cache resident; the default K-slice slabs
+are L3-resident. Full 72 MiB `src1` staging remains only for grouped and debug
+paths. The small packed B buffers fit L2 when not
 evicted. The relative-bias source table is 64 KiB and fits L2, Rcur is 1.5 MiB
 and fits L3, and the streaming object is the ~100 MB gathered `kq_b` output.
 

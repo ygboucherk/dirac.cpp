@@ -15,8 +15,8 @@ fix (`7a2fed4f3`), the opt-in gate_up K-slice (`3194e287a`), its check
 after `881f5e3eb` (`722a43d4c`) adds the gate_up F16 activation cache and the
 compact SITU and MoE epilogue folds (including the gate_up per-expert scale
 MUL), and records the rejected 64-row tile, K-split and float B pack below.
-The later gate_up cache-locality pass makes K-slice default with F32/F16 src1
-and records the 128x64/256 fused-tile trial below.
+The later gate_up cache-locality pass (`4969c2a5a`) makes K-slice default with
+F32/F16 src1 and records the 128x64/256 fused-tile trial below.
 
 ## Start state
 
@@ -30,7 +30,7 @@ and records the 128x64/256 fused-tile trial below.
   `c3de699e2`, `730ce1c9a`, `e11ae151d`, `4437e788a`; later `7a2fed4f3`,
   `3194e287a`, `f339f9823`, and docs `39f3577ba`, `06110a15f`, `78e62bb20`;
   the audit follow-up and its docs are `49549bdd2`; the post-head trial pass
-  and its docs are `722a43d4c`.
+  and its docs are `722a43d4c`; the gate_up cache-locality pass is `4969c2a5a`.
 - Build `build-sycl`, oneDNN 2026.1, `GGML_SYCL_F16=ON`, `GGML_SYCL_DNNL=on`.
 
 ## The 350 GFLOPS audit
@@ -813,7 +813,6 @@ Tried and left out:
 | `get_rows`, strided `cpy`, `set_rows` | +1-2% | M |
 | N bucketing | first-run only | S |
 | oneDNN memory/args caching (PD cache is done) | <1% | S |
-| Make the gate_up N dispatch the default (still needs both envs) | +1% at pp512 | S |
 | K-split the per-matmul tile | rejected post-head: 2/3 split neutral (43.21/43.32 vs 43.32) | - |
 | Down MMID weighted sum / dst staging | done post-head: compact epilogue reads the expert-major buffer through the row map; finish scatter skipped | - |
 | Gate_up compact SITU + scale MUL fold (Q8_0 and F32) | done post-head: supports Q8_0 and F32; all 48 model layer executions use Q8_0; scatter plus scale MUL traffic skipped | - |
@@ -842,9 +841,10 @@ for the quantized types; the Inkling embedding and output volumes are small.
 
 K-split is now rejected; the remaining double-digit structural candidates are
 device-side MMID/MMQ-with-ids prefill (XL) and cross-queue overlap (blocked by
-the driver). The README head is 43.0 t/s at pp1024 (`722a43d4c`; 42.4 at
-`49549bdd2`); the post-head compact/caching folds are worth roughly 1-4% in
-same-session pairs
+the driver). The README head table at `722a43d4c` (measured before the
+`4969c2a5a` K-slice default; the K-slice pair adds +1.2-1.3% at pp512/pp1024)
+is 43.0 t/s at pp1024 (42.4 at `49549bdd2`); the post-head compact/caching
+folds are worth roughly 1-4% in same-session pairs
 (individual kept pairs: gate cache +2.1%, scale fold +1.0%, epilogue +0.65%;
 not additive). The 3 TFLOPS peak is not reachable without XMX or a better GEMM
 kernel.
@@ -857,7 +857,9 @@ kernel.
   earlier `-r 3` run at that code gave `41.41 +/- 0.31` t/s. Commits through
   `f339f9823` did not change the default path (`7a2fed4f3` gave one pp1024 at
   40.58 t/s). The K-slice is now default with F32/F16 src1
-  (`GGML_SYCL_GATEUP_KSLICE=0` disables it).
+  (`GGML_SYCL_GATEUP_KSLICE=0` disables it); the README head table has not
+  been refreshed after `4969c2a5a`, and the K-slice pair adds +1.2-1.3% at
+  pp512/pp1024.
 - The post-head trial pass after `881f5e3eb` (gate_up F16 activation cache,
   compact SITU/epilogue, scale MUL fold) is committed as `722a43d4c`. Its
   same-session pair results are in the Audit trial pass section; the full
@@ -881,7 +883,8 @@ kernel.
   are from the multi-chunk `prompt2.txt` runs. The K-slice values are
   pre-cache one-chunk runs: baseline 6.7998/6.8094 against 6.7479/6.7524, with
   the direct check at ~7e-7 RMS relative error. The F16-src1 check is also
-  ~7.2-7.6e-7 RMS relative error. The controlled pair for the sink
+  ~7.2-7.6e-7 RMS relative error; no fresh full-model PPL run was done for
+  the new default K-slice path. The controlled pair for the sink
   fix + float4 + folds is 5.8844 -> 5.8874 on `prompt2.txt` (`-c 256`); the
   sink fix is a small correction in practice. The differences are sum-order
   or dequant rounding, not kernel bugs. The half2 decode stays opt-in.

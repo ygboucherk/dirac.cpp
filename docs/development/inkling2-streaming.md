@@ -187,7 +187,7 @@ The looped model uses `ggml_flash_attn_ext_rows`. The SYCL FA path gathers the
 K/V rows named by the row list into contiguous F16 buffers before the dense
 kernel. The per-head mask patch makes `-fa auto` enable FA for this model; the
 gather is correct, but FA is slower than the manual oneDNN attention path at
-pp1024 (-14% in the head table), so use `-fa off` for prefill speed and
+pp1024 (-12% in the head table), so use `-fa off` for prefill speed and
 `-fa on` only when memory is tight. The README head tables carry both rows.
 
 ## Parallel prefetch
