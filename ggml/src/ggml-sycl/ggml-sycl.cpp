@@ -3352,7 +3352,8 @@ inline void ggml_sycl_op_mul_mat_sycl(
         src0_reordered = src0_extra->optimized_feature.reorder;
     }
     if (ggml_is_quantized(src0->type) && ggml_is_contiguous(src0) && row_diff == src0->ne[1] &&
-        ggml_sycl_fused_dequant_gemm(src0->type, src0_reordered, src0_dd_i, src1_ddf_i, src1->type, ggml_sycl_src1_prec(dst), dst_dd_i,
+        ggml_sycl_fused_dequant_gemm(src0->type, src0_reordered, src0_dd_i, src1_ddf_i, src1->type,
+                                     dst->op == GGML_OP_MUL_MAT_ID, ggml_sycl_src1_prec(dst), dst_dd_i,
                                      row_diff, src1_ncols, ne10, ldc, ctx.pool(), stream)) {
         return;
     }
@@ -6081,6 +6082,8 @@ static void mmid_run_host_decode(ggml_backend_sycl_context & ctx, ggml_tensor * 
 // Host MMID prefill: prepare owns the schedule and the per-call buffers, run
 // does the grouped or per-expert GEMM, finish copies the compact dst back and
 // publishes the event the next fallback waits on.
+extern int g_fg_simt_off;
+
 class mmid_host_run {
 public:
     mmid_host_run(ggml_backend_sycl_context & ctx, ggml_tensor * dst, const char * ids_host,
@@ -6092,6 +6095,7 @@ private:
     void run_grouped();
     void run_per_expert();
     void check_grouped();
+    void check_fused();
     void finish();
     void wait_schedule();
 
@@ -6333,6 +6337,59 @@ void mmid_host_run::finish() {
     ctx.mmid.prev_valid = true;
 }
 
+void mmid_host_run::check_fused() {
+    ggml_sycl_pool_alloc<char> dst_check(ctx.pool(), sizeof(float)*n_routed_rows*ne0);
+    g_fg_simt_off = 1;
+    for (int64_t i02 = 0; i02 < n_as; i02++) {
+        const int64_t num_src1_rows = expert_row_counts[i02];
+        if (num_src1_rows == 0) {
+            continue;
+        }
+        const int64_t expert_row_offset = expert_row_offsets[i02];
+        const size_t nb11_cont = sizeof(float)*ne10;
+        src0_row.data = src0_original + i02*nb02;
+        src1_row.data = src1_contiguous.get() + expert_row_offset*nb11_cont;
+        src1_row.ne[1] = num_src1_rows;
+        src1_row.nb[1] = nb11_cont;
+        src1_row.nb[2] = num_src1_rows*nb11_cont;
+        src1_row.nb[3] = num_src1_rows*nb11_cont;
+        dst_row.data = dst_check.get() + expert_row_offset*nb1;
+        dst_row.ne[1] = num_src1_rows;
+        dst_row.nb[1] = nb1;
+        dst_row.nb[2] = num_src1_rows*nb1;
+        dst_row.nb[3] = num_src1_rows*nb1;
+        ggml_sycl_mul_mat(ctx, &src0_row, &src1_row, &dst_row);
+    }
+    g_fg_simt_off = 0;
+    SYCL_CHECK(CHECK_TRY_ERROR(stream->wait()));
+    const size_t n = (size_t) n_routed_rows * ne0;
+    std::vector<float> a(n), b(n);
+    SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(a.data(), dst_contiguous.get(), n*sizeof(float))));
+    SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(b.data(), dst_check.get(),      n*sizeof(float))));
+    SYCL_CHECK(CHECK_TRY_ERROR(stream->wait()));
+    size_t bad = 0, first = n;
+    float maxd = 0.0f;
+    double sum2 = 0.0, sum2b = 0.0, sumabs = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const float d = fabsf(a[i] - b[i]);
+        sum2 += (double) d * d;
+        sum2b += (double) b[i] * b[i];
+        sumabs += d;
+        if (d > 1e-4f) {
+            bad++;
+            if (first == n) first = i;
+            maxd = std::max(maxd, d);
+        }
+    }
+    fprintf(stderr, "mmid fused check: type=%s rows=%lld ne0=%lld bad=%zu first=%zu maxd=%g rms=%g rms_rel=%g mean_abs=%g\n",
+            ggml_type_name(src0->type), (long long) n_routed_rows, (long long) ne0, bad, first, (double) maxd,
+            sqrt(sum2/n), sqrt(sum2/sum2b), sumabs/n);
+    if (first < n) {
+        fprintf(stderr, "mmid fused check first: row=%zu col=%zu fused=%g eager=%g\n",
+                first / (size_t) ne0, first % (size_t) ne0, (double) a[first], (double) b[first]);
+    }
+}
+
 void mmid_host_run::run() {
     prepare();
     run_grouped();
@@ -6341,6 +6398,9 @@ void mmid_host_run::run() {
     }
     if (!grouped) {
         run_per_expert();
+        if (getenv("GGML_SYCL_FG_SIMT_CHECK") != nullptr && src0->type == GGML_TYPE_Q2_0) {
+            check_fused();
+        }
     }
     finish();
 }

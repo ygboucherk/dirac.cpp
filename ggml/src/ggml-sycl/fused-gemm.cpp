@@ -1343,6 +1343,12 @@ static bool fg_simt_plain_enabled() {
     return enabled;
 }
 
+// q8_0 src1 outside the MoE down (which is default): opt-in test knob
+static bool fg_simt_q8_enabled() {
+    static const bool enabled = getenv("GGML_SYCL_FG_SIMT_Q8") != nullptr;
+    return enabled;
+}
+
 // The half2 decode rounds the dequant twice. It is faster on the fused tile but
 // costs about 0.06 PPL, so it stays off unless the env asks for it.
 static bool fg_half_decode_enabled() {
@@ -1361,9 +1367,14 @@ static bool fg_fused_run_simt(ggml_type src0_type, bool src0_reordered, const vo
                               ggml_type src1_type, float * dst, int64_t M, int64_t N, int64_t K, int64_t ldd,
                               ggml_sycl_pool & pool, dpct::queue_ptr stream);
 
+int g_fg_simt_off = 0;
+
 bool ggml_sycl_fused_dequant_gemm(ggml_type src0_type, bool src0_reordered, const void * src0, const void * src1, ggml_type src1_type,
-                                  int32_t src1_prec, float * dst, int64_t M, int64_t N, int64_t K, int64_t ldd,
+                                  bool is_mmid, int32_t src1_prec, float * dst, int64_t M, int64_t N, int64_t K, int64_t ldd,
                                   ggml_sycl_pool & pool, dpct::queue_ptr stream) {
+    if (g_fg_simt_off) {
+        return false;
+    }
     // every BN columns dequantize A again, so wide N is left to the library GEMM.
     // src0_reordered: the persistent weight reorder may have been installed on this
     // tensor by an earlier small-batch mul_mat; the A stage then has to decode the
@@ -1372,20 +1383,28 @@ bool ggml_sycl_fused_dequant_gemm(ggml_type src0_type, bool src0_reordered, cons
     // reorder-aware conversion route.
     bool plain_ok = false;
     fg_visit_type(src0_type, src0_reordered, [&](auto tag) { plain_ok = fg_plain_ok<typename decltype(tag)::type>(); });
-    if (g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
-        !ggml_sycl_xmx_gather_type_enabled(src0_type) || !plain_ok) {
+    if (g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 || !plain_ok) {
         return false;
     }
-    if (src1_type != GGML_TYPE_F32 && src1_type != GGML_TYPE_F16 && src1_type != GGML_TYPE_BF16) {
+    if (src1_type != GGML_TYPE_F32 && src1_type != GGML_TYPE_F16 && src1_type != GGML_TYPE_BF16 &&
+        src1_type != GGML_TYPE_Q8_0) {
         return false;
     }
     const int combo = fg_pick_combo(stream, src1_type, src1_prec);
     if (combo < 0) {
-        // no XMX: the SIMT tile decodes the weight in place instead of writing an F16 temp
-        if (fg_simt_plain_enabled() && fg_simt_shape_ok(src0_type, M, N, K, ldd)) {
+        // no XMX: the SIMT tile decodes the weight in place instead of writing an F16 temp.
+        // the MoE down (Q8_0 activation, Q2_0/NVFP4 weight) is the default route; other
+        // Q8_0 activations and the f32/f16/bf16 gate_up stay opt-in.
+        const bool down_default = is_mmid && src1_type == GGML_TYPE_Q8_0 &&
+                                  (src0_type == GGML_TYPE_Q2_0 || src0_type == GGML_TYPE_NVFP4);
+        const bool simt = src1_type == GGML_TYPE_Q8_0 ? (down_default || fg_simt_q8_enabled()) : fg_simt_plain_enabled();
+        if (simt && fg_simt_shape_ok(src0_type, M, N, K, ldd)) {
             return fg_fused_run_simt(src0_type, src0_reordered, src0, src1, src1_type, dst, M, N, K, ldd, pool, stream);
         }
         return false;
+    }
+    if (!ggml_sycl_xmx_gather_type_enabled(src0_type) || src1_type == GGML_TYPE_Q8_0) {
+        return false; // the XMX B stage takes f32/f16/bf16 and the enabled gather types only
     }
     if (!ggml_sycl_fused_dequant_gemm_shape_ok(src0_type, M, N, K, ldd)) {
         return false;
@@ -1645,7 +1664,7 @@ template <typename T> static constexpr bool fg_half_decode() {
 // row by row into local memory, B comes from the packed activation, and the dot accumulates
 // in f32. The dst rows are written through the row map, or at [n*ldd + m] without one.
 // BN/16 threads share a row: each owns 16 columns, so 128x64 uses 512 threads.
-template <typename block_q_t, bool reordered, int BN, int WG>
+template <typename block_q_t, bool reordered, int BN, int WG, bool ACC_F32>
 static void fg_simt_tile(const block_q_t * __restrict__ x, const sycl::half * __restrict__ packed_b,
                          float * __restrict__ dst, int M, int Npad, int ldd, int K, int b0, int n0, int n1,
                          sycl::local_accessor<sycl::half8, 1> tile_a,
@@ -1713,31 +1732,59 @@ static void fg_simt_tile(const block_q_t * __restrict__ x, const sycl::half * __
         // half8 per K, so the loop issues 3 SLM loads per 8 FMAs instead of 9. The
         // half2 sum spans 16 K before the f32 widen, half as many widen ops as 8 K.
         for (int k0 = 0; k0 < FG_BK; k0 += 16) {
-            sycl::half2 l[8];
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                l[j] = sycl::half2(0.0f, 0.0f);
-            }
             const sycl::half8 a8[2] = {
                 *reinterpret_cast<const sycl::half8 *>(&a_base[r * FG_SIMT_A_STRIDE + k0]),
                 *reinterpret_cast<const sycl::half8 *>(&a_base[r * FG_SIMT_A_STRIDE + k0 + 8]),
             };
+            if constexpr (ACC_F32) {
+                // the down projection needs f32 accumulation: half2 over 16 k values
+                // derails the loop model's recurrent state (PPL 6562)
+                sycl::float2 l[8];
 #pragma unroll
-            for (int k = 0; k < 16; ++k) {
-                const sycl::half  a  = a8[k / 8][k % 8];
-                const sycl::half2 a2(a, a);
-                const sycl::half8 b0 = *reinterpret_cast<const sycl::half8 *>(&b_base[(k0 + k) * BN + c0]);
-                const sycl::half8 b1 = *reinterpret_cast<const sycl::half8 *>(&b_base[(k0 + k) * BN + c0 + 8]);
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    l[j]     = sycl::fma(a2, sycl::half2(b0[2 * j], b0[2 * j + 1]), l[j]);
-                    l[4 + j] = sycl::fma(a2, sycl::half2(b1[2 * j], b1[2 * j + 1]), l[4 + j]);
+                for (int j = 0; j < 8; ++j) {
+                    l[j] = sycl::float2(0.0f, 0.0f);
                 }
-            }
 #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                acc[2 * j]     += (float) l[j].x();
-                acc[2 * j + 1] += (float) l[j].y();
+                for (int k = 0; k < 16; ++k) {
+                    const float       a  = (float) a8[k / 8][k % 8];
+                    const sycl::half8 b0 = *reinterpret_cast<const sycl::half8 *>(&b_base[(k0 + k) * BN + c0]);
+                    const sycl::half8 b1 = *reinterpret_cast<const sycl::half8 *>(&b_base[(k0 + k) * BN + c0 + 8]);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        l[j].x()     = sycl::fma(a, (float) b0[2 * j],     l[j].x());
+                        l[j].y()     = sycl::fma(a, (float) b0[2 * j + 1], l[j].y());
+                        l[4 + j].x() = sycl::fma(a, (float) b1[2 * j],     l[4 + j].x());
+                        l[4 + j].y() = sycl::fma(a, (float) b1[2 * j + 1], l[4 + j].y());
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    acc[2 * j]     += l[j].x();
+                    acc[2 * j + 1] += l[j].y();
+                }
+            } else {
+                sycl::half2 l[8];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    l[j] = sycl::half2(0.0f, 0.0f);
+                }
+#pragma unroll
+                for (int k = 0; k < 16; ++k) {
+                    const sycl::half  a  = a8[k / 8][k % 8];
+                    const sycl::half2 a2(a, a);
+                    const sycl::half8 b0 = *reinterpret_cast<const sycl::half8 *>(&b_base[(k0 + k) * BN + c0]);
+                    const sycl::half8 b1 = *reinterpret_cast<const sycl::half8 *>(&b_base[(k0 + k) * BN + c0 + 8]);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        l[j]     = sycl::fma(a2, sycl::half2(b0[2 * j], b0[2 * j + 1]), l[j]);
+                        l[4 + j] = sycl::fma(a2, sycl::half2(b1[2 * j], b1[2 * j + 1]), l[4 + j]);
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    acc[2 * j]     += (float) l[j].x();
+                    acc[2 * j + 1] += (float) l[j].y();
+                }
             }
         }
         sycl::group_barrier(item.get_group());
@@ -1778,7 +1825,7 @@ static void fg_simt_launch(const char * src0_dd, size_t expert_stride,
                     return;
                 }
                 const block_q_t * x = (const block_q_t *) (src0_dd + (size_t) tile.expert * expert_stride);
-                fg_simt_tile<block_q_t, reordered, BN, WG>(x, packed, dst, M, Npad, M, K, t * BN, tile.n0, tile.n1,
+                fg_simt_tile<block_q_t, reordered, BN, WG, false>(x, packed, dst, M, Npad, M, K, t * BN, tile.n0, tile.n1,
                                                            tile_a, tile_b, item, dst_rows, half_decode);
             });
     });
@@ -1788,7 +1835,7 @@ static void fg_simt_launch(const char * src0_dd, size_t expert_stride,
 template <typename block_q_t, bool reordered, int BN, int WG>
 static void fg_simt_launch_plain(const char * src0_dd, const sycl::half * packed, float * dst,
                                  int M, int N, int Npad, int K, int ldd, int64_t groups_n, int64_t groups_m,
-                                 dpct::queue_ptr stream, const bool half_decode) {
+                                 dpct::queue_ptr stream, const bool half_decode, const bool acc_f32) {
     stream->submit([&](sycl::handler & cgh) {
         sycl::local_accessor<sycl::half8, 1> tile_a(128 * FG_SIMT_A_STRIDE / 8, cgh);
         sycl::local_accessor<sycl::half8, 1> tile_b(FG_BK * BN / 8, cgh);
@@ -1797,8 +1844,13 @@ static void fg_simt_launch_plain(const char * src0_dd, const sycl::half * packed
             [=](sycl::nd_item<2> item) {
                 const int n0 = item.get_group(0) * BN;
                 const int n1 = n0 + BN < N ? n0 + BN : N;
-                fg_simt_tile<block_q_t, reordered, BN, WG>((const block_q_t *) src0_dd, packed, dst, M, Npad, ldd, K,
-                                                           n0, n0, n1, tile_a, tile_b, item, {}, half_decode);
+                if (acc_f32) {
+                    fg_simt_tile<block_q_t, reordered, BN, WG, true>((const block_q_t *) src0_dd, packed, dst, M, Npad, ldd, K,
+                                                                     n0, n0, n1, tile_a, tile_b, item, {}, half_decode);
+                } else {
+                    fg_simt_tile<block_q_t, reordered, BN, WG, false>((const block_q_t *) src0_dd, packed, dst, M, Npad, ldd, K,
+                                                                      n0, n0, n1, tile_a, tile_b, item, {}, half_decode);
+                }
             });
     });
 }
@@ -1866,6 +1918,33 @@ static void fg_simt_pack_b_plain(const T_src * y, sycl::half * packed, int N, in
     });
 }
 
+// q8_0 src1 [N][K] -> packed [K/8][Npad][8] f16, zero past N. The MMID row copy
+// leaves the rows contiguous at the type row size, so the block index is linear.
+static void fg_simt_pack_b_plain_q8_0(const block_q8_0 * y, sycl::half * packed, int N, int Npad, int K,
+                                      dpct::queue_ptr stream) {
+    constexpr int V   = 8;
+    const int     kqs = K / V;
+    stream->parallel_for(sycl::range<1>((size_t) Npad * kqs), [=](sycl::id<1> id) {
+        const size_t idx = id[0];
+        const int    kq  = idx / Npad;
+        const int    n   = idx - (size_t) kq * Npad;
+        sycl::half8 vals = sycl::half8(sycl::half(0.0f));
+        if (n < N) {
+            const block_q8_0 * row = y + (size_t) n * (K / QK8_0);
+            const int k0 = V * kq;
+            const block_q8_0 blk = row[k0 / QK8_0];
+            const int off = k0 % QK8_0;
+            const float d = (float) blk.d;
+#pragma unroll
+            for (int v = 0; v < V; ++v) {
+                vals[v] = (sycl::half) (d * blk.qs[off + v]);
+            }
+        }
+        sycl::half * out = packed + ((size_t) kq * Npad + n) * V;
+        *reinterpret_cast<sycl::half8 *>(out) = vals;
+    });
+}
+
 // Per-matmul SIMT fallback for devices without XMX: the 128x32 tile of the grouped path,
 // with a contiguous B pack and no row map. Enable with GGML_SYCL_FG_SIMT=1.
 static bool fg_fused_run_simt(ggml_type src0_type, bool src0_reordered, const void * src0, const void * src1,
@@ -1891,6 +1970,8 @@ static bool fg_fused_run_simt(ggml_type src0_type, bool src0_reordered, const vo
         fg_simt_pack_b_plain((const sycl::half *) src1, packed_b.get(), (int) N, Npad, (int) K, stream);
     } else if (src1_type == GGML_TYPE_BF16) {
         fg_simt_pack_b_plain((const fg_bf16 *) src1, packed_b.get(), (int) N, Npad, (int) K, stream);
+    } else if (src1_type == GGML_TYPE_Q8_0) {
+        fg_simt_pack_b_plain_q8_0((const block_q8_0 *) src1, packed_b.get(), (int) N, Npad, (int) K, stream);
     } else {
         fg_simt_pack_b_plain((const float *) src1, packed_b.get(), (int) N, Npad, (int) K, stream);
     }
@@ -1899,7 +1980,7 @@ static bool fg_fused_run_simt(ggml_type src0_type, bool src0_reordered, const vo
         using block_q_t = typename decltype(tag)::type;
         fg_simt_launch_plain<block_q_t, decltype(tag)::reordered, FG_SIMT_BN_PLAIN, FG_SIMT_WG_PLAIN>(
             (const char *) src0, packed_b.get(), dst, (int) M, (int) N, Npad, (int) K, (int) ldd,
-            groups_n, groups_m, stream, fg_half_decode_enabled());
+            groups_n, groups_m, stream, fg_half_decode_enabled(), src1_type == GGML_TYPE_Q8_0);
     });
 }
 
