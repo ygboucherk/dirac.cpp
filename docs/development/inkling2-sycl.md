@@ -223,11 +223,13 @@ contiguous and src1 is either a contiguous vector or one scalar. The L2 clip
 reads the per-head scale during the norm, and the separate mul is folded into
 it. The concat dim1 copy is `float4`; the unary-mul gate is `float4`. The
 `ADD + SOFT_MAX` attention-bias and `MUL + L2_CLIP` chains are fused. The
-README head table at `722a43d4c` (pp1024 43.0 t/s; 42.4 at `49549bdd2`;
-earlier `e9d60ee9f` reference 40.7 t/s) predates the `4969c2a5a` K-slice
-default (+1.2-1.3% in pp512/pp1024 pairs) and the `794a8fdd8` attention/glue
-pass (`-r 1` pp512/pp1024 `39.48`/`49.78` t/s `-fa off`, pp1024 `41.99`
-`-fa on`); the README table has not been refreshed.
+previous README head table at `722a43d4c` (pp1024 43.0 t/s; 42.4 at
+`49549bdd2`; earlier `e9d60ee9f` reference 40.7 t/s) predated the `4969c2a5a`
+K-slice default (+1.2-1.3% in pp512/pp1024 pairs); the README head table is
+now refreshed at `794a8fdd8` (`-r 3`, `-fa off` pp512/1024/2048/`-ub 2048`
+`39.1`/`49.5`/`45.9`/`48.0` t/s; `-fa on` `34.6`/`42.5`/`37.3`/`40.7` t/s).
+The `-r 1` reference is pp512/pp1024 `39.48`/`49.78` t/s `-fa off`, pp1024
+`41.99` `-fa on`.
 
 `794a8fdd8` also changes the Inkling glue: RELBIAS tiles four kv columns per
 work item and reuses the Rcur dot column; CONV processes 16 tokens per work

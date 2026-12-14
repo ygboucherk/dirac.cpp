@@ -34,10 +34,10 @@ softmax-to-KQV F16, tiled Inkling glue, and oneDNN exec caching.
   the audit follow-up and its docs are `49549bdd2`; the post-head trial pass
   and its docs are `722a43d4c`; the gate_up cache-locality pass is `4969c2a5a`,
   with docs follow-ups `d88491746` and `fd2adb6e9`; the attention/glue pass
-  is `794a8fdd8`.
+  is `794a8fdd8`, with docs `be38497b7`.
 - Build `build-sycl`, oneDNN 2026.1, `GGML_SYCL_F16=ON`, `GGML_SYCL_DNNL=on`;
-  the measured binary reports build stamp `fd2adb6e9 (12789)` (working tree
-  over `fd2adb6e9` including `794a8fdd8`, not rebuilt after the commit).
+  the benchmark binary reports build stamp `be38497b7 (12791)` (source commit
+  `794a8fdd8`, docs head `be38497b7`).
 
 ## The 350 GFLOPS audit
 
@@ -911,11 +911,13 @@ embedding and output volumes are small.
 
 K-split is now rejected; the remaining double-digit structural candidates are
 device-side MMID/MMQ-with-ids prefill (XL) and cross-queue overlap (blocked by
-the driver). The README head table at `722a43d4c` (measured before the
+the driver). The previous README head table at `722a43d4c` (before the
 `4969c2a5a` K-slice default and `794a8fdd8`; the K-slice pair adds +1.2-1.3%
-at pp512/pp1024) is 43.0 t/s at pp1024 (42.4 at `49549bdd2`); the `-r 1`
-reference after `794a8fdd8` is pp512/pp1024 `39.48`/`49.78` t/s `-fa off` and
-pp1024 `41.99` t/s `-fa on`. The post-head compact/caching folds are worth
+at pp512/pp1024) was 43.0 t/s at pp1024 (42.4 at `49549bdd2`); the current
+README table at `794a8fdd8` (`-r 3`) is `-fa off` pp512/1024/2048/`-ub 2048`
+`39.1`/`49.5`/`45.9`/`48.0` and `-fa on` `34.6`/`42.5`/`37.3`/`40.7` t/s.
+The `-r 1` reference after `794a8fdd8` is pp512/pp1024 `39.48`/`49.78` t/s
+`-fa off` and pp1024 `41.99` t/s `-fa on`. The post-head compact/caching folds are worth
 roughly 1-4% in same-session pairs (individual kept pairs: gate cache +2.1%,
 scale fold +1.0%, epilogue +0.65%; not additive). The 3 TFLOPS peak is not
 reachable without XMX or a better GEMM kernel.
@@ -928,10 +930,12 @@ reachable without XMX or a better GEMM kernel.
   earlier `-r 3` run at that code gave `41.41 +/- 0.31` t/s. Commits through
   `f339f9823` did not change the default path (`7a2fed4f3` gave one pp1024 at
   40.58 t/s). The K-slice is now default with F32/F16 src1
-  (`GGML_SYCL_GATEUP_KSLICE=0` disables it); the README head table has not
-  been refreshed after `4969c2a5a` or `794a8fdd8`, and the K-slice pair adds
-  +1.2-1.3% at pp512/pp1024. The `794a8fdd8` `-r 1` reference is pp512/pp1024
-  `39.48`/`49.78` t/s `-fa off` and pp1024 `41.99` t/s `-fa on`.
+  (`GGML_SYCL_GATEUP_KSLICE=0` disables it); the README head table is
+  refreshed at `794a8fdd8` (`-r 3`, `-fa off` pp512/1024/2048/`-ub 2048`
+  `39.1`/`49.5`/`45.9`/`48.0`, `-fa on` `34.6`/`42.5`/`37.3`/`40.7` t/s), and
+  the K-slice pair adds +1.2-1.3% at pp512/pp1024. The `794a8fdd8` `-r 1`
+  reference is pp512/pp1024 `39.48`/`49.78` t/s `-fa off` and pp1024 `41.99`
+  t/s `-fa on`.
 - The post-head trial pass after `881f5e3eb` (gate_up F16 activation cache,
   compact SITU/epilogue, scale MUL fold) is committed as `722a43d4c`. Its
   same-session pair results are in the Audit trial pass section; the full

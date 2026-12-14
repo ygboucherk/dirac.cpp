@@ -4,9 +4,9 @@
 
 Full model (`Inkling-2-Mini-UD-IQ1_S.gguf`, 7.22 GiB, 26.07 B), one
 whole-layer ring (dense + experts), depth 2 (3 slots, 1221.70 MiB
-`SYCL0_shared`), measured at code `722a43d4c` (docs head at measurement
-`268bac6bc`; the binary build stamp reports `881f5e3eb`) with the per-head flash-attention patch
-and the 8-row llama-bench output cap, direct fill:
+`SYCL0_shared`), measured at code `794a8fdd8` (docs head `be38497b7`; the
+binary build stamp reports `be38497b7`) with the per-head flash-attention
+patch and the 8-row llama-bench output cap, direct fill:
 
 ```sh
 source /opt/intel/oneapi/setvars.sh
@@ -18,14 +18,13 @@ The default route is the fused down plus the library/K-slice gate_up. The host
 gate_up MMID uses the K-slice slab path by default when the width and type gates
 pass (`GGML_SYCL_GATEUP_KSLICE=0` disables it; unset or `=1` enables it); it
 supports F32 and F16 src1, so it engages with the F16 activation cache. The
-tables below predate the K-slice default (`4969c2a5a`) and the attention/glue
-pass (`794a8fdd8`) and are measured at code `722a43d4c`: they include the
-post-head gate_up F16 activation cache and compact MMID output folds for the
-SITU and MoE epilogue consumers (`722a43d4c`, after `881f5e3eb`), which skip
-the 72 MiB scatter copies and the gate_up per-expert scale MUL where present.
-Same-session `-r 1` results after `794a8fdd8` are pp512/pp1024 `39.48`/
-`49.78` t/s with `-fa off` and pp1024 `41.99` t/s with `-fa on`; the tables
-are still the `722a43d4c` `-r 3` reference. Rejected experiments
+tables below are measured at code `794a8fdd8` (`-r 3`) and include the
+K-slice default (`4969c2a5a`), the attention/glue pass (`794a8fdd8`: wide-row
+shared-memory softmax, fused `ADD + SOFT_MAX -> KQV` F16, tiled Inkling glue,
+oneDNN exec caching), the post-head gate_up F16 activation cache, and the
+compact MMID output folds for the SITU and MoE epilogue consumers (`722a43d4c`,
+after `881f5e3eb`), which skip the 72 MiB scatter copies and the gate_up
+per-expert scale MUL where present. Rejected experiments
 (64x64/128x64/64-row tiles, K-split partial-buffer tile, float B pack, partial
 half2, direct row-map dst writes, batched oneDNN, 128x64/256 fused tile,
 128x64 f32 down tile) are recorded in
@@ -36,43 +35,45 @@ Flash attention off (`-fa off`):
 | test | t/s | non-reclaimable | total memory |
 |---|---:|---:|---:|
 | pp128 | 16.5 | 1333 MiB | 8726 MiB |
-| pp256 | 27.3 | 1382 MiB | 8775 MiB |
-| pp512 | 38.1 | 1568 MiB | 8961 MiB |
-| pp1024 | 43.0 | 2062 MiB | 9455 MiB |
-| pp2048 | 35.5 | 2598 MiB | 9991 MiB |
-| pp2048 -ub 2048 | 32.0 | 3586 MiB | 10979 MiB |
+| pp256 | 27.4 | 1382 MiB | 8775 MiB |
+| pp512 | 39.1 | 1568 MiB | 8961 MiB |
+| pp1024 | 49.5 | 2062 MiB | 9455 MiB |
+| pp2048 | 45.9 | 2598 MiB | 9991 MiB |
+| pp2048 -ub 2048 | 48.0 | 3586 MiB | 10979 MiB |
 
 Flash attention on (`-fa on`):
 
 | test | t/s | non-reclaimable | total memory |
 |---|---:|---:|---:|
 | pp128 | 15.8 | 1328 MiB | 8721 MiB |
-| pp256 | 25.1 | 1374 MiB | 8767 MiB |
-| pp512 | 34.1 | 1534 MiB | 8927 MiB |
-| pp1024 | 37.7 | 1925 MiB | 9318 MiB |
-| pp2048 | 32.2 | 2331 MiB | 9724 MiB |
-| pp2048 -ub 2048 | 32.9 | 3052 MiB | 10445 MiB |
+| pp256 | 25.3 | 1374 MiB | 8767 MiB |
+| pp512 | 34.6 | 1534 MiB | 8927 MiB |
+| pp1024 | 42.5 | 1925 MiB | 9318 MiB |
+| pp2048 | 37.3 | 2331 MiB | 9724 MiB |
+| pp2048 -ub 2048 | 40.7 | 3052 MiB | 10445 MiB |
 
-The post-head compact/caching pass (`722a43d4c`) raises pp512-1024 to
-38.1/43.0 t/s against 37.4/42.4 at `49549bdd2` and 34.5/38.4 at `730ce1c9a`.
-The `-fa off` pp2048 row is 35.5 t/s (36.5 at `49549bdd2`, 36.2 in the
-`93865cad3` table); the `-fa on` pp2048 row is 32.2 (31.5 at `49549bdd2`,
-29.1 at `93865cad3`); and the `-fa off` pp2048 `-ub 2048` row is 32.0 (32.7
-at `49549bdd2`, 36.3 at `93865cad3`). The remaining spread is consistent with
-the session thermal/power state, not a footprint change: the iGPU starts near
-1.2 GHz / 12-13 W and settles around 1.0 GHz / 8 W once the package reaches
-PL1. A first run is a boost sample, a `-r 3` run mixes boost and sustained,
-and the longer pp2048 rows are the most sustained.
+The attention/glue pass (`794a8fdd8`) raises `-fa off` pp512-1024 to
+39.1/49.5 t/s (and pp2048/`-ub 2048` to 45.9/48.0); the earlier post-head
+compact/caching pass (`722a43d4c`) was 38.1/43.0 against 37.4/42.4 at
+`49549bdd2` and 34.5/38.4 at `730ce1c9a`. The `-fa off` pp2048 row is 45.9
+t/s (35.5 at `722a43d4c`, 36.5 at `49549bdd2`, 36.2 in the `93865cad3`
+table); the `-fa on` pp2048 row is 37.3 (32.2 at `722a43d4c`, 31.5 at
+`49549bdd2`, 29.1 at `93865cad3`); and the `-fa off` pp2048 `-ub 2048` row is
+48.0 (32.0 at `722a43d4c`, 32.7 at `49549bdd2`, 36.3 at `93865cad3`). The
+remaining spread is consistent with the session thermal/power state, not a
+footprint change: the iGPU starts near 1.2 GHz / 12-13 W and settles around
+1.0 GHz / 8 W once the package reaches PL1. A first run is a boost sample, a
+`-r 3` run mixes boost and sustained, and the longer pp2048 rows are the most
+sustained.
 
 `-fa auto` is the default and now enables FA for this model. The model folds
 its relative-position bias into a per-head F16 mask, which the SYCL TILE and
 VEC kernels now support. FA drops the materialized score matrix, so it saves
 memory, but on this iGPU the single-sequence prefill is slower than the oneDNN
-GEMM attention: -4% at pp128, -8% at pp256, -10% at pp512, -12% at pp1024,
--9% at pp2048, and +3% (faster) at pp2048 `-ub 2048`. Use `-fa off` for
-prefill speed and `-fa on` when memory is tight. The FA percentages compare
-on/off within this session; the `93865cad3` row comparison above is a
-different session.
+GEMM attention: -5% at pp128, -8% at pp256, -12% at pp512, -14% at pp1024,
+-19% at pp2048, and -15% at pp2048 `-ub 2048`. Use `-fa off` for prefill speed
+and `-fa on` when memory is tight. The FA percentages compare on/off within
+this session; the `93865cad3` row comparison above is a different session.
 
 Measured on a Debian 13 laptop with an Intel Core i5-1235U (Iris Xe, 80 EU) and
 8 GB of DDR4, with `platform_profile=performance` (`powerprofilesctl get` =
@@ -81,17 +82,17 @@ Output reserve section in `docs/development/inkling2-streaming.md` for what
 the cap changes.
 
 The `pp2048 -ub 2048` row processes the prompt as one ubatch instead of two; it
-fits only with the output cap. On this build it is slower than the default
-with FA off (32.0 vs 35.5 t/s) and slightly faster with FA on (32.9 vs 32.2
-t/s); the larger compute buffer makes it the most memory-sensitive row.
+fits only with the output cap. On this build it is faster than the default
+with both FA off (48.0 vs 45.9 t/s) and FA on (40.7 vs 37.3 t/s); the larger
+compute buffer makes it the most memory-sensitive row.
 
 The ring is 1221.70 MiB in every run; the total grows with the compute
 buffers. Non-reclaimable is the ring plus the pinned host and device compute and
 context buffers, excluding the mmap model (`CPU_Mapped`). The host has 7.5 GiB
 of RAM, so the model stays mmap-backed and the runs remain sensitive to memory
-pressure. Repeat runs spread by about +/-0.35 t/s or less; pp128 FA off and
-pp256 are the noisiest (up to +/-0.3 in this set).
-Across sessions the same pp512 FA off test has ranged 31.4-38.1 t/s, so
+pressure. Repeat runs spread by up to about +/-0.6 t/s in this set; pp1024
+and pp2048 FA off are the noisiest.
+Across sessions the same pp512 FA off test has ranged 31.4-39.1 t/s, so
 compare configurations back to back. The first rep of a run is a boost sample;
 airflow/fan and the package power limit set the sustained clock, so prefer
 `-r 3` and compare at the same thermal state.
@@ -123,14 +124,18 @@ by default because it moves the PPL to 5.9432 against 5.8986 for f32.
 
 The glue kernels (relbias, mix, ctrl_tail, short conv), the expert pack, the
 MMID row copies, the softmax, the elementwise add/mul, the L2 clip, the
-concat and the unary-mul gate are vectorized. In one earlier session/build
-the opt-in gate_up `FG_SIMT` route was ahead of the library at pp512
-(34.7 vs 34.2) and the grouped pp256 was 28.3; the head table above is the
-default route (down fused, gate_up on the library).
+concat and the unary-mul gate are vectorized. `794a8fdd8` adds tiled
+RELBIAS/CONV, fused conv state with a halo in-place alias path, MIX state
+buckets and warp reductions, SITU 2D indexing, a shared-memory compact MoE
+epilogue cache, and oneDNN exec caching. In one earlier session/build the
+opt-in gate_up `FG_SIMT` route was ahead of the library at pp512 (34.7 vs
+34.2) and the grouped pp256 was 28.3; the head table above is the default
+route (down fused, library/K-slice gate_up).
 The softmax float4 passes `test-backend-ops -o SOFT_MAX` (214/214) with the
 per-token sink fix; the CPU one-element sink branch was fixed so the backend
-test passes too. The `ADD + SOFT_MAX` attention-bias and `MUL + L2_CLIP`
-chains are folded.
+test passes too. Wide rows now use shared-memory softmax values and the
+`ADD + SOFT_MAX` result is written as F16 for the batched KQV matmul. The
+attention-bias fold and `MUL + L2_CLIP` are also in.
 
 Measured at `ba8a6f5b3` plus the opt-in gate_up SIMT changes, `-r 3 -fa off,on`, same host
 and ring as the head table above:
@@ -167,7 +172,7 @@ pp512 33.80 vs 34.07, pp1024 37.06 vs 37.05). With the post-head gate_up F16
 activation cache (`722a43d4c`) it measured slower (42.41 vs 43.14 t/s), so it
 stays opt-in and off by default. The `-r 3` rows here are from an older session
 and lower than the current head table at pp1024 and pp2048 (35.66/31.03
-against 43.0/35.5); the session is slower, and an earlier full-table session
+against 49.5/45.9); the session is slower, and an earlier full-table session
 measured the default path at 36.32/30.85, also below the head table. The down
 projection is the default fused route now: the head table above includes it,
 it removes 65 GB of F16 temp, and it is neutral in time. The grouped variant
