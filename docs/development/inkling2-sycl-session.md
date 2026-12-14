@@ -30,8 +30,10 @@ F32/F16 src1 and records the 128x64/256 fused-tile trial below.
   `c3de699e2`, `730ce1c9a`, `e11ae151d`, `4437e788a`; later `7a2fed4f3`,
   `3194e287a`, `f339f9823`, and docs `39f3577ba`, `06110a15f`, `78e62bb20`;
   the audit follow-up and its docs are `49549bdd2`; the post-head trial pass
-  and its docs are `722a43d4c`; the gate_up cache-locality pass is `4969c2a5a`.
-- Build `build-sycl`, oneDNN 2026.1, `GGML_SYCL_F16=ON`, `GGML_SYCL_DNNL=on`.
+  and its docs are `722a43d4c`; the gate_up cache-locality pass is `4969c2a5a`,
+  with docs follow-up `d88491746`.
+- Build `build-sycl`, oneDNN 2026.1, `GGML_SYCL_F16=ON`, `GGML_SYCL_DNNL=on`;
+  after the `4969c2a5a` reconfigure the build stamp reports `4969c2a5a (12787)`.
 
 ## The 350 GFLOPS audit
 
@@ -778,8 +780,9 @@ reliable A/B evidence.
 ## Gate_up cache-locality pass (2026-12-14)
 
 The gate_up temp is 10.1 MiB per expert, 21x the 480 KiB L2 and about 85% of
-the shared 12 MiB L3. Two cache-locality changes were tried on `-r 1 -fa off`,
-pp1024 alternating pairs unless noted.
+the shared 12 MiB L3. Two cache-locality changes were tried on `-r 1 -fa off`;
+the K-slice rows are alternating pairs at both pp512 and pp1024, while the N64
+pp512 row is single runs and pp1024 is pairs.
 
 Kept:
 
@@ -788,7 +791,8 @@ Kept:
   IQ1_S `7.65e-7`, IQ2_XXS `7.35e-7`, IQ2_XS `7.39e-7`, IQ2_S `7.24e-7`;
   the width/type gates and 4+5 split are unchanged. Pair averages: pp512
   `38.01` vs `37.52` t/s (`+1.3%`) and pp1024 `42.78` vs `42.27` t/s
-  (`+1.2%`). It is now default; `GGML_SYCL_GATEUP_KSLICE=0` disables it.
+  (`+1.2%`). It is now default; unset or `GGML_SYCL_GATEUP_KSLICE=1` enables
+  it, and `GGML_SYCL_GATEUP_KSLICE=0` disables it.
 
 Tried and left out:
 
@@ -798,6 +802,26 @@ Tried and left out:
   pairs averaged `42.53` vs `42.13` t/s. It keeps the half2 accumulator
   accuracy cost, and the K-slice win is similar or better without that cost,
   so the experiment was reverted.
+
+## Code audit follow-ups (2026-12-14, no new measurements)
+
+A read-only audit of the prefill path noted these unmeasured candidates:
+
+- SIMT down tile re-decodes A per 32-column N tile (2x at pp1024, 4x at
+  pp2048) and uses the scalar f32 inner loop.
+- RELBIAS launches one work item per (kv, token, head) and repeats the
+  16-float dot with no tiling.
+- CONV uses scalar strided history loads, a separate state-copy kernel, and
+  a full memcpy fallback when `conv_direct` is false and `dst != res`.
+- SITU Q8_0 compact kernel does a runtime 64-bit division per block and a
+  32-element transcendental body per work item.
+- Manual attention uses F32 score matrices and per-head oneDNN calls; FA is
+  slower despite lower traffic.
+- `DnnlGemmWrapper::gemm` rebuilds memory wrappers, scratchpad allocation,
+  and an argument map on every call even on a primitive-cache hit.
+
+These are code-level observations, not benchmarked results; the audit's
+ease and FLOP-gain estimates were estimates, not measurements.
 
 ## Remaining work
 

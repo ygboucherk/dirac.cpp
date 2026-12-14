@@ -276,8 +276,9 @@ derails the loop model's recurrent state (PPL 6562). The down epilogue reads
 the compact expert-major output through the routed row map, so the finish
 scatter copy is gone. The gate_up stays on oneDNN; `GGML_SYCL_FG_SIMT=1`
 makes it opt-in with half2. The gate_up K-slice slab path is default with F32
-or F16 src1 (`GGML_SYCL_GATEUP_KSLICE=0` disables it), so it engages with the
-post-head F16 activation cache below. The post-head audit pass also converts
+or F16 src1 (unset or `GGML_SYCL_GATEUP_KSLICE=1` enables it,
+`GGML_SYCL_GATEUP_KSLICE=0` disables it), so it engages with the post-head F16
+activation cache below. The post-head audit pass also converts
 the F32 gate_up activation to F16 once per split (4.5 MiB / 4.7 MB for 1024
 tokens) and gathers F16 rows per expert.
 
@@ -311,7 +312,8 @@ original dst layout is removed. Details and pair measurements are in
 ### Gate_up K-slice
 
 The host gate_up MMID dequantizes the weight in K slices instead of one full
-F16 temp; this is default (`GGML_SYCL_GATEUP_KSLICE=0` disables it). It applies
+F16 temp; this is default (unset or `GGML_SYCL_GATEUP_KSLICE=1` enables it,
+`GGML_SYCL_GATEUP_KSLICE=0` disables it). It applies
 to `MUL_MAT_ID` with F32 or F16 src1, non-reordered weights, and the gate_up
 types IQ1_S, IQ2_XXS, IQ2_XS and IQ2_S when K is a multiple of 3 superblocks
 (768 values) and the routed width is above 16. For the 9-superblock K=2304

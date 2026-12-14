@@ -16,8 +16,9 @@ build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
 
 The default route is the fused down plus the library/K-slice gate_up. The host
 gate_up MMID uses the K-slice slab path by default when the width and type gates
-pass (`GGML_SYCL_GATEUP_KSLICE=0` disables it); it supports F32 and F16 src1,
-so it engages with the F16 activation cache. The tables below predate that
+pass (`GGML_SYCL_GATEUP_KSLICE=0` disables it; unset or `=1` enables it); it
+supports F32 and F16 src1, so it engages with the F16 activation cache. The
+tables below predate that
 change and are measured at code `722a43d4c`: they include the post-head gate_up
 F16 activation cache and compact MMID output folds for the SITU and MoE
 epilogue consumers (`722a43d4c`, after `881f5e3eb`), which skip the 72 MiB

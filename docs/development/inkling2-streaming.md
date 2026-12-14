@@ -139,7 +139,7 @@ GGML_SYCL_FG_SIMT=1          SIMT per-matmul fused GEMM for the gate_up (the dow
 GGML_SYCL_FG_SIMT_Q8=1       fused Q8_0-src1 matmuls outside the MoE down (the down is default)
 GGML_SYCL_FG_SIMT_CHECK=1    compare the fused down with the eager path
 GGML_SYCL_FG_HALF_DECODE=1   half2 A decode in the fused tile (off by default, accuracy cost)
-GGML_SYCL_GATEUP_KSLICE=0    disable the default K-sliced gate_up dequant for F32/F16-src1 MMID
+GGML_SYCL_GATEUP_KSLICE=0    disable the default K-sliced gate_up dequant for F32/F16-src1 MMID (unset/1 enables)
 GGML_SYCL_GATEUP_KSLICE_CHECK=1  compare the K-sliced gate_up with the full path
 -fa on                       force flash attention (row lists are gathered)
 ```
@@ -148,8 +148,9 @@ GGML_SYCL_GATEUP_KSLICE_CHECK=1  compare the K-sliced gate_up with the full path
 With the mmap fill, the source layer is also read ahead before the copy, which
 pulls it into page cache without changing the pinned ring. The direct fill does
 not read ahead, because its whole point is to stay out of the page cache.
-The gate_up K-slice is enabled by default (`GGML_SYCL_GATEUP_KSLICE=0`
-disables it): for K=2304 it uses the 4+5 superblock split (K=1024 + 1280),
+The gate_up K-slice is enabled by default (unset or `GGML_SYCL_GATEUP_KSLICE=1`
+enables it, `GGML_SYCL_GATEUP_KSLICE=0` disables it): for K=2304 it uses the
+4+5 superblock split (K=1024 + 1280),
 otherwise 3-superblock slabs, accumulated with oneDNN sum post-ops. The gate
 requires `src1_ncols > 16`, `ne10 >= 3*QK_K` and
 `ne10 % (3*QK_K) == 0`, on the gate_up types IQ1_S, IQ2_XXS, IQ2_XS and IQ2_S,
