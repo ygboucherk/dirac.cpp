@@ -252,14 +252,16 @@ pass is fill-bound. On build `0ef509447` the two are within noise (35.7 vs
 35.7 t/s), so the +3% does not reproduce. The short completion test still
 produced coherent text.
 
-These are pre-FA numbers. The README head table at `49549bdd2` gives
-`-fa off` pp512/1024/2048/`-ub 2048` 37.4/42.4/36.5/32.7 and `-fa on`
-33.3/36.5/31.5/32.7 t/s. The earlier `e9d60ee9f` table was 36.0/40.7/33.8/
-30.8 off and 32.4/35.8/30.7/30.9 on. The `+3%` for `-ub 2048` does not
-reproduce; the longer row is the most sensitive to the GPU boost/PL1 state
-(near 1.2 GHz / 12-13 W at the start, ~1.0 GHz / 8 W sustained). An earlier
-`-r 3` run at `49549bdd2` gave 41.41 +/- 0.31 t/s at pp1024; the gate_up
-K-slice stays opt-in (and is bypassed by the post-head gate F16 cache).
+These are pre-FA numbers. The README head table at `722a43d4c` gives
+`-fa off` pp512/1024/2048/`-ub 2048` 38.1/43.0/35.5/32.0 and `-fa on`
+34.1/37.7/32.2/32.9 t/s. The previous `49549bdd2` table was
+37.4/42.4/36.5/32.7 off and 33.3/36.5/31.5/32.7 on; the earlier `e9d60ee9f`
+table was 36.0/40.7/33.8/30.8 off and 32.4/35.8/30.7/30.9 on. The `+3%` for
+`-ub 2048` does not reproduce; the longer row is the most sensitive to the
+GPU boost/PL1 state (near 1.2 GHz / 12-13 W at the start, ~1.0 GHz / 8 W
+sustained). An earlier `-r 3` run at `49549bdd2` gave 41.41 +/- 0.31 t/s at
+pp1024; the gate_up K-slice stays opt-in (and is bypassed by the post-head
+gate F16 cache).
 
 ## Output reserve (`n_outputs_max`)
 

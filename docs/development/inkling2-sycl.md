@@ -160,8 +160,9 @@ the gate exists. The grouped route stays behind its env; the MoE down is the
 only default fused route.
 
 The table predates the default down route. On the current build the base column
-already contains the fused down; the README head is 42.4 t/s (40.7 at the
-earlier `e9d60ee9f` reference). An earlier same-session pair measured 40.33
+already contains the fused down; the README head is 43.0 t/s at `722a43d4c`
+(42.4 at `49549bdd2`; 40.7 at the earlier `e9d60ee9f` reference). An earlier
+same-session pair measured 40.33
 against 40.10 +- 0.21 for the eager down, so the time is neutral and the win
 is the 65 GB of traffic.
 
@@ -210,8 +211,8 @@ contiguous and src1 is either a contiguous vector or one scalar. The L2 clip
 reads the per-head scale during the norm, and the separate mul is folded into
 it. The concat dim1 copy is `float4`; the unary-mul gate is `float4`. The
 `ADD + SOFT_MAX` attention-bias and `MUL + L2_CLIP` chains are fused. The
-current pp reference is the README head table at `49549bdd2` (pp1024
-42.4 t/s; earlier `e9d60ee9f` reference 40.7 t/s).
+current pp reference is the README head table at `722a43d4c` (pp1024
+43.0 t/s; 42.4 at `49549bdd2`; earlier `e9d60ee9f` reference 40.7 t/s).
 
 The fusion audit: the GLU is fused through `ggml_situ_split_q8_0` when the
 down weight is Q2_0 or NVFP4; all 48 layer executions of this model use those

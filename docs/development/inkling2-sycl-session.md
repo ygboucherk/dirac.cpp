@@ -813,8 +813,9 @@ for the quantized types; the Inkling embedding and output volumes are small.
 
 K-split is now rejected; the remaining double-digit structural candidates are
 device-side MMID/MMQ-with-ids prefill (XL) and cross-queue overlap (blocked by
-the driver). The README head is 42.4 t/s at pp1024 (`49549bdd2`); the
-post-head compact/caching folds are worth roughly 1-4% in same-session pairs
+the driver). The README head is 43.0 t/s at pp1024 (`722a43d4c`; 42.4 at
+`49549bdd2`); the post-head compact/caching folds are worth roughly 1-4% in
+same-session pairs
 (individual kept pairs: gate cache +2.1%, scale fold +1.0%, epilogue +0.65%;
 not additive). The 3 TFLOPS peak is not reachable without XMX or a better GEMM
 kernel.
@@ -822,17 +823,19 @@ kernel.
 ## Caveats
 
 - `-r 1` numbers are noisy on the shared machine. The README head table at
-  `49549bdd2` is the `-r 3` reference (`-fa off` pp1024 `42.4 +/- 0.34`
-  t/s); an earlier `-r 3` run at the same code gave `41.41 +/- 0.31` t/s.
-  Commits through `f339f9823` did not change the default path (`7a2fed4f3`
-  gave one pp1024 at 40.58 t/s). The K-slice stays opt-in and is currently
-  bypassed by the post-head gate_up F16 cache.
+  `722a43d4c` is the `-r 3` reference (`-fa off` pp1024 `42.96 +/- 0.17`
+  t/s); the previous `49549bdd2` table gave `42.4 +/- 0.34` t/s, and an
+  earlier `-r 3` run at that code gave `41.41 +/- 0.31` t/s. Commits through
+  `f339f9823` did not change the default path (`7a2fed4f3` gave one pp1024 at
+  40.58 t/s). The K-slice stays opt-in and is currently bypassed by the
+  post-head gate_up F16 cache.
 - The post-head trial pass after `881f5e3eb` (gate_up F16 activation cache,
   compact SITU/epilogue, scale MUL fold) is committed as `722a43d4c`. Its
-  same-session pair results are in the Audit trial pass section; the cleaned
-  build measured `41.74 +/- 0.12` t/s at pp1024 (`-r 3 -fa off`) while the
-  host was drifting down.
-- Same pp512 FA off has ranged 31.4-37.4 t/s across sessions. The pp1024
+  same-session pair results are in the Audit trial pass section; the full
+  README head run measured `42.96 +/- 0.17` t/s at pp1024 (`-r 3 -fa off`)
+  and `38.08 +/- 0.17` t/s at pp512. An earlier cleaned-build run during host
+  drift measured `41.74 +/- 0.12` t/s at pp1024.
+- Same pp512 FA off has ranged 31.4-38.1 t/s across sessions. The pp1024
   numbers drift by 1-2 t/s between sessions.
 - The GPU starts near 1.2 GHz / 12-13 W and settles around 1.0 GHz / 8 W at
   the package PL1. The first rep is a boost sample, the longer pp2048 rows
