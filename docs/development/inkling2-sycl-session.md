@@ -293,6 +293,52 @@ GGML_SYCL_MMID_TIMING=1 build-sycl/bin/llama-bench -m ... -p 1024 -n 0 -ngl 99 -
 # oneDNN: ONEDNN_VERBOSE=1 with sycl::property::queue::enable_profiling() on the queue
 ```
 
+## MMID device routes at pp1024 (negative)
+
+The device-scheduled MMID is enabled by default (`GGML_SYCL_MMID_SCHED=1`) and is
+eligible for this shape (`src1->ne[2] != 1`), but it declines: the XMX route needs
+XMX, which TGL does not have, and the SIMT grouped fallback requires at most 16
+routed rows per expert on average (`FG_SIMT_GROUPED_MAX_AVG`). pp1024 has about 64
+(8192 routed rows over 128 experts).
+
+Forcing it (`GGML_SYCL_MMID_SIMT=1` plus a raised width gate) takes only the gate_up
+MMID: the down weights have `K = n_ff = 1152`, not a multiple of QK_K, so
+`ggml_sycl_fused_dequant_gemm_type_ok` declines them and the down stays on the host.
+pp1024 was 19.48 t/s against 35-37.5 with the host path, and the down's schedule
+wait doubled behind the slower grouped gate_up. Widening the grouped tile from BN=32
+to BN=64 with the same gate gave 20.33 t/s: the wider tile halves the A restaging,
+but the grouped SIMT tile at 64 rows is still about 1.8x behind the oneDNN F16 GEMM.
+Tuning the current tile cannot close that, so the host path stays.
+
+Same pass, two related negatives:
+
+- Ring depth: `LLAMA_STREAM_CACHE_DEPTH=3` (4 slots, 1628.94 MiB bank) is 81.4% GPU
+  busy against 81.8% at depth 2 (3 slots, 1221.70 MiB), so the ticket fill join is
+  not the idle.
+- Submission cost: with the first graph execution skipped (SYCL JIT), the host time
+  is 13 us per dequant call (12,066 calls, 0.16 s per pass), 460 us per `MUL_MAT`
+  (875 calls, 0.4 s), and 111 ms per MMID (the ids wait plus the launches). The node
+  dispatch outside the MMID is about 1 s per pass, so batching the dequant launches
+  would save about 0.16 s, not the 3 s a naive per-call estimate suggested. Without the JIT skip
+  the per-call numbers are 10-30x too high.
+
+The ~5 s that `GGML_SCHED_TIMING` reports above the per-op total is the first-pass
+SYCL JIT, not a per-split cost: with the first graph execution skipped, the split
+prologue is 0.0 ms, the per-node loop 7 ms, and the split total (11.2 s per pass)
+equals the node dispatch (MMID 10.5 s, 9.6 s of it the overlapped ids readback wait;
+`MUL_MAT` 0.45 s; the rest 0.2 s). The same applies to the `--no-warmup -r 1` pp1024
+numbers used earlier in this file and in the README: pp1024 is 39.57 t/s with a
+warmup against 33-37 without, so those tables carry the JIT. The build only
+AOT-compiles the joint_matrix combinations; the other kernels JIT on first use. A
+warmup pass or a full AOT build removes it.
+
+The CUDA backend has no such round trip: `ggml_cuda_mul_mat_id` takes an
+MMQ/MMVQ/MMF kernel with the ids as an argument (one launch for all experts, ids
+compacted on the device by `mmid.cu`), and the host-sort path is only the fallback
+that cannot be graph-captured. SYCL has the fused MMVQ for decode and the host path
+for prefill, but no MMQ-with-ids prefill path. Porting it means a grouped MMQ tile
+that consumes the device schedule; the grouped SIMT result above is the bar.
+
 SIMD: the hot GEMM uses packed fp16 (oneDNN `attr-fpmath:f16`), the glue
 uses `float4`/`half8` and 32-wide sub-groups, so the vector width is used.
 The 12% of the ~3 TFLOPS FP16 peak comes from occupancy and latency: one

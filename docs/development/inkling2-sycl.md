@@ -223,6 +223,14 @@ because the graph uses `scale_bias` (`SCALE`) instead of `CLAMP`, so the
 matcher reports no norm and the fused call gets `clamp = nullptr`. norm+add,
 norm+matmul, `get_rows` and the strided `cpy` are the other unfused chains.
 
+The MMID routes are the fused MMVQ for decode, the device-scheduled grouped GEMM
+while an expert holds about one tile, and the host path otherwise. At pp1024 the
+device route declines (no XMX, about 64 rows per expert against the 16-row SIMT
+gate), so the host path runs: ids readback, host counting sort, pack, one library
+GEMM per expert, scatter. The CUDA backend instead takes an MMQ/MMVQ kernel with the
+ids as an argument (one launch, ids compacted on the device); SYCL has no
+MMQ-with-ids prefill path.
+
 The audit deliberately leaves these scalar: the plain unary ops
 (sigmoid/log/clamp), `scale_f32`, `k_sum_rows_f32`, the conv state kernel
 (only `n_conv-1 = 3` tokens per conv), and the RELBIAS `col` broadcast
