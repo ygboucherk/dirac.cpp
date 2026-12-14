@@ -634,6 +634,56 @@ hints, and the RELBIAS head reuse.
   K-slice dequant and the IQ3 attention types. The analogous swap applies to
   q4_0/q4_1. This is an open code change, not yet benchmarked.
 
+### Fourth pass, keep/revert results (2026-12-14)
+
+Baseline `-r 3 -fa off` pp1024 at `78e62bb20` was `40.00 +/- 0.40` t/s.
+Screening below uses `-r 1` unless marked; the `-r 1` spread is about 1-2%.
+
+Kept:
+
+- IQ/q4 dequant coalescing mapping applied to the full and K-slice helpers,
+  the IQ3 attention types and mxfp4 (`dequantize.hpp`). The K-slice check and
+  the 380-token completion agree with the pre-change path.
+- oneDNN matmul PD/primitive cache in the backend context, keyed by shape,
+  strides, types, accumulate and engine (cap 256 entries).
+- Q8_0 B pack: one work item per 32-value block instead of four 8-value items,
+  so each 34-byte block is loaded once per row.
+- K-slice width gate (`src1_ncols > 16`) and `ne10 >= 3*QK_K` guard. With
+  K-slice enabled, the 9-block K=2304 gate_up uses a 4+5 superblock split
+  (K=1024 + K=1280, two GEMMs) instead of 3 x 768. Check RMS relative errors
+  are `7.56e-7`, `7.50e-7`, `7.21e-7`, `7.18e-7` for IQ1_S, IQ2_XXS, IQ2_XS,
+  IQ2_S; a 380-token greedy completion matches the default path.
+- Per-expert `src1` gather: the per-expert MMID path gathers each expert's
+  rows into one small buffer (at most the largest expert count) instead of
+  staging the whole 72 MiB gate_up / 9.6 MiB down `src1` buffer. Grouped and
+  debug check paths still stage the full buffer via `stage_src1_all()`.
+- Latent quantized `src1` offset/allocation fix in `ggml_sycl_op_mul_mat`,
+  using `ggml_row_size(src1->type, ne10)` per row instead of
+  `ne10 * ggml_type_size(src1->type)`.
+
+Kept result: `-r 3 -fa off` pp1024 `41.41 +/- 0.31` t/s, +3.5% over the
+40.00 baseline. K-slice 4+5 with `GGML_SYCL_GATEUP_KSLICE=1` measured
+`41.72` against `40.69` for the old 3 x 768 split (`-r 1`); a later `-r 1`
+with the final build gave `40.79`, inside the single-run spread, so the
+K-slice stays opt-in.
+
+Tried and reverted:
+
+- 64x64 fused tile with 256 threads: `39.38` against `41.44` (`-r 1`) for
+  the 128x32 tile; the doubled B staging and thread split lose more than the
+  halved weight decode saves.
+- Partial half2 accumulation in the f32 down tile (widen every 4 K):
+  `40.89` against `40.78` (`-r 1`); neutral, so removed rather than carrying
+  the accuracy risk.
+- Direct row-map dst writes from the fused tile: `40.94` with direct writes
+  against `41.80` through `dst_contiguous` (`-r 1`); the per-element map
+  load/modulo and scattered token-row stores cost more than the copied
+  traffic saves.
+
+Not attempted from the table: MMQ-with-ids (XL), dense wide-N/oneDNN tuning
+(L), attention/glue fusion (M-L), gate_up F16 activation cache (M), B-only
+prefetch/double buffer, fill pacing/cache hints.
+
 ## Remaining work
 
 | item | potential | effort |
@@ -641,15 +691,15 @@ hints, and the RELBIAS head reuse.
 | K-split the per-matmul tile (36 work-groups at N=64, ~45% occupancy) | +5-10% | M-L |
 | Out-of-order queue / second stream (blocked: the driver serializes submissions, probe 1.00x) | 0 | - |
 | Down MMID + weighted sum: fold the expert-major output into `mmid_host_run::finish` (3.6 GB write + 3.6 GB read, ~7 GB/pass) | +2% | M |
-| Write dst through the row map (drop the 72 MiB contiguous staging buffers, ~7 GB/pass on the down) | +2-4% | M |
-| Gate_up per-expert activation gather (drop the 72 MiB 8x `src1` staging) | +2-4% | M |
-| 64x64 fused tile with 256 threads (halves weight decode for N <= 64, 9 KiB SLM) | +? | M |
-| Partial half2 accumulation (widen every 4 or 8 K) for the fused tile | +? | M |
+| Write dst through the row map | rejected: 40.94 vs 41.80 off (slower) | - |
+| Gate_up per-expert src1 gather (small buffer instead of 72 MiB staging) | done; buffer residency win, clock neutral | - |
+| 64x64 fused tile with 256 threads | rejected: 39.38 vs 41.44 off (slower) | - |
+| Partial half2 accumulation (widen every 4 or 8 K) for the fused tile | rejected: neutral (40.89 vs 40.78), accuracy risk | - |
 | Cache hints / fill pacing (`annotated_ptr`, `large_data`, fill threads) | +? | S-M |
-| K-slice width gate (skip decode and N <= 16/32 prefill) | avoids regression | S |
-| K-slice 4+5 superblock split (two GEMMs instead of three) | +? | S-M |
-| Fix quantized src1 row offset in `ggml_sycl_op_mul_mat` (latent outside Inkling) | correctness | S |
-| Q8_0 B pack: one work item per 32-value block (load block once) | +? | S |
+| K-slice width gate (skip decode and N <= 16/32 prefill) | done | - |
+| K-slice 4+5 superblock split (two GEMMs instead of three) | done; 41.72 vs 40.69 for 3-slice (`-r 1`) | - |
+| Fix quantized src1 row offset in `ggml_sycl_op_mul_mat` (latent outside Inkling) | done (correctness) | - |
+| Q8_0 B pack: one work item per 32-value block (load block once) | done | - |
 | Gate_up F16 activation cache (4.7 MiB for 1024 tokens) | +? | M |
 | Gate/up pack dedup (8x) or the down GLU into the B pack | +1-2% | M |
 | Dense wide-N tile / oneDNN tuning | +2-4% | L |
@@ -657,7 +707,7 @@ hints, and the RELBIAS head reuse.
 | `get_rows`, strided `cpy`, `set_rows` | +1-2% | M |
 | B-only prefetch / double buffer | +1-3% | M |
 | N bucketing | first-run only | S |
-| oneDNN PD/primitive cache (K-slice creates 3 PDs per expert, 18432 calls/pass) | steady-state, <1% for default | S |
+| oneDNN PD/primitive cache | done | - |
 | Make the gate_up N dispatch the default (still needs both envs) | +1% at pp512 | S |
 
 The audit leaves these scalar on purpose: the plain unary ops

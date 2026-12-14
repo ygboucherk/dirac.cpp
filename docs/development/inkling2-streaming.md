@@ -139,7 +139,7 @@ GGML_SYCL_FG_SIMT=1          SIMT per-matmul fused GEMM for the gate_up (the dow
 GGML_SYCL_FG_SIMT_Q8=1       fused Q8_0-src1 matmuls outside the MoE down (the down is default)
 GGML_SYCL_FG_SIMT_CHECK=1    compare the fused down with the eager path
 GGML_SYCL_FG_HALF_DECODE=1   half2 A decode in the fused tile (off by default, accuracy cost)
-GGML_SYCL_GATEUP_KSLICE=1    opt-in K-sliced gate_up dequant (3 x 768 slab, see inkling2-sycl.md)
+GGML_SYCL_GATEUP_KSLICE=1    opt-in K-sliced gate_up dequant (4+5 superblock split, see inkling2-sycl.md)
 GGML_SYCL_GATEUP_KSLICE_CHECK=1  compare the K-sliced gate_up with the full path
 -fa on                       force flash attention (row lists are gathered)
 ```

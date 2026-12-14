@@ -3406,18 +3406,36 @@ inline void ggml_sycl_op_mul_mat_sycl(
             ggml_sycl_gateup_kslice_enabled() && dst->op == GGML_OP_MUL_MAT_ID &&
             src1->type == GGML_TYPE_F32 && !src0_reordered &&
             ggml_sycl_dequantize_row_k_slice_supported(src0->type) &&
-            ne10 % (3 * QK_K) == 0) {
-            constexpr int64_t slice_blocks = 3;
-            const int64_t k_slice = slice_blocks * QK_K;
-            const int64_t n_slices = ne10 / k_slice;
-            ggml_sycl_pool_alloc<sycl::half> src0_slab(ctx.pool(), (size_t) row_diff * k_slice);
+            ne10 >= 3 * QK_K && ne10 % (3 * QK_K) == 0 && src1_ncols > 16) {
+            const bool split_45 = ne10 == 9 * QK_K;
+            const int64_t max_slice_blocks = split_45 ? 5 : 3;
+            ggml_sycl_pool_alloc<sycl::half> src0_slab(ctx.pool(), (size_t) row_diff * max_slice_blocks * QK_K);
             sycl::half * slab = src0_slab.get();
-            for (int64_t s = 0; s < n_slices; ++s) {
-                const bool ok = ggml_sycl_dequantize_row_k_slice(src0->type, src0_dd_i, slab, ne10, row_diff,
-                    s * slice_blocks, slice_blocks, stream);
-                GGML_ASSERT(ok);
-                DnnlGemmWrapper::row_gemm_kslice(ctx, row_diff, src1_ncols, ne10, (int) k_slice,
-                    slab, src1_ptr + s * k_slice, dst_dd_i, stream, s != 0);
+            if (split_45) {
+                const int64_t slice_blocks[2] = { 4, 5 };
+                int64_t block_start = 0;
+                int64_t k_offset = 0;
+                for (int s = 0; s < 2; ++s) {
+                    const int64_t k_slice = slice_blocks[s] * QK_K;
+                    const bool ok = ggml_sycl_dequantize_row_k_slice(src0->type, src0_dd_i, slab, ne10, row_diff,
+                        block_start, slice_blocks[s], stream);
+                    GGML_ASSERT(ok);
+                    DnnlGemmWrapper::row_gemm_kslice(ctx, row_diff, src1_ncols, ne10, (int) k_slice,
+                        slab, src1_ptr + k_offset, dst_dd_i, stream, s != 0);
+                    block_start += slice_blocks[s];
+                    k_offset += k_slice;
+                }
+            } else {
+                constexpr int64_t slice_blocks = 3;
+                const int64_t k_slice = slice_blocks * QK_K;
+                const int64_t n_slices = ne10 / k_slice;
+                for (int64_t s = 0; s < n_slices; ++s) {
+                    const bool ok = ggml_sycl_dequantize_row_k_slice(src0->type, src0_dd_i, slab, ne10, row_diff,
+                        s * slice_blocks, slice_blocks, stream);
+                    GGML_ASSERT(ok);
+                    DnnlGemmWrapper::row_gemm_kslice(ctx, row_diff, src1_ncols, ne10, (int) k_slice,
+                        slab, src1_ptr + s * k_slice, dst_dd_i, stream, s != 0);
+                }
             }
             if (getenv("GGML_SYCL_GATEUP_KSLICE_CHECK") != nullptr) {
                 static bool checked[GGML_TYPE_COUNT] = {};
@@ -3814,6 +3832,7 @@ static void ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx, const ggml_ten
 
     const size_t src0_ts = ggml_type_size(src0->type);
     const size_t src0_bs = ggml_blck_size(src0->type);
+    const size_t src1_row_bytes = ggml_row_size(src1->type, ne10);
     const size_t q8_1_ts = sizeof(block_q8_1);
     const size_t q8_1_bs = QK8_1;
 
@@ -3908,7 +3927,8 @@ static void ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx, const ggml_ten
         if (src1_on_device && src1_is_contiguous) {
             dev[i].src1_ddf = (float *) src1->data;
         } else {
-            dev[i].src1_ddf = dev[i].src1_ddf_alloc.alloc(ctx.pool(i), ggml_nelements(src1));
+            const size_t src1_bytes = (size_t) nrows1 * src1_row_bytes;
+            dev[i].src1_ddf = dev[i].src1_ddf_alloc.alloc(ctx.pool(i), (src1_bytes + sizeof(float) - 1) / sizeof(float));
         }
 
         if constexpr(quantize_enabled) {
@@ -3975,7 +3995,7 @@ static void ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx, const ggml_ten
                 // for split tensors the data begins at i0 == i0_offset_low
                 char  *  src0_dd_i =  dev[i].src0_dd + (i0/i02_divisor) * (ne01*ne00*src0_ts)/src0_bs;
                 float * src1_ddf_i = (float *) ((char *) dev[i].src1_ddf +
-                    (i0*ne11 + src1_col_0) * ne10 * ggml_type_size(src1->type));
+                    (i0*ne11 + src1_col_0) * src1_row_bytes);
                 char  * src1_ddq_i = dev[i].src1_ddq +  src1_ddq_i_offset;
                 float *   dst_dd_i =   dev[i].dst_dd + (i0*ne1  + src1_col_0) * (dst_on_device ? ne0 : row_diff);
 
@@ -3998,11 +4018,11 @@ static void ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx, const ggml_ten
                         } else {
                             // src1 is not split, on the main device it lives at dev[ctx.device].src1_ddf
                             const char * src1_ddf_i_source = (const char *) dev[ctx.device].src1_ddf +
-                                (i0 * ne11 + src1_col_0) * ne10 * ggml_type_size(src1->type);
+                                (i0 * ne11 + src1_col_0) * src1_row_bytes;
 
                             SYCL_CHECK(
                                 CHECK_TRY_ERROR(dev2dev_memcpy(i, *stream, ctx.device, *main_stream, src1_ddf_i, src1_ddf_i_source,
-                                                               src1_ncols * ne10 * ggml_type_size(src1->type))));
+                                                               src1_ncols * src1_row_bytes)));
                         }
                     }
                 } else {
@@ -6174,6 +6194,7 @@ private:
     void check_fused();
     void finish();
     void wait_schedule();
+    void stage_src1_all();
 
     ggml_backend_sycl_context & ctx;
     ggml_tensor * dst;
@@ -6201,9 +6222,10 @@ private:
     std::vector<mmid_row_mapping> & routed_row_src;
     bool & has_skipped;
 
-    ggml_sycl_pool_alloc<char> src1_contiguous;
     ggml_sycl_pool_alloc<char> dst_contiguous;
     ggml_sycl_pool_alloc<mmid_row_mapping> dev_row_mapping;
+    ggml_sycl_pool_alloc<char> src1_contiguous;
+    ggml_sycl_pool_alloc<char> src1_expert;
 
     bool grouped = false;
     bool schedule_waited = false;
@@ -6237,12 +6259,37 @@ void mmid_host_run::wait_schedule() {
     }
 }
 
+void mmid_host_run::stage_src1_all() {
+    if (src1_contiguous.get() != nullptr || n_valid_rows == 0) {
+        return;
+    }
+    src1_contiguous.alloc(ctx.pool(), src1_row_size*(size_t) n_routed_rows);
+    const size_t src1_chunks8 = (src1_row_size + 7) / 8;
+    const size_t copy_threads = std::min<size_t>(max_work_group_size,
+        std::max<size_t>(WARP_SIZE, ((src1_chunks8 + WARP_SIZE - 1) / WARP_SIZE) * WARP_SIZE));
+    sycl::range<3> block_dims(1, 1, copy_threads);
+    sycl::range<3> grid_dims(1, 1, n_valid_rows);
+    char * src1_contiguous_ptr = src1_contiguous.get();
+    mmid_row_mapping * dev_row_mapping_ptr = dev_row_mapping.get();
+    const char * src1_ptr = src1_original;
+    const int64_t ne11_l = ne11;
+    const size_t  src1_row_size_l = src1_row_size;
+    const size_t  nb11_l = nb11;
+    const size_t  nb12_l = nb12;
+    stream->submit([&](sycl::handler & cgh) {
+        cgh.parallel_for(
+            sycl::nd_range<3>(grid_dims * block_dims, block_dims),
+            [=](sycl::nd_item<3> item_ct1) {
+                k_copy_src1_to_contiguous(src1_ptr, src1_contiguous_ptr, dev_row_mapping_ptr,
+                    ne11_l, src1_row_size_l, nb11_l, nb12_l, item_ct1);
+            });
+    });
+}
+
 void mmid_host_run::prepare() {
     n_routed_rows = ids->ne[1] * n_ids;
 
-    src1_contiguous.alloc(ctx.pool(), src1_row_size*(size_t) n_routed_rows);
     dst_contiguous.alloc(ctx.pool(), sizeof(float)*n_routed_rows*ne0);
-    src1_row.data = src1_contiguous.get();
     dst_row.data  = dst_contiguous.get();
 
     if (!ids_cached) {
@@ -6263,27 +6310,8 @@ void mmid_host_run::prepare() {
         mmid_zero_skipped_rows(ctx, dst);
     }
 
-    if (n_valid_rows > 0) {
-        const size_t src1_chunks8 = (src1_row_size + 7) / 8;
-        const size_t copy_threads = std::min<size_t>(max_work_group_size,
-            std::max<size_t>(WARP_SIZE, ((src1_chunks8 + WARP_SIZE - 1) / WARP_SIZE) * WARP_SIZE));
-        sycl::range<3> block_dims(1, 1, copy_threads);
-        sycl::range<3> grid_dims(1, 1, n_valid_rows);
-        char * src1_contiguous_ptr = src1_contiguous.get();
-        mmid_row_mapping * dev_row_mapping_ptr = dev_row_mapping.get();
-        const char * src1_ptr = src1_original;
-        const int64_t ne11_l = ne11;
-        const size_t  src1_row_size_l = src1_row_size;
-        const size_t  nb11_l = nb11;
-        const size_t  nb12_l = nb12;
-        stream->submit([&](sycl::handler & cgh) {
-            cgh.parallel_for(
-                sycl::nd_range<3>(grid_dims * block_dims, block_dims),
-                [=](sycl::nd_item<3> item_ct1) {
-                    k_copy_src1_to_contiguous(src1_ptr, src1_contiguous_ptr, dev_row_mapping_ptr,
-                        ne11_l, src1_row_size_l, nb11_l, nb12_l, item_ct1);
-                });
-        });
+    if (getenv("GGML_SYCL_FG_SIMT_CHECK") != nullptr || getenv("GGML_SYCL_MMID_CHECK") != nullptr) {
+        stage_src1_all();
     }
 }
 
@@ -6299,6 +6327,7 @@ void mmid_host_run::run_grouped() {
     opt_for_reorder_grouped(&ctx, src0);
     const bool src0_reordered =
         src0->extra && ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder;
+    stage_src1_all();
     grouped = ggml_sycl_grouped_dequant_gemm(src0->type, src0_reordered, src0_original, nb02,
                                              (const float *) src1_contiguous.get(), ggml_sycl_src1_prec(dst),
                                              (float *) dst_contiguous.get(),
@@ -6355,6 +6384,16 @@ void mmid_host_run::check_grouped() {
 }
 
 void mmid_host_run::run_per_expert() {
+    int64_t max_expert_rows = 0;
+    for (int64_t i02 = 0; i02 < n_as; i02++) {
+        max_expert_rows = std::max(max_expert_rows, expert_row_counts[i02]);
+    }
+    if (max_expert_rows > 0) {
+        src1_expert.alloc(ctx.pool(), src1_row_size*(size_t) max_expert_rows);
+    }
+    const size_t src1_chunks8 = (src1_row_size + 7) / 8;
+    const size_t copy_threads = std::min<size_t>(max_work_group_size,
+        std::max<size_t>(WARP_SIZE, ((src1_chunks8 + WARP_SIZE - 1) / WARP_SIZE) * WARP_SIZE));
     for (int64_t i02 = 0; i02 < n_as; i02++) {
         const int64_t num_src1_rows = expert_row_counts[i02];
 
@@ -6368,7 +6407,26 @@ void mmid_host_run::run_per_expert() {
 
         GGML_ASSERT(nb1 == sizeof(float)*ne0);
         const size_t nb11_cont = src1_row_size;
-        src1_row.data = src1_contiguous.get() + expert_row_offset*nb11_cont;
+        {
+            sycl::range<3> block_dims(1, 1, copy_threads);
+            sycl::range<3> grid_dims(1, 1, num_src1_rows);
+            char * src1_expert_ptr = src1_expert.get();
+            const mmid_row_mapping * dev_row_mapping_ptr = dev_row_mapping.get() + expert_row_offset;
+            const char * src1_ptr = src1_original;
+            const int64_t ne11_l = ne11;
+            const size_t  src1_row_size_l = src1_row_size;
+            const size_t  nb11_l = nb11;
+            const size_t  nb12_l = nb12;
+            stream->submit([&](sycl::handler & cgh) {
+                cgh.parallel_for(
+                    sycl::nd_range<3>(grid_dims * block_dims, block_dims),
+                    [=](sycl::nd_item<3> item_ct1) {
+                        k_copy_src1_to_contiguous(src1_ptr, src1_expert_ptr, dev_row_mapping_ptr,
+                            ne11_l, src1_row_size_l, nb11_l, nb12_l, item_ct1);
+                    });
+            });
+        }
+        src1_row.data = src1_expert.get();
         src1_row.ne[1] = num_src1_rows;
 
         src1_row.nb[1] = nb11_cont;

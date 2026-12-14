@@ -684,6 +684,28 @@ struct ggml_backend_sycl_context {
 
     std::unordered_map<sycl::queue*, dnnl::stream> stream_map;
     std::unordered_map<sycl::queue*, dnnl::engine> engine_map;
+
+    struct dnnl_matmul_key {
+        int m = 0, n = 0, k = 0;
+        int at = 0, bt = 0, ct = 0;
+        dnnl_dim_t stra0 = 0, stra1 = 0, stra2 = 0;
+        dnnl_dim_t strb0 = 0, strb1 = 0, strb2 = 0;
+        dnnl_dim_t ba = 0, bb = 0;
+        bool accumulate = false;
+        const void * eng = nullptr;
+        bool operator==(const dnnl_matmul_key & o) const {
+            return m == o.m && n == o.n && k == o.k && at == o.at && bt == o.bt && ct == o.ct &&
+                   stra0 == o.stra0 && stra1 == o.stra1 && stra2 == o.stra2 &&
+                   strb0 == o.strb0 && strb1 == o.strb1 && strb2 == o.strb2 &&
+                   ba == o.ba && bb == o.bb && accumulate == o.accumulate && eng == o.eng;
+        }
+    };
+    struct dnnl_matmul_entry {
+        dnnl_matmul_key key;
+        dnnl::matmul::primitive_desc pd;
+        dnnl::matmul prim;
+    };
+    std::vector<dnnl_matmul_entry> dnnl_matmul_cache;
     dnnl::stream stream_dnnl(int device, int _stream) {
         auto q = stream(device, _stream);
         return stream_dnnl(q);

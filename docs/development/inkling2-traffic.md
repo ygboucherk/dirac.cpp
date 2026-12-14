@@ -145,7 +145,12 @@ the ~100 MB gathered `kq_b` output.
   the Q8_0 down buffer falls from 36 MiB to 9.6 MiB per MMID and the extra
   non-contiguous copy is gone. Not re-tabulated.
 - The opt-in gate_up K-slice (`3194e287a`) keeps the same temp bytes but in
-  3.5 MiB slabs. Not re-tabulated.
+  3.5 MiB slabs; the follow-up uses 4+5 superblocks (up to 5.6 MiB) when K
+  is 9 superblocks. Not re-tabulated.
+- The follow-up per-expert MMID gathers each expert's src1 rows into one small
+  reused buffer instead of the full 72 MiB gate_up / 9.6 MiB down src1
+  staging buffer; the copy bytes are unchanged, only the buffer residency.
+  Direct row-map dst writes were tried and reverted (slower). Not re-tabulated.
 
 ## Fusion audit
 

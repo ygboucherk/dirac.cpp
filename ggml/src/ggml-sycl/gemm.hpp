@@ -67,17 +67,44 @@ public:
             primitive_attr.set_post_ops(post_ops);
         }
 
+        ggml_backend_sycl_context::dnnl_matmul_key key;
+        key.m = m; key.n = n; key.k = k;
+        key.at = (int) at; key.bt = (int) bt; key.ct = (int) ct;
+        key.stra0 = stra0; key.stra1 = stra1; key.stra2 = stra2;
+        key.strb0 = strb0; key.strb1 = strb1; key.strb2 = strb2;
+        key.ba = batches_a; key.bb = batches_b;
+        key.accumulate = accumulate;
+        key.eng = (const void *) eng.get();
+        dnnl::matmul::primitive_desc * pd_ptr = nullptr;
+        dnnl::matmul * prim_ptr = nullptr;
+        for (auto & e : ctx.dnnl_matmul_cache) {
+            if (e.key == key) {
+                pd_ptr = &e.pd;
+                prim_ptr = &e.prim;
+                break;
+            }
+        }
+        if (pd_ptr == nullptr) {
+            if (ctx.dnnl_matmul_cache.size() >= 256) {
+                ctx.dnnl_matmul_cache.clear();
+            }
+            dnnl::matmul::primitive_desc pd(eng, a_in_md, b_in_md, c_md, primitive_attr);
+            dnnl::matmul prim(pd);
+            ctx.dnnl_matmul_cache.push_back({ key, pd, prim });
+            pd_ptr = &ctx.dnnl_matmul_cache.back().pd;
+            prim_ptr = &ctx.dnnl_matmul_cache.back().prim;
+        }
+        auto & matmul_pd = *pd_ptr;
+        auto & matmul_prim = *prim_ptr;
+
         auto a_mem = dnnl::memory(a_in_md, eng, const_cast<void*>(a));
         auto b_mem = dnnl::memory(b_in_md, eng, const_cast<void*>(b));
-        auto matmul_pd = dnnl::matmul::primitive_desc(eng, a_in_md, b_in_md, c_md, primitive_attr);
         auto c_mem = dnnl::memory(matmul_pd.dst_desc(), eng, c);
 
         const auto scratchpad_md = matmul_pd.scratchpad_desc();
         ggml_sycl_pool_alloc<uint8_t> scratchpad(ctx.pool());
         void * scratchpad_ptr = scratchpad_md.get_size() > 0 ? scratchpad.alloc(scratchpad_md.get_size()) : nullptr;
         auto scratchpad_mem = dnnl::memory(scratchpad_md, eng, scratchpad_ptr);
-
-        auto matmul_prim = dnnl::matmul(matmul_pd);
 
         std::unordered_map<int, dnnl::memory> matmul_args;
         matmul_args.insert({ DNNL_ARG_SRC, a_mem });

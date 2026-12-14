@@ -16,7 +16,9 @@ build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
 
 The later commits `7a2fed4f3`, `3194e287a` and `f339f9823` do not change the
 default path; one pp1024 run at `7a2fed4f3` gave 40.58 t/s and the gate_up
-K-slice is opt-in.
+K-slice is opt-in. The uncommitted audit follow-up measured pp1024 at
+`41.41 +/- 0.31` t/s (`-r 3 -fa off`); details are in
+`docs/development/inkling2-sycl-session.md`.
 
 Flash attention off (`-fa off`):
 

@@ -275,9 +275,12 @@ gate_up path is unchanged. Commit `7a2fed4f3`. One warm pp1024 run gave
 `GGML_SYCL_GATEUP_KSLICE=1` makes the host gate_up MMID dequantize the weight
 in K slices instead of one full F16 temp. It applies to `MUL_MAT_ID` with F32
 src1, non-reordered weights, and the gate_up types IQ1_S, IQ2_XXS, IQ2_XS and
-IQ2_S when K is a multiple of 3 superblocks (768 values). Each slice is a
-3.5 MiB slab for the 2304 x 2304 gate_up shape; three oneDNN GEMMs accumulate
-into the output with a sum post-op (`DnnlGemmWrapper::row_gemm_kslice`,
+IQ2_S when K is a multiple of 3 superblocks (768 values) and the routed width
+is above 16. For the 9-superblock K=2304 gate_up the follow-up uses a 4+5
+superblock split (K=1024 + K=1280, two GEMMs); other multiples use
+3-superblock slabs. A slab is 3.5 MiB (3 superblocks) or up to 5.6 MiB (5
+superblocks) for the 2304 x 2304 gate_up shape; oneDNN GEMMs accumulate into
+the output with a sum post-op (`DnnlGemmWrapper::row_gemm_kslice`,
 `append_sum`). The default path is unchanged. Commit `3194e287a`.
 
 The standalone probe, full temp write+GEMM per gate_up expert, was ~0.87-0.90
@@ -296,19 +299,26 @@ differences are F32 accumulation order. One-chunk PPL (`prompt2.txt`, `-c 256`,
 the accumulation order. The capital-of-France prompt answers
 `The capital of France is Paris.`. Commit `f339f9823`.
 
-Open review notes from the second audit: the current K-slice gate does not
-check `src1_ncols`, so with the env set it also runs on decode (N=1) and
-small-N prefill (N~8-16); a width gate is needed. The probe showed a two-slice
-split (K=1152 synthetic) was faster than 3 x 768, so the valid 4+5 superblock
-split (K=1024 and 1280) is an open experiment. Each K-slice call also creates
-its own oneDNN primitive descriptor until a PD cache is added.
+The audit follow-up added the `src1_ncols > 16` width gate and the 4+5
+superblock split (K=1024 + 1280 when K is 9 superblocks); check RMS relative
+errors stay around `7.2-7.6e-7`. The oneDNN matmul PD/primitive is now cached
+in the context, and the Q8_0 B pack loads each 32-value block once. The IQ/q4
+dequant helpers use the coalesced `il = tid % 4, ib = tid / 4` mapping.
+Per-expert MMID now gathers each expert's `src1` rows into a small reused
+buffer instead of staging the full 72 MiB gate_up / 9.6 MiB down buffer;
+grouped and check paths still stage the full buffer.
+
+Tried and reverted: the 64x64 fused tile (39.38 vs 41.44 t/s), partial half2
+down accumulation (40.89 vs 40.78, neutral), and direct row-map dst writes
+from the fused tile (40.94 vs 41.80). Measurements and the remaining list
+are in `inkling2-sycl-session.md`.
 
 The audit deliberately leaves these scalar: the plain unary ops
 (sigmoid/log/clamp), `scale_f32`, `k_sum_rows_f32`, the conv state kernel
 (only `n_conv-1 = 3` tokens per conv), and the RELBIAS `col` broadcast
 (L1-served). `CTRL_NORM` is dead. The other open second-audit items
-(64x64 tile, MMID staging removal, cache hints/fill pacing, PD cache) and the
-third-audit IQ dequant coalescing note are in `inkling2-sycl-session.md`.
+(MMID staging removal, cache hints/fill pacing) and the gate_up F16 activation
+cache are in `inkling2-sycl-session.md`.
 
 ## Why the F16 build was slower pre-ring
 

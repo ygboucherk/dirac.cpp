@@ -805,8 +805,8 @@ static void dequantize_block_q4_0(const void * __restrict__ vx, dst_t * __restri
 
     // assume 32 threads
     const int64_t tid = item_ct1.get_local_id(2);
-    const int64_t il  = tid/8;
-    const int64_t ir  = tid%8;
+    const int64_t il  = tid%4;
+    const int64_t ir  = tid/4;
     const int64_t ib = 8*i + ir;
     if (ib >= nb32) {
         return;
@@ -904,8 +904,8 @@ static void dequantize_block_q4_1(const void * __restrict__ vx, dst_t * __restri
 
     // assume 32 threads
     const int64_t tid = item_ct1.get_local_id(2);
-    const int64_t il  = tid/8;
-    const int64_t ir  = tid%8;
+    const int64_t il  = tid%4;
+    const int64_t ir  = tid/4;
     const int64_t ib = 8*i + ir;
     if (ib >= nb32) {
         return;
@@ -1448,8 +1448,8 @@ static void dequantize_block_iq2_xxs(const void * __restrict__ vx, dst_t * __res
 
     const int64_t tid = item_ct1.get_local_id(2);
 #if QK_K == 256
-    const int64_t il = tid/8; // 0...3
-    const int64_t ib = tid%8; // 0...7
+    const int64_t il = tid%4; // 0...3
+    const int64_t ib = tid/4; // 0...7
     dst_t * y = yy + yi*QK_K + 32*ib + 8*il;
     const uint16_t * q2 = xb.qs + 4*ib;
     const uint8_t  * aux8 = (const uint8_t *)q2;
@@ -1480,8 +1480,8 @@ static void dequantize_block_iq2_xs(const void * __restrict__ vx, dst_t * __rest
 
     const int64_t tid = item_ct1.get_local_id(2);
 #if QK_K == 256
-    const int64_t il = tid/8; // 0...3
-    const int64_t ib = tid%8; // 0...7
+    const int64_t il = tid%4; // 0...3
+    const int64_t ib = tid/4; // 0...7
     dst_t * y = yy + yi*QK_K + 32*ib + 8*il;
     const uint16_t * q2 = xb.qs + 4*ib;
     const uint8_t  * grid = (const uint8_t *)(iq2xs_grid + (q2[il] & 511));
@@ -1508,8 +1508,8 @@ dequantize_block_iq2_s(const void *__restrict__ vx, dst_t *__restrict__ yy,
 
     const int64_t tid = item_ct1.get_local_id(2);
 #if QK_K == 256
-    const int64_t il = tid/8; // 0...3
-    const int64_t ib = tid%8; // 0...7
+    const int64_t il = tid%4; // 0...3
+    const int64_t ib = tid/4; // 0...7
     dst_t * y = yy + yi*QK_K + 32*ib + 8*il;
     const uint8_t * grid = (const uint8_t *)(iq2s_grid + (xb.qs[4*ib+il] | ((xb.qh[ib] << (8-2*il)) & 0x300)));
     const float d = (float)xb.d * (0.5f + ((xb.scales[ib] >> 4*(il/2)) & 0xf)) * 0.25f;
@@ -1536,8 +1536,8 @@ static void dequantize_block_iq3_xxs(const void * __restrict__ vx, dst_t * __res
 
     const int64_t tid = item_ct1.get_local_id(2);
 #if QK_K == 256
-    const int64_t il = tid/8; // 0...3
-    const int64_t ib = tid%8; // 0...7
+    const int64_t il = tid%4; // 0...3
+    const int64_t ib = tid/4; // 0...7
     dst_t * y = yy + i*QK_K + 32*ib + 8*il;
     const uint8_t  * q3 = x[i].qs + 8*ib;
     const uint16_t * gas = (const uint16_t *)(x[i].qs + QK_K/4) + 2*ib;
@@ -1564,8 +1564,8 @@ static void dequantize_block_iq3_xxs_reorder(const void * __restrict__ vx, dst_t
                                              const uint8_t * kmask_iq2xs) {
     const int64_t tid = item_ct1.get_local_id(2);
 #if QK_K == 256
-    const int64_t il = tid / 8;
-    const int64_t ib = tid % 8;
+    const int64_t il = tid % 4;
+    const int64_t ib = tid / 4;
     const uint8_t * base = static_cast<const uint8_t *>(vx);
     const uint8_t * qs = base + i * (3 * QK_K / 8);
     const ggml_half * d = reinterpret_cast<const ggml_half *>(base + nb * (3 * QK_K / 8));
@@ -1609,8 +1609,8 @@ dequantize_block_iq3_s(const void *__restrict__ vx, dst_t *__restrict__ yy,
 
     const int64_t tid = item_ct1.get_local_id(2);
 #if QK_K == 256
-    const int64_t il = tid/8; // 0...3
-    const int64_t ib = tid%8; // 0...7
+    const int64_t il = tid%4; // 0...3
+    const int64_t ib = tid/4; // 0...7
     dst_t * y = yy + i*QK_K + 32*ib + 8*il;
     const uint8_t * qs = x[i].qs + 8*ib;
     const uint8_t * grid1 = (const uint8_t *)(iq3s_grid + (qs[2*il+0] | ((x[i].qh[ib] << (8-2*il)) & 256)));
@@ -1635,8 +1635,8 @@ dequantize_block_iq3_s_reorder(const void * __restrict__ vx, dst_t * __restrict_
                                const uint8_t * kmask_iq2xs, const uint32_t * iq3s_grid) {
     const int64_t tid = item_ct1.get_local_id(2);
 #if QK_K == 256
-    const int64_t il = tid / 8;
-    const int64_t ib = tid % 8;
+    const int64_t il = tid % 4;
+    const int64_t ib = tid / 4;
     const uint8_t * base = static_cast<const uint8_t *>(vx);
     const uint8_t * qs = base + i * (QK_K / 4);
     const uint8_t * qh = base + nb * (QK_K / 4) + i * (QK_K / 32);
@@ -1688,8 +1688,8 @@ dequantize_block_iq1_s(const void *__restrict__ vx, dst_t *__restrict__ yy,
 
     const int64_t tid = item_ct1.get_local_id(2);
 #if QK_K == 256
-    const int64_t il = tid/8; // 0...3
-    const int64_t ib = tid%8; // 0...7
+    const int64_t il = tid%4; // 0...3
+    const int64_t ib = tid/4; // 0...7
     dst_t * y = yy + yi*QK_K + 32*ib + 8*il;
     const float delta = xb.qh[ib] & 0x8000 ? -1 - IQ1S_DELTA : -1 + IQ1S_DELTA;
     const float d = (float)xb.d * (2*((xb.qh[ib] >> 12) & 7) + 1);
@@ -1718,8 +1718,8 @@ dequantize_block_iq1_m(const void *__restrict__ vx, dst_t *__restrict__ yy,
 
     const int64_t tid = item_ct1.get_local_id(2);
 #if QK_K == 256
-    const int64_t il = tid/8; // 0...3
-    const int64_t ib = tid%8; // 0...7
+    const int64_t il = tid%4; // 0...3
+    const int64_t ib = tid/4; // 0...7
     dst_t * y = yy + i*QK_K + 32*ib + 8*il;
     const uint16_t * sc = (const uint16_t *)x[i].scales;
     iq1m_scale_t scale;
@@ -1750,8 +1750,8 @@ dequantize_block_iq4_nl(const void *__restrict__ vx, dst_t *__restrict__ yy,
     const block_iq4_nl * x = (const block_iq4_nl *) vx + i*(QK_K/QK4_NL);
 
     const int64_t tid = item_ct1.get_local_id(2);
-    const int64_t il = tid/8; // 0...3
-    const int64_t ib = tid%8; // 0...7
+    const int64_t il = tid%4; // 0...3
+    const int64_t ib = tid/4; // 0...7
     dst_t * y = yy + i*QK_K + 32*ib + 4*il;
     const uint8_t  * q4 = x[ib].qs + 4*il;
     const float d = (float)x[ib].d;
@@ -1772,8 +1772,8 @@ dequantize_block_iq4_xs(const void *__restrict__ vx, dst_t *__restrict__ yy,
     const block_iq4_xs * x = (const block_iq4_xs *)vx;
 
     const int64_t tid = item_ct1.get_local_id(2);
-    const int64_t il = tid/8; // 0...3
-    const int64_t ib = tid%8; // 0...7
+    const int64_t il = tid%4; // 0...3
+    const int64_t ib = tid/4; // 0...7
     dst_t * y = yy + i*QK_K + 32*ib + 4*il;
     const uint8_t  * q4 = x[i].qs + 16*ib + 4*il;
     const float d = (float)x[i].d * ((((x[i].scales_l[ib/2] >> 4*(ib%2)) & 0xf) | (((x[i].scales_h >> 2*ib) & 3) << 4)) - 32);
@@ -1846,8 +1846,8 @@ static void dequantize_block_mxfp4(const void * __restrict__ vx, dst_t * __restr
     const block_mxfp4 * x = (const block_mxfp4 *) vx + i*(QK_K/QK_MXFP4);
 
     const int64_t    tid = item_ct1.get_local_id(2);
-    const int64_t il = tid/8; // 0...3
-    const int64_t ib = tid%8; // 0...7
+    const int64_t il = tid%4; // 0...3
+    const int64_t ib = tid/4; // 0...7
     dst_t * y = yy + i*QK_K + 32*ib + 4*il;
     const uint8_t  * q4 = x[ib].qs + 4*il;
     const float d = ggml_sycl_e8m0_to_fp32(x[ib].e);

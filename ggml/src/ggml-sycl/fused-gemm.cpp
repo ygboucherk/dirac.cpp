@@ -1675,7 +1675,6 @@ static void fg_simt_tile(const block_q_t * __restrict__ x, const sycl::half * __
     constexpr int ROWS = 128;
     constexpr int NC   = BN / 16;   // threads per row
     constexpr int KV   = FG_BK / 8; // packed half8 loads per K step
-
     const int    m0    = item.get_group(1) * ROWS;
     const int    tid   = item.get_local_linear_id();
     const int    nstep = K / FG_BK;
@@ -1923,25 +1922,35 @@ static void fg_simt_pack_b_plain(const T_src * y, sycl::half * packed, int N, in
 static void fg_simt_pack_b_plain_q8_0(const block_q8_0 * y, sycl::half * packed, int N, int Npad, int K,
                                       dpct::queue_ptr stream) {
     constexpr int V   = 8;
-    const int     kqs = K / V;
-    stream->parallel_for(sycl::range<1>((size_t) Npad * kqs), [=](sycl::id<1> id) {
+    constexpr int CH  = QK8_0 / V;
+    const int     nb  = K / QK8_0;
+    stream->parallel_for(sycl::range<1>((size_t) Npad * nb), [=](sycl::id<1> id) {
         const size_t idx = id[0];
-        const int    kq  = idx / Npad;
-        const int    n   = idx - (size_t) kq * Npad;
-        sycl::half8 vals = sycl::half8(sycl::half(0.0f));
+        const int    ib  = idx / Npad;
+        const int    n   = idx - (size_t) ib * Npad;
+        sycl::half8 vals[CH];
+        const sycl::half8 zero = sycl::half8(sycl::half(0.0f));
+#pragma unroll
+        for (int c = 0; c < CH; ++c) {
+            vals[c] = zero;
+        }
         if (n < N) {
-            const block_q8_0 * row = y + (size_t) n * (K / QK8_0);
-            const int k0 = V * kq;
-            const block_q8_0 blk = row[k0 / QK8_0];
-            const int off = k0 % QK8_0;
+            const block_q8_0 blk = y[(size_t) n * nb + ib];
             const float d = (float) blk.d;
 #pragma unroll
-            for (int v = 0; v < V; ++v) {
-                vals[v] = (sycl::half) (d * blk.qs[off + v]);
+            for (int c = 0; c < CH; ++c) {
+#pragma unroll
+                for (int v = 0; v < V; ++v) {
+                    vals[c][v] = (sycl::half) (d * blk.qs[c * V + v]);
+                }
             }
         }
-        sycl::half * out = packed + ((size_t) kq * Npad + n) * V;
-        *reinterpret_cast<sycl::half8 *>(out) = vals;
+#pragma unroll
+        for (int c = 0; c < CH; ++c) {
+            const int kq = ib * CH + c;
+            sycl::half * out = packed + ((size_t) kq * Npad + n) * V;
+            *reinterpret_cast<sycl::half8 *>(out) = vals[c];
+        }
     });
 }
 
