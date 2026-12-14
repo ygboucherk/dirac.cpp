@@ -3419,6 +3419,39 @@ inline void ggml_sycl_op_mul_mat_sycl(
                 DnnlGemmWrapper::row_gemm_kslice(ctx, row_diff, src1_ncols, ne10, (int) k_slice,
                     slab, src1_ptr + s * k_slice, dst_dd_i, stream, s != 0);
             }
+            if (getenv("GGML_SYCL_GATEUP_KSLICE_CHECK") != nullptr) {
+                static bool checked[GGML_TYPE_COUNT] = {};
+                const int ti = (int) src0->type;
+                if (ti >= 0 && ti < GGML_TYPE_COUNT && !checked[ti]) {
+                    checked[ti] = true;
+                    ggml_sycl_pool_alloc<sycl::half> ref_a(ctx.pool(), (size_t) row_diff * ne00);
+                    ggml_sycl_pool_alloc<float> ref_c(ctx.pool(), (size_t) row_diff * src1_ncols);
+                    const to_fp16_sycl_t to_fp16_sycl = ggml_get_to_fp16_sycl(src0->type, dst);
+                    to_fp16_sycl(src0_dd_i, ref_a.get(), (size_t) row_diff * ne00, stream);
+                    DnnlGemmWrapper::row_gemm(ctx, row_diff, src1_ncols, ne10, ref_a.get(),
+                        DnnlGemmWrapper::to_dt<sycl::half>(), src1_ptr, DnnlGemmWrapper::to_dt<sycl::half>(),
+                        ref_c.get(), DnnlGemmWrapper::to_dt<float>(), stream);
+                    SYCL_CHECK(CHECK_TRY_ERROR(stream->wait()));
+                    const size_t n = (size_t) row_diff * src1_ncols;
+                    std::vector<float> a(n), b(n);
+                    SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(a.data(), dst_dd_i, n * sizeof(float))));
+                    SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(b.data(), ref_c.get(), n * sizeof(float))));
+                    SYCL_CHECK(CHECK_TRY_ERROR(stream->wait()));
+                    double sum2 = 0.0, sum2b = 0.0, sumabs = 0.0, maxd = 0.0;
+                    size_t bad = 0;
+                    for (size_t i = 0; i < n; ++i) {
+                        const double d = std::fabs((double) a[i] - (double) b[i]);
+                        sum2 += d * d;
+                        sum2b += (double) b[i] * (double) b[i];
+                        sumabs += d;
+                        maxd = std::max(maxd, d);
+                        if (d > 1e-3) bad++;
+                    }
+                    fprintf(stderr, "gate_up kslice check: type=%s M=%lld N=%lld max_abs=%g mean_abs=%g rms_rel=%g bad=%zu\n",
+                            ggml_type_name(src0->type), (long long) row_diff, (long long) src1_ncols,
+                            maxd, sumabs / n, std::sqrt(sum2 / sum2b), bad);
+                }
+            }
             src0_sliced = true;
         }
 #endif
