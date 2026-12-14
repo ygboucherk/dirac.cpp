@@ -23,6 +23,10 @@ typedef to_t_sycl_t<sycl::half> to_fp16_sycl_t;
 to_fp16_sycl_t ggml_get_to_fp16_sycl(ggml_type type, ggml_tensor * dst);
 to_fp32_sycl_t ggml_get_to_fp32_sycl(ggml_type type, ggml_tensor * dst);
 
+bool ggml_sycl_dequantize_row_k_slice_supported(ggml_type type);
+bool ggml_sycl_dequantize_row_k_slice(ggml_type type, const void *vx, sycl::half *y, int64_t k, int64_t nrows,
+                                      int64_t slice_block, int64_t slice_blocks, dpct::queue_ptr stream);
+
 #ifdef GGML_SYCL_HAS_BF16
 typedef to_t_sycl_t<sycl::ext::oneapi::bfloat16> to_bf16_sycl_t;
 to_bf16_sycl_t ggml_get_to_bf16_sycl(ggml_type type, ggml_tensor * dst);

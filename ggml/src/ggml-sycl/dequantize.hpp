@@ -1437,21 +1437,25 @@ static void dequantize_block_iq2_xxs(const void * __restrict__ vx, dst_t * __res
                                      const sycl::nd_item<3> &item_ct1,
                                      const uint64_t *iq2xxs_grid_ptr,
                                      const uint8_t *ksigns_iq2xs_ptr,
-                                     const uint8_t *kmask_iq2xs_ptr) {
+                                     const uint8_t *kmask_iq2xs_ptr,
+                                     int64_t src_block = -1, int64_t dst_block = -1) {
 
     const int64_t i = item_ct1.get_group(2);
+    const int64_t xi = src_block >= 0 ? src_block : i;
+    const int64_t yi = dst_block >= 0 ? dst_block : i;
     const block_iq2_xxs * x = (const block_iq2_xxs  *) vx;
+    const block_iq2_xxs & xb = x[xi];
 
     const int64_t tid = item_ct1.get_local_id(2);
 #if QK_K == 256
     const int64_t il = tid/8; // 0...3
     const int64_t ib = tid%8; // 0...7
-    dst_t * y = yy + i*QK_K + 32*ib + 8*il;
-    const uint16_t * q2 = x[i].qs + 4*ib;
+    dst_t * y = yy + yi*QK_K + 32*ib + 8*il;
+    const uint16_t * q2 = xb.qs + 4*ib;
     const uint8_t  * aux8 = (const uint8_t *)q2;
     const uint8_t  * grid = (const uint8_t *)(iq2xxs_grid_ptr + aux8[il]);
     const uint32_t aux32 = q2[2] | (q2[3] << 16);
-    const float d = (float)x[i].d * (0.5f + (aux32 >> 28)) * 0.25f;
+    const float d = (float)xb.d * (0.5f + (aux32 >> 28)) * 0.25f;
     const uint8_t signs = ksigns_iq2xs_ptr[(aux32 >> 7*il) & 127];
     for (int j = 0; j < 8; ++j) y[j] = d * grid[j] * (signs & kmask_iq2xs_ptr[j] ? -1.f : 1.f);
 #else
@@ -1465,19 +1469,23 @@ static void dequantize_block_iq2_xs(const void * __restrict__ vx, dst_t * __rest
                                     const sycl::nd_item<3> &item_ct1,
                                     const uint64_t *iq2xs_grid,
                                     const uint8_t *ksigns_iq2xs,
-                                    const uint8_t *kmask_iq2xs) {
+                                    const uint8_t *kmask_iq2xs,
+                                    int64_t src_block = -1, int64_t dst_block = -1) {
 
     const int64_t i = item_ct1.get_group(2);
+    const int64_t xi = src_block >= 0 ? src_block : i;
+    const int64_t yi = dst_block >= 0 ? dst_block : i;
     const block_iq2_xs * x = (const block_iq2_xs *) vx;
+    const block_iq2_xs & xb = x[xi];
 
     const int64_t tid = item_ct1.get_local_id(2);
 #if QK_K == 256
     const int64_t il = tid/8; // 0...3
     const int64_t ib = tid%8; // 0...7
-    dst_t * y = yy + i*QK_K + 32*ib + 8*il;
-    const uint16_t * q2 = x[i].qs + 4*ib;
+    dst_t * y = yy + yi*QK_K + 32*ib + 8*il;
+    const uint16_t * q2 = xb.qs + 4*ib;
     const uint8_t  * grid = (const uint8_t *)(iq2xs_grid + (q2[il] & 511));
-    const float d = (float)x[i].d * (0.5f + ((x[i].scales[ib] >> 4*(il/2)) & 0xf)) * 0.25f;
+    const float d = (float)xb.d * (0.5f + ((xb.scales[ib] >> 4*(il/2)) & 0xf)) * 0.25f;
     const uint8_t signs = ksigns_iq2xs[q2[il] >> 9];
     for (int j = 0; j < 8; ++j) y[j] = d * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
 #else
@@ -1489,19 +1497,23 @@ static void dequantize_block_iq2_xs(const void * __restrict__ vx, dst_t * __rest
 template <typename dst_t>
 __dpct_inline__ static void
 dequantize_block_iq2_s(const void *__restrict__ vx, dst_t *__restrict__ yy,
-                       const sycl::nd_item<3> &item_ct1) {
+                       const sycl::nd_item<3> &item_ct1,
+                       int64_t src_block = -1, int64_t dst_block = -1) {
 
     const int64_t i = item_ct1.get_group(2);
+    const int64_t xi = src_block >= 0 ? src_block : i;
+    const int64_t yi = dst_block >= 0 ? dst_block : i;
     const block_iq2_s * x = (const block_iq2_s *) vx;
+    const block_iq2_s & xb = x[xi];
 
     const int64_t tid = item_ct1.get_local_id(2);
 #if QK_K == 256
     const int64_t il = tid/8; // 0...3
     const int64_t ib = tid%8; // 0...7
-    dst_t * y = yy + i*QK_K + 32*ib + 8*il;
-    const uint8_t * grid = (const uint8_t *)(iq2s_grid + (x[i].qs[4*ib+il] | ((x[i].qh[ib] << (8-2*il)) & 0x300)));
-    const float d = (float)x[i].d * (0.5f + ((x[i].scales[ib] >> 4*(il/2)) & 0xf)) * 0.25f;
-    const uint8_t signs = x[i].qs[QK_K/8+4*ib+il];
+    dst_t * y = yy + yi*QK_K + 32*ib + 8*il;
+    const uint8_t * grid = (const uint8_t *)(iq2s_grid + (xb.qs[4*ib+il] | ((xb.qh[ib] << (8-2*il)) & 0x300)));
+    const float d = (float)xb.d * (0.5f + ((xb.scales[ib] >> 4*(il/2)) & 0xf)) * 0.25f;
+    const uint8_t signs = xb.qs[QK_K/8+4*ib+il];
 #pragma unroll
     for (int j = 0; j < 8; ++j)
         y[j] = d * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
@@ -1665,20 +1677,24 @@ template <typename dst_t>
 __dpct_inline__ static void
 dequantize_block_iq1_s(const void *__restrict__ vx, dst_t *__restrict__ yy,
                        const sycl::nd_item<3> &item_ct1,
-                       const uint32_t *iq1s_grid_gpu) {
+                       const uint32_t *iq1s_grid_gpu,
+                       int64_t src_block = -1, int64_t dst_block = -1) {
 
     const int64_t i = item_ct1.get_group(2);
+    const int64_t xi = src_block >= 0 ? src_block : i;
+    const int64_t yi = dst_block >= 0 ? dst_block : i;
     const block_iq1_s * x = (const block_iq1_s  *) vx;
+    const block_iq1_s & xb = x[xi];
 
     const int64_t tid = item_ct1.get_local_id(2);
 #if QK_K == 256
     const int64_t il = tid/8; // 0...3
     const int64_t ib = tid%8; // 0...7
-    dst_t * y = yy + i*QK_K + 32*ib + 8*il;
-    const float delta = x[i].qh[ib] & 0x8000 ? -1 - IQ1S_DELTA : -1 + IQ1S_DELTA;
-    const float d = (float)x[i].d * (2*((x[i].qh[ib] >> 12) & 7) + 1);
+    dst_t * y = yy + yi*QK_K + 32*ib + 8*il;
+    const float delta = xb.qh[ib] & 0x8000 ? -1 - IQ1S_DELTA : -1 + IQ1S_DELTA;
+    const float d = (float)xb.d * (2*((xb.qh[ib] >> 12) & 7) + 1);
     uint32_t grid32[2]; const int8_t * q = (const int8_t *)grid32;
-    grid32[0] = iq1s_grid_gpu[x[i].qs[4*ib+il] | (((x[i].qh[ib] >> 3*il) & 7) << 8)];
+    grid32[0] = iq1s_grid_gpu[xb.qs[4*ib+il] | (((xb.qh[ib] >> 3*il) & 7) << 8)];
     grid32[1] = (grid32[0] >> 4) & 0x0f0f0f0f;
     grid32[0] &= 0x0f0f0f0f;
 #pragma unroll

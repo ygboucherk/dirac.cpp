@@ -38,7 +38,8 @@ public:
     static void gemm(ggml_backend_sycl_context & ctx, int m, int n, int k,
         const void * a, dt at, dnnl_dim_t stra0, dnnl_dim_t stra1, dnnl_dim_t stra2,
         const void * b, dt bt, dnnl_dim_t strb0, dnnl_dim_t strb1, dnnl_dim_t strb2,
-        void * c, dt ct, const queue_ptr & q, dnnl_dim_t batches_a, dnnl_dim_t batches_b) {
+        void * c, dt ct, const queue_ptr & q, dnnl_dim_t batches_a, dnnl_dim_t batches_b,
+        bool accumulate = false) {
 
         auto stream = ctx.stream_dnnl(q);
         auto eng = ctx.engine_dnnl(q);
@@ -60,6 +61,11 @@ public:
 #ifdef GGML_SYCL_F16
         primitive_attr.set_fpmath_mode(dnnl::fpmath_mode::f16);
 #endif
+        if (accumulate) {
+            dnnl::post_ops post_ops;
+            post_ops.append_sum(1.0f);
+            primitive_attr.set_post_ops(post_ops);
+        }
 
         auto a_mem = dnnl::memory(a_in_md, eng, const_cast<void*>(a));
         auto b_mem = dnnl::memory(b_in_md, eng, const_cast<void*>(b));
@@ -87,6 +93,13 @@ public:
         const void * a, dt at, const void * b, dt bt, void * c, dt ct, const queue_ptr & q) {
 
         gemm(ctx, m, n, k, a, at, 1, k, k * m, b, bt, 1, k, n * k, c, ct, q, 1, 1);
+    }
+
+    static void row_gemm_kslice(ggml_backend_sycl_context & ctx, int m, int n, int k_full, int k_slice,
+        const void * a, const void * b, void * c, const queue_ptr & q, bool accumulate) {
+
+        gemm(ctx, m, n, k_slice, a, dt::f16, 1, k_slice, k_slice * m,
+             b, dt::f16, 1, k_full, n * k_full, c, dt::f32, q, 1, 1, accumulate);
     }
 };
 

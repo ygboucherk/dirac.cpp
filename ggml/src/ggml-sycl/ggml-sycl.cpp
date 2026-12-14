@@ -3282,6 +3282,12 @@ catch (sycl::exception const &exc) {
 #if GGML_SYCL_DNNL
 // F32 GEMMs below this size (row_diff * src1_ncols * ne10) call oneMKL directly instead of oneDNN
 static constexpr int64_t SYCL_F32_DNNL_MIN_GEMM_FLOPS = 256 * 256 * 256;
+
+// gate_up K-slice prototype: dequantize 3 superblocks (768 values) at a time
+static bool ggml_sycl_gateup_kslice_enabled() {
+    static const bool enabled = getenv("GGML_SYCL_GATEUP_KSLICE") != nullptr;
+    return enabled;
+}
 #endif
 
 inline void ggml_sycl_op_mul_mat_sycl(
@@ -3394,38 +3400,62 @@ inline void ggml_sycl_op_mul_mat_sycl(
                 ? (const sycl::half *)src1_ddf_i
                 : src1_f16_ptr;
 
-        ggml_sycl_pool_alloc<sycl::half> src0_as_f16(ctx.pool());
-        if (src0->type != GGML_TYPE_F16) {
-            scope_op_debug_print scope_dbg_print(__func__, "/to_fp16_sycl", dst, /*num_src=*/2,
-                                                 " : converting src0 to fp16");
-            const to_fp16_sycl_t to_fp16_sycl = ggml_get_to_fp16_sycl(src0->type, dst);
-            GGML_ASSERT(to_fp16_sycl != nullptr);
-            size_t ne = row_diff*ne00;
-            src0_as_f16.alloc(ne);
-            to_fp16_sycl(src0_dd_i, src0_as_f16.get(), ne, stream);
+        bool src0_sliced = false;
+#if GGML_SYCL_DNNL
+        if (g_ggml_sycl_enable_dnn && ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device()) &&
+            ggml_sycl_gateup_kslice_enabled() && dst->op == GGML_OP_MUL_MAT_ID &&
+            src1->type == GGML_TYPE_F32 && !src0_reordered &&
+            ggml_sycl_dequantize_row_k_slice_supported(src0->type) &&
+            ne10 % (3 * QK_K) == 0) {
+            constexpr int64_t slice_blocks = 3;
+            const int64_t k_slice = slice_blocks * QK_K;
+            const int64_t n_slices = ne10 / k_slice;
+            ggml_sycl_pool_alloc<sycl::half> src0_slab(ctx.pool(), (size_t) row_diff * k_slice);
+            sycl::half * slab = src0_slab.get();
+            for (int64_t s = 0; s < n_slices; ++s) {
+                const bool ok = ggml_sycl_dequantize_row_k_slice(src0->type, src0_dd_i, slab, ne10, row_diff,
+                    s * slice_blocks, slice_blocks, stream);
+                GGML_ASSERT(ok);
+                DnnlGemmWrapper::row_gemm_kslice(ctx, row_diff, src1_ncols, ne10, (int) k_slice,
+                    slab, src1_ptr + s * k_slice, dst_dd_i, stream, s != 0);
+            }
+            src0_sliced = true;
         }
-        const sycl::half *src0_ptr = src0->type == GGML_TYPE_F16
-                                         ? (const sycl::half *)src0_dd_i
-                                         : src0_as_f16.get();
+#endif
+        if (!src0_sliced) {
+            ggml_sycl_pool_alloc<sycl::half> src0_as_f16(ctx.pool());
+            if (src0->type != GGML_TYPE_F16) {
+                scope_op_debug_print scope_dbg_print(__func__, "/to_fp16_sycl", dst, /*num_src=*/2,
+                                                     " : converting src0 to fp16");
+                const to_fp16_sycl_t to_fp16_sycl = ggml_get_to_fp16_sycl(src0->type, dst);
+                GGML_ASSERT(to_fp16_sycl != nullptr);
+                size_t ne = row_diff*ne00;
+                src0_as_f16.alloc(ne);
+                to_fp16_sycl(src0_dd_i, src0_as_f16.get(), ne, stream);
+            }
+            const sycl::half *src0_ptr = src0->type == GGML_TYPE_F16
+                                             ? (const sycl::half *)src0_dd_i
+                                             : src0_as_f16.get();
 
 #if GGML_SYCL_DNNL
-        if (g_ggml_sycl_enable_dnn && ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device())) {
-                DnnlGemmWrapper::row_gemm(ctx,row_diff, src1_ncols , ne10, src0_ptr,
-                                     DnnlGemmWrapper::to_dt<sycl::half>(), src1_ptr, DnnlGemmWrapper::to_dt<sycl::half>(),
-                                      dst_dd_i, DnnlGemmWrapper::to_dt<float>(), stream);
-        }
-        else
+            if (g_ggml_sycl_enable_dnn && ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device())) {
+                    DnnlGemmWrapper::row_gemm(ctx,row_diff, src1_ncols , ne10, src0_ptr,
+                                         DnnlGemmWrapper::to_dt<sycl::half>(), src1_ptr, DnnlGemmWrapper::to_dt<sycl::half>(),
+                                          dst_dd_i, DnnlGemmWrapper::to_dt<float>(), stream);
+            }
+            else
 #endif
-        {
-            const float alpha = 1.0f;
-            const float beta  = 0.0f;
-            SYCL_CHECK(CHECK_TRY_ERROR(dpct::gemm(
-                *stream, oneapi::mkl::transpose::trans,
-                oneapi::mkl::transpose::nontrans, row_diff, src1_ncols, ne10,
-                &alpha, src0_ptr, dpct::library_data_t::real_half, ne00,
-                src1_ptr, dpct::library_data_t::real_half, ne10, &beta,
-                dst_dd_i, dpct::library_data_t::real_float, ldc,
-                dpct::library_data_t::real_float)));
+            {
+                const float alpha = 1.0f;
+                const float beta  = 0.0f;
+                SYCL_CHECK(CHECK_TRY_ERROR(dpct::gemm(
+                    *stream, oneapi::mkl::transpose::trans,
+                    oneapi::mkl::transpose::nontrans, row_diff, src1_ncols, ne10,
+                    &alpha, src0_ptr, dpct::library_data_t::real_half, ne00,
+                    src1_ptr, dpct::library_data_t::real_half, ne10, &beta,
+                    dst_dd_i, dpct::library_data_t::real_float, ldc,
+                    dpct::library_data_t::real_float)));
+            }
         }
     } else {
         ggml_sycl_pool_alloc<float> src0_ddq_as_f32(ctx.pool());

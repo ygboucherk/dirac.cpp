@@ -405,6 +405,93 @@ static void dequantize_row_iq2_s_sycl(const void *vx, dst_t *y, const int64_t k,
 
 
 template <typename dst_t>
+static void dequantize_row_iq1_s_slice_sycl(const void *vx, dst_t *y, int64_t k, int64_t nrows,
+                                             int64_t slice_block, int64_t slice_blocks, dpct::queue_ptr stream) {
+    const int64_t bpr = k / QK_K;
+    dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
+    stream->submit([&](sycl::handler & cgh) {
+        cgh.parallel_for(sycl::nd_range<3>(sycl::range<3>(1, 1, nrows * slice_blocks) * sycl::range<3>(1, 1, 32),
+                                           sycl::range<3>(1, 1, 32)),
+                         [=](sycl::nd_item<3> item_ct1) {
+                             const int64_t g = item_ct1.get_group(2);
+                             const int64_t row = g / slice_blocks;
+                             const int64_t blk = g - row * slice_blocks;
+                             dequantize_block_iq1_s(vx, y, item_ct1, iq1s_grid_gpu,
+                                 row * bpr + slice_block + blk, g);
+                         });
+    });
+}
+
+template <typename dst_t>
+static void dequantize_row_iq2_xxs_slice_sycl(const void *vx, dst_t *y, int64_t k, int64_t nrows,
+                                               int64_t slice_block, int64_t slice_blocks, dpct::queue_ptr stream) {
+    const int64_t bpr = k / QK_K;
+    dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
+    stream->submit([&](sycl::handler & cgh) {
+        cgh.parallel_for(sycl::nd_range<3>(sycl::range<3>(1, 1, nrows * slice_blocks) * sycl::range<3>(1, 1, 32),
+                                           sycl::range<3>(1, 1, 32)),
+                         [=](sycl::nd_item<3> item_ct1) {
+                             const int64_t g = item_ct1.get_group(2);
+                             const int64_t row = g / slice_blocks;
+                             const int64_t blk = g - row * slice_blocks;
+                             dequantize_block_iq2_xxs(vx, y, item_ct1, iq2xxs_grid, ksigns_iq2xs, kmask_iq2xs,
+                                 row * bpr + slice_block + blk, g);
+                         });
+    });
+}
+
+template <typename dst_t>
+static void dequantize_row_iq2_xs_slice_sycl(const void *vx, dst_t *y, int64_t k, int64_t nrows,
+                                              int64_t slice_block, int64_t slice_blocks, dpct::queue_ptr stream) {
+    const int64_t bpr = k / QK_K;
+    dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
+    stream->submit([&](sycl::handler & cgh) {
+        cgh.parallel_for(sycl::nd_range<3>(sycl::range<3>(1, 1, nrows * slice_blocks) * sycl::range<3>(1, 1, 32),
+                                           sycl::range<3>(1, 1, 32)),
+                         [=](sycl::nd_item<3> item_ct1) {
+                             const int64_t g = item_ct1.get_group(2);
+                             const int64_t row = g / slice_blocks;
+                             const int64_t blk = g - row * slice_blocks;
+                             dequantize_block_iq2_xs(vx, y, item_ct1, iq2xs_grid, ksigns_iq2xs, kmask_iq2xs,
+                                 row * bpr + slice_block + blk, g);
+                         });
+    });
+}
+
+template <typename dst_t>
+static void dequantize_row_iq2_s_slice_sycl(const void *vx, dst_t *y, int64_t k, int64_t nrows,
+                                             int64_t slice_block, int64_t slice_blocks, dpct::queue_ptr stream) {
+    const int64_t bpr = k / QK_K;
+    dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
+    stream->submit([&](sycl::handler & cgh) {
+        cgh.parallel_for(sycl::nd_range<3>(sycl::range<3>(1, 1, nrows * slice_blocks) * sycl::range<3>(1, 1, 32),
+                                           sycl::range<3>(1, 1, 32)),
+                         [=](sycl::nd_item<3> item_ct1) {
+                             const int64_t g = item_ct1.get_group(2);
+                             const int64_t row = g / slice_blocks;
+                             const int64_t blk = g - row * slice_blocks;
+                             dequantize_block_iq2_s(vx, y, item_ct1, row * bpr + slice_block + blk, g);
+                         });
+    });
+}
+
+bool ggml_sycl_dequantize_row_k_slice_supported(ggml_type type) {
+    return type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ2_XXS ||
+           type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S;
+}
+
+bool ggml_sycl_dequantize_row_k_slice(ggml_type type, const void *vx, sycl::half *y, int64_t k, int64_t nrows,
+                                      int64_t slice_block, int64_t slice_blocks, dpct::queue_ptr stream) {
+    switch (type) {
+        case GGML_TYPE_IQ1_S:   dequantize_row_iq1_s_slice_sycl(vx, y, k, nrows, slice_block, slice_blocks, stream); return true;
+        case GGML_TYPE_IQ2_XXS: dequantize_row_iq2_xxs_slice_sycl(vx, y, k, nrows, slice_block, slice_blocks, stream); return true;
+        case GGML_TYPE_IQ2_XS:  dequantize_row_iq2_xs_slice_sycl(vx, y, k, nrows, slice_block, slice_blocks, stream); return true;
+        case GGML_TYPE_IQ2_S:   dequantize_row_iq2_s_slice_sycl(vx, y, k, nrows, slice_block, slice_blocks, stream); return true;
+        default: return false;
+    }
+}
+
+template <typename dst_t>
 static void dequantize_row_iq3_xxs_sycl(const void *vx, dst_t *y, const int64_t k,
                                         dpct::queue_ptr stream) {
     const int64_t nb = k / QK_K;
