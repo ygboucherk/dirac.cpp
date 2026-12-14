@@ -6401,7 +6401,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
     if (!ids_cached) {
         ctx.mmid.ids_host.resize(ggml_nbytes(ids));
         sycl::event ev = stream->memcpy(ctx.mmid.ids_host.data(), (const char *) ids->data, ggml_nbytes(ids));
-        ev.wait();
+        ggml_sycl_wait_event(ev);
         ctx.mmid.ids      = ids;
         ctx.mmid.split    = ctx.mmid.cur_split;
         ctx.mmid.n_as     = n_as;
@@ -7033,7 +7033,7 @@ static void ggml_backend_sycl_synchronize(ggml_backend_t backend) try {
     GGML_SYCL_DEBUG("[SYCL] call %s\n", __func__);
     ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *)backend->context;
     const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
-    SYCL_CHECK(CHECK_TRY_ERROR((stream)->wait()));
+    ggml_sycl_wait_event(stream->ext_oneapi_submit_barrier());
 
     GGML_UNUSED(backend);
 }

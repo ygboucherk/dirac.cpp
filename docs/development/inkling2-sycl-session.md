@@ -273,17 +273,19 @@ phases from `GGML_SYCL_MMID_TIMING=1`:
 - oneDNN GEMMs 11.93 s: expert gate_up 5.20, expert down 2.71, and 4.02 for
   dense/attention/mix/router. The rest of the busy time is the dequant,
   MMVQ/DMMV, the attention core and glue.
-- Host: 9.72 s blocked in the per-layer router ids readback (`ev.wait` on the
-  in-order queue, 48 layers, 202 ms each), 0.85 s launching the experts
-  (96 MMIDs, 8.9 ms each), 0.003 s sorting. The remaining 17.6 s is dispatch,
-  scheduler copies, queue submission and the final drain, mostly overlapping
-  the GPU.
+- Host: 9.72 s in the per-layer router ids readback (48 layers, 202 ms
+  each), 0.85 s launching the experts (96 MMIDs, 8.9 ms each), 0.003 s
+  sorting. On this Level Zero runtime `event::wait()` and `queue::wait()`
+  poll at 100% of a core, so the "wait" was host CPU, not sleep: the main
+  thread sat at 77-88% and the process at 97-99% of a core for the whole
+  pass. `ggml_sycl_wait_event()` (poll the event status, sleep 100 us) cuts
+  the main thread to 6-9% and the process to about 30% of a core, with PPL
+  unchanged (5.8858). The rest of the host time is the fill copy and about
+  7% of submission.
 
-Per layer (587 ms average): 202 ms CPU-blocked while the GPU runs attention/
+Per layer (587 ms average): 202 ms host sleep while the GPU runs attention/
 dense/router, 18 ms host sort+launch, 282 ms GPU expert phase (165 ms GEMM +
-117 ms dequant), 104 ms GPU idle/bubble. `perf stat -e task-clock` says the
-pass itself adds only about 7 s of CPU across threads; the host is mostly
-blocked, not computing.
+117 ms dequant), 104 ms GPU idle/bubble.
 
 ```sh
 GGML_SYCL_MMID_TIMING=1 build-sycl/bin/llama-bench -m ... -p 1024 -n 0 -ngl 99 -r 1 --no-warmup -fa off -v
@@ -296,6 +298,31 @@ uses `float4`/`half8` and 32-wide sub-groups, so the vector width is used.
 The 12% of the ~3 TFLOPS FP16 peak comes from occupancy and latency: one
 expert GEMM at N=64 is 36 work-groups on 80 EUs. A second queue cannot fix
 that on this driver (see the negative results below).
+
+### GPU frequency and PL1
+
+`/sys/class/drm/card0/gt/gt0/` exposes the governor state. During a pp1024
+pass `punit_req_freq_mhz` and `rps_cur_freq_mhz` stay at 1200 (RP0), while
+`rps_act_freq_mhz` drops from 1200 to about 900-950 after roughly 6 s. At the
+drop `throttle_reason_pl1` and `throttle_reason_status` become 1; pl2,
+thermal, ratl and prochot stay 0. The package long-term limit
+(`intel-rapl:0:0` `constraint_0`) is 20 W, the short-term limit 55 W.
+
+A GPU-only workload holds 1200 MHz with no sustained PL1: a 56 GB/s memory
+stream (644 GiB at 56.2 GB/s) runs 19 s at 1200 (180/186 samples PL1=0, six
+brief spikes), and the compute probe holds 1200 for 42 s. So the firmware
+does not lower the clock because a kernel waits on RAM; the prefill's
+950 MHz is the 20 W package budget shared with the CPU ring fill (14.6 GB per
+pass) and, before the wait fix, the event spin. `slpc_ignore_eff_freq` is 0
+and `slpc_power_profile` is `[base] power_saving`, but the request stays at
+1200, so the cap is the PL1 throttle, not an efficient-frequency decision.
+After the wait fix the process uses about 30% of a core; one pp1024 run held
+1015 MHz at 57% PL1, so the remaining budget is the GPU, the fill and the
+uncore, not the host spin.
+
+The clock headroom is 950 -> 1200 MHz (up to +26%). The oneDNN GEMMs are
+11.9 s of the 28.2 s pass, so a perfect clock scale is at most about 2.5 s
+(9%), less in practice because the pass is partly memory-latency bound.
 
 ## Negative results
 
@@ -322,6 +349,14 @@ that on this driver (see the negative results below).
   1.38 s to 13.69 s per pp1024 pass: 4 `ext_oneapi_submit_barrier` calls per
   expert at about 0.5 ms each on this Level Zero driver (28.8k events).
   pp512/1024 was 32.1/37.8 against 35.6/39.6 without it. Reverted.
+- Fill-thread E-core pin: a per-fill affinity (the 3 prefetch threads and
+  their 2 workers, via a local `sched_setaffinity` build) does not relieve
+  PL1: pp1024 33.4/33.6 t/s at 933-938 MHz and 91-94% PL1 against
+  33.8-34.8 t/s at 957-1024 MHz and 58-93% PL1 for the default placement.
+  Pinning the whole process to the E-cores is worse (25.0 vs 30.8 t/s at
+  pp512) because it also pins the host submission and compute threads. The
+  package budget is the GPU plus the uncore/DDR, not the P-core boost, so
+  core placement is not a lever. Reverted.
 - Cross-queue concurrency probe (standalone SYCL): one context, two
   in-order queues, one out-of-order queue, a heavy kernel with 1 to 80
   work-groups, and a 1 GiB copy. Two independent kernels take exactly 2x one

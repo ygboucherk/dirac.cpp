@@ -13,12 +13,14 @@
 #ifndef GGML_SYCL_COMMON_HPP
 #define GGML_SYCL_COMMON_HPP
 
+#include <chrono>
 #include <cstddef>
 #include <fstream>
 #include <iostream>
 #include <limits>
 #include <optional>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
@@ -450,6 +452,14 @@ struct ggml_tensor_extra_gpu {
 extern int g_ggml_sycl_use_level_zero_api;
 extern int g_ggml_sycl_bmg_vram_check;
 bool sycl_get_mem_info(int device, size_t * free, size_t * total);
+// event::wait() and queue::wait() spin at 100% of a core on the Level Zero
+// runtime; poll with a short sleep instead, so the host sleeps while the GPU runs
+static inline void ggml_sycl_wait_event(const sycl::event & ev) {
+    while (ev.get_info<sycl::info::event::command_execution_status>() != sycl::info::event_command_status::complete) {
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+}
+
 void * ggml_sycl_malloc_device(size_t size, sycl::queue &q,
                                ggml_sycl_mem_type type = GGML_SYCL_MEM_DIRECT);
 void ggml_sycl_free_device(void *ptr, sycl::queue &q);
@@ -545,7 +555,7 @@ struct ggml_sycl_mmid_schedule {
 
     void wait_prev() {
         if (prev_valid) {
-            prev_event.wait();
+            ggml_sycl_wait_event(prev_event);
             prev_valid = false;
         }
     }
