@@ -188,8 +188,10 @@ The looped model uses `ggml_flash_attn_ext_rows`. The SYCL FA path gathers the
 K/V rows named by the row list into contiguous F16 buffers before the dense
 kernel. The per-head mask patch makes `-fa auto` enable FA for this model; the
 gather is correct, but FA is slower than the manual oneDNN attention path at
-pp1024 (-12% in the head table), so use `-fa off` for prefill speed and
-`-fa on` only when memory is tight. The README head tables carry both rows.
+pp1024: the README head table at `722a43d4c` shows -12% (`43.0` vs `37.7`
+t/s), and the `-r 1` reference after `794a8fdd8` is `49.78` vs `41.99` t/s
+(about -16%). Use `-fa off` for prefill speed and `-fa on` only when memory
+is tight. The README head tables still carry the `722a43d4c` rows.
 
 ## Parallel prefetch
 
@@ -261,7 +263,9 @@ table was 36.0/40.7/33.8/30.8 off and 32.4/35.8/30.7/30.9 on. The `+3%` for
 GPU boost/PL1 state (near 1.2 GHz / 12-13 W at the start, ~1.0 GHz / 8 W
 sustained). An earlier `-r 3` run at `49549bdd2` gave 41.41 +/- 0.31 t/s at
 pp1024; the gate_up K-slice is now default with F16 src1 (see
-`inkling2-sycl-session.md`).
+`inkling2-sycl-session.md`). After `794a8fdd8`, the `-r 1` reference is
+pp512/pp1024 `39.48`/`49.78` t/s `-fa off` and pp1024 `41.99` t/s `-fa on`;
+the README tables are still the `722a43d4c` reference.
 
 ## Output reserve (`n_outputs_max`)
 

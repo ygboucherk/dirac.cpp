@@ -209,14 +209,37 @@ handling. The new kernel reads the sink once per row and adds it once after
 the block reduction; the CPU condition is now `ne[0] == 1 && ne[2] > 1` and
 the SYCL sink matches it. `test-backend-ops -o SOFT_MAX` is 214/214.
 
+Wide softmax rows (`ncols > max work-group`, e.g. attention `ncols=1024`) now
+keep the values in shared memory instead of making repeated global passes
+over `dst`; the shared-memory allocation includes the reduction scratch. The
+`ADD + SOFT_MAX` result feeding the batched KQV matmul is fused: softmax
+writes F16 directly and KQV consumes it, avoiding the F32 score tensor and
+its conversion pass. The pass measured `-r 1 -fa off` pp512 `39.48` / pp1024
+`49.78` t/s and `-fa on` pp1024 `41.99` t/s; one-chunk PPL was `3.4561`
+against CPU `3.4505`.
+
 The `binbcast` add/mul/sub/div run `float4` when the innermost dim is
 contiguous and src1 is either a contiguous vector or one scalar. The L2 clip
 reads the per-head scale during the norm, and the separate mul is folded into
 it. The concat dim1 copy is `float4`; the unary-mul gate is `float4`. The
-`ADD + SOFT_MAX` attention-bias and `MUL + L2_CLIP` chains are fused. The pp
-reference is the README head table at `722a43d4c` (pp1024 43.0 t/s; 42.4 at
-`49549bdd2`; earlier `e9d60ee9f` reference 40.7 t/s), measured before the
-`4969c2a5a` K-slice default (+1.2-1.3% in pp512/pp1024 pairs).
+`ADD + SOFT_MAX` attention-bias and `MUL + L2_CLIP` chains are fused. The
+README head table at `722a43d4c` (pp1024 43.0 t/s; 42.4 at `49549bdd2`;
+earlier `e9d60ee9f` reference 40.7 t/s) predates the `4969c2a5a` K-slice
+default (+1.2-1.3% in pp512/pp1024 pairs) and the `794a8fdd8` attention/glue
+pass (`-r 1` pp512/pp1024 `39.48`/`49.78` t/s `-fa off`, pp1024 `41.99`
+`-fa on`); the README table has not been refreshed.
+
+`794a8fdd8` also changes the Inkling glue: RELBIAS tiles four kv columns per
+work item and reuses the Rcur dot column; CONV processes 16 tokens per work
+item with a sliding input window, writes the recurrent state in the same
+launch, and uses a small per-block halo buffer for the in-place alias case
+instead of copying the whole output; MIX dispatches the actual state-count
+bucket and uses warp reductions; SITU Q8_0 compact uses a 2D grid without the
+64-bit division; the compact MoE epilogue caches row map, scale and weights in
+shared memory. `DnnlGemmWrapper` caches memory objects and passes exec args
+directly to `dnnl_primitive_execute`; the PD cache holds 512 entries. The
+128x64 f32 SIMT down tile with 32 N columns per thread measured `27.29` vs
+`39.58` t/s at pp512 and was reverted.
 
 The fusion audit: the GLU is fused through `ggml_situ_split_q8_0` when the
 down weight is Q2_0 or NVFP4; all 48 layer executions of this model use those
@@ -393,12 +416,13 @@ Rejected experiments (do not retry; full measurements are in
   with EFAULT because the USM pages are not pinnable.
 
 The audit deliberately leaves these scalar: the plain unary ops
-(sigmoid/log/clamp), `scale_f32`, `k_sum_rows_f32`, the conv state kernel
-(only `n_conv-1 = 3` tokens per conv), and the RELBIAS `col` broadcast
-(L1-served). `CTRL_NORM` is dead. The post-head audit pass resolved the dst
-staging removal and gate_up F16 activation cache; the remaining open items
-(B-only prefetch, cache hints/fill pacing, dense tuning, attention/glue
-fusion, device-side MMID) are in `inkling2-sycl-session.md`.
+(sigmoid/log/clamp), `scale_f32`, and `k_sum_rows_f32`. `CTRL_NORM` is dead.
+The post-head audit pass resolved the dst staging removal and gate_up F16
+activation cache; `794a8fdd8` resolved the wide softmax and attention fusion,
+the Inkling glue tiling, SITU division, and oneDNN exec caching. The remaining
+open items (B-only prefetch, cache hints/fill pacing, dense tuning, remaining
+norm+add/norm+matmul/get_rows fusion, device-side MMID) are in
+`inkling2-sycl-session.md`.
 
 ## Why the F16 build was slower pre-ring
 

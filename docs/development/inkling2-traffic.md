@@ -14,9 +14,10 @@ of the build after `72f33fe5b`.
   `RELBIAS`, `CONV` (static and dynamic) and `CTRL_TAIL`. The `CTRL_NORM`
   matcher is unused. A fused kernel reads its external sources and writes the
   final destination; the elided intermediates are not counted. Later fusions
-  (`ADD + SOFT_MAX`, `MUL + L2_CLIP`, the MoE epilogue, topk-moe and the
-  post-head compact SITU/epilogue folds) are listed in Fusion audit / Changes
-  since and are not re-tabulated here.
+  (`ADD + SOFT_MAX`, `MUL + L2_CLIP`, the MoE epilogue, topk-moe, the
+  post-head compact SITU/epilogue folds, and the `794a8fdd8` wide-row softmax
+  and fused SOFT_MAX/KQV path) are listed in Fusion audit / Changes since and
+  are not re-tabulated here.
 - The shapes: `E=2304`, `H=24`, `KV=8`, `D=128`, `FF=1152`, `TOPK=8`,
   `T=1024`, `n_rel=16`, `n_conv=4`.
 - A temporary graph walk (`GGML_SCHED_STATS`) summed the scheduler's per-op
@@ -165,10 +166,15 @@ and fits L3, and the streaming object is the ~100 MB gathered `kq_b` output.
   `(T + n_conv - 1) * ch`.
 - The NVFP4 F16 route and the shared F16 activation cache remove a few more GB
   (not re-tabulated); the measured speed was neutral within the session noise.
-- The float4 softmax is instruction-only (no traffic change). The
+- The old float4 softmax was instruction-only (no traffic change). The
   `ADD + SOFT_MAX` fold removes the `kq + kq_b` pass over the score tensor and
   the `MUL + L2_CLIP` fold removes the clip's separate mul pass; the attention
   core (26.2 GB) and clip/norm (3.9 GB) figures above are not re-tabulated.
+  `794a8fdd8` adds shared-memory values for wide softmax rows (`ncols=1024`)
+  instead of repeated global passes over `dst`, and fuses `ADD + SOFT_MAX`
+  into the batched KQV matmul by writing F16 scores directly, skipping the
+  F32 score materialisation and conversion. The 26.2 GB attention-core figure
+  is now an upper bound; the bytes are not re-tabulated.
 - The host MMID src1 staging now uses the src1 type row size (`7a2fed4f3`):
   the Q8_0 down buffer falls from 36 MiB to 9.6 MiB per MMID and the extra
   non-contiguous copy is gone. Not re-tabulated.
@@ -220,10 +226,13 @@ rms_norm(msg))` + `add`), so the `RMS_NORM RMS_NORM CONCAT` chain does not
 exist. The split avoids the concat copy; the matcher cannot fire.
 
 The softmax is float4 now: four columns per work item, scalar mask loads and
-a float4 dst store, with the sink read once per row. The attention bias add
-is folded into it (`ADD + SOFT_MAX`), which removes the `kq + kq_b` pass over
-the score tensor; the clip scale mul is folded into the L2 clip
-(`MUL + L2_CLIP`), which removes the separate mul pass. The SYCL sink reads
+a float4 dst store, with the sink read once per row. Wide rows (`ncols=1024`)
+use shared memory for the values and the `ADD + SOFT_MAX` result is written
+as F16 directly for the batched KQV matmul, skipping repeated global score
+passes and the F32-to-F16 conversion. The attention bias add is folded into
+softmax (`ADD + SOFT_MAX`), which removes the `kq + kq_b` pass over the score
+tensor; the clip scale mul is folded into the L2 clip (`MUL + L2_CLIP`),
+which removes the separate mul pass. The SYCL sink reads
 `[n_head, n_tokens]` per (head, token), matching the CPU; the CPU one-element
 sink branch was fixed.
 

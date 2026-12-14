@@ -18,14 +18,18 @@ The default route is the fused down plus the library/K-slice gate_up. The host
 gate_up MMID uses the K-slice slab path by default when the width and type gates
 pass (`GGML_SYCL_GATEUP_KSLICE=0` disables it; unset or `=1` enables it); it
 supports F32 and F16 src1, so it engages with the F16 activation cache. The
-tables below predate that
-change and are measured at code `722a43d4c`: they include the post-head gate_up
-F16 activation cache and compact MMID output folds for the SITU and MoE
-epilogue consumers (`722a43d4c`, after `881f5e3eb`), which skip the 72 MiB
-scatter copies and the gate_up per-expert scale MUL where present. Rejected
-experiments (64x64/128x64/64-row tiles, K-split partial-buffer tile, float B
-pack, partial half2, direct row-map dst writes, batched oneDNN, 128x64/256
-fused tile) are recorded in `docs/development/inkling2-sycl-session.md`.
+tables below predate the K-slice default (`4969c2a5a`) and the attention/glue
+pass (`794a8fdd8`) and are measured at code `722a43d4c`: they include the
+post-head gate_up F16 activation cache and compact MMID output folds for the
+SITU and MoE epilogue consumers (`722a43d4c`, after `881f5e3eb`), which skip
+the 72 MiB scatter copies and the gate_up per-expert scale MUL where present.
+Same-session `-r 1` results after `794a8fdd8` are pp512/pp1024 `39.48`/
+`49.78` t/s with `-fa off` and pp1024 `41.99` t/s with `-fa on`; the tables
+are still the `722a43d4c` `-r 3` reference. Rejected experiments
+(64x64/128x64/64-row tiles, K-split partial-buffer tile, float B pack, partial
+half2, direct row-map dst writes, batched oneDNN, 128x64/256 fused tile,
+128x64 f32 down tile) are recorded in
+`docs/development/inkling2-sycl-session.md`.
 
 Flash attention off (`-fa off`):
 

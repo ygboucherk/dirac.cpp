@@ -16,7 +16,9 @@ after `881f5e3eb` (`722a43d4c`) adds the gate_up F16 activation cache and the
 compact SITU and MoE epilogue folds (including the gate_up per-expert scale
 MUL), and records the rejected 64-row tile, K-split and float B pack below.
 The later gate_up cache-locality pass (`4969c2a5a`) makes K-slice default with
-F32/F16 src1 and records the 128x64/256 fused-tile trial below.
+F32/F16 src1 and records the 128x64/256 fused-tile trial below. The
+attention/glue pass (`794a8fdd8`) adds wide-row shared-memory softmax, fused
+softmax-to-KQV F16, tiled Inkling glue, and oneDNN exec caching.
 
 ## Start state
 
@@ -31,9 +33,11 @@ F32/F16 src1 and records the 128x64/256 fused-tile trial below.
   `3194e287a`, `f339f9823`, and docs `39f3577ba`, `06110a15f`, `78e62bb20`;
   the audit follow-up and its docs are `49549bdd2`; the post-head trial pass
   and its docs are `722a43d4c`; the gate_up cache-locality pass is `4969c2a5a`,
-  with docs follow-up `d88491746`.
+  with docs follow-ups `d88491746` and `fd2adb6e9`; the attention/glue pass
+  is `794a8fdd8`.
 - Build `build-sycl`, oneDNN 2026.1, `GGML_SYCL_F16=ON`, `GGML_SYCL_DNNL=on`;
-  after the `4969c2a5a` reconfigure the build stamp reports `4969c2a5a (12787)`.
+  the measured binary reports build stamp `fd2adb6e9 (12789)` (working tree
+  over `fd2adb6e9` including `794a8fdd8`, not rebuilt after the commit).
 
 ## The 350 GFLOPS audit
 
@@ -803,27 +807,34 @@ Tried and left out:
   accuracy cost, and the K-slice win is similar or better without that cost,
   so the experiment was reverted.
 
-## Code audit follow-ups (2026-12-14, no new measurements)
+## Code audit follow-ups (2026-12-14; addressed in 794a8fdd8 unless noted)
 
-A read-only audit of the prefill path noted these unmeasured candidates:
+A read-only audit of the prefill path noted these candidates:
 
 - SIMT down tile re-decodes A per 32-column N tile (2x at pp1024, 4x at
-  pp2048) and uses the scalar f32 inner loop.
-- RELBIAS launches one work item per (kv, token, head) and repeats the
-  16-float dot with no tiling.
-- CONV uses scalar strided history loads, a separate state-copy kernel, and
-  a full memcpy fallback when `conv_direct` is false and `dst != res`.
-- SITU Q8_0 compact kernel does a runtime 64-bit division per block and a
-  32-element transcendental body per work item.
-- Manual attention uses F32 score matrices and per-head oneDNN calls; FA is
-  slower despite lower traffic.
-- `DnnlGemmWrapper::gemm` rebuilds memory wrappers, scratchpad allocation,
-  and an argument map on every call even on a primitive-cache hit.
+  pp2048) and uses the scalar f32 inner loop. Still open; the 128x64 f32 tile
+  with 32 N columns per thread was tried and reverted (slower).
+- RELBIAS launched one work item per (kv, token, head) and repeated the
+  16-float dot with no tiling. Fixed: four kv columns per item and shared Rcur
+  loads.
+- CONV used scalar strided history loads, a separate state-copy kernel, and
+  a full memcpy fallback when `conv_direct` is false and `dst != res`. Fixed:
+  16-token sequential window, fused state store, and a small halo buffer for
+  the in-place alias case.
+- SITU Q8_0 compact kernel did a runtime 64-bit division per block and a
+  32-element transcendental body per work item. Division fixed via a 2D grid;
+  the transcendental body stays full precision.
+- Manual attention used F32 score matrices and per-head oneDNN calls; FA is
+  slower despite lower traffic. Mitigated: wide-row shared-memory softmax and
+  fused SOFT_MAX/KQV F16 write; FA is still slower.
+- `DnnlGemmWrapper::gemm` rebuilt memory wrappers, scratchpad allocation,
+  and an argument map on every call even on a primitive-cache hit. Fixed:
+  cached memory objects, direct exec args, 512-entry PD cache.
 
-These are code-level observations, not benchmarked results; the audit's
-ease and FLOP-gain estimates were estimates, not measurements.
+These were code-level observations; the original ease and FLOP-gain estimates
+were estimates, not measurements.
 
-## Audit fix pass (2026-12-15, uncommitted at measurement time)
+## Audit fix pass (2026-12-15, committed as `794a8fdd8`)
 
 Kept:
 
@@ -866,10 +877,12 @@ Tried and reverted:
 | B-only prefetch / double buffer | +1-3% | M |
 | Gate/up pack dedup (8x) or the down GLU into the B pack | +1-2% | M |
 | Dense wide-N tile / oneDNN tuning | +2-4% | L |
-| Attention/glue fusion audit: relbias+softmax/QK, norm+add | +2-4% | M-L |
+| Remaining glue fusion: norm+add, norm+matmul, `get_rows`/strided `cpy` | +1-2% | M-L |
 | `get_rows`, strided `cpy`, `set_rows` | +1-2% | M |
 | N bucketing | first-run only | S |
-| oneDNN memory/args caching (PD cache is done) | <1% | S |
+| oneDNN memory/args caching (PD cache is done) | done in `794a8fdd8`: memory objects cached, direct exec args, 512-entry PD cache | - |
+| Wide-row shared-memory softmax + SOFT_MAX/KQV F16 fusion | done in `794a8fdd8`: pp1024 49.78 vs 43.0 t/s (`-r 1`), softmax tests 214/214 | - |
+| Inkling glue tiling: RELBIAS/CONV/MIX/SITU/MoE epilogue | done in `794a8fdd8`: see Audit fix pass section | - |
 | K-split the per-matmul tile | rejected post-head: 2/3 split neutral (43.21/43.32 vs 43.32) | - |
 | Down MMID weighted sum / dst staging | done post-head: compact epilogue reads the expert-major buffer through the row map; finish scatter skipped | - |
 | Gate_up compact SITU + scale MUL fold (Q8_0 and F32) | done post-head: supports Q8_0 and F32; all 48 model layer executions use Q8_0; scatter plus scale MUL traffic skipped | - |
@@ -885,26 +898,27 @@ Tried and reverted:
 | K-slice width gate (skip decode and N <= 16/32 prefill) | done; F16 src1 now supported and default | - |
 | K-slice 4+5 superblock split (two GEMMs instead of three) | done; 41.72 vs 40.69 for 3-slice (`-r 1`, direct-dst build); default with F16 src1 (+1.2-1.3% pair) | - |
 | 128x64/256-thread fused tile (32 N cols per thread) | rejected: pp512 +0.4%, pp1024 +0.9%, keeps half2 accuracy cost | - |
+| 128x64 f32 SIMT down tile (32 N cols per thread) | rejected in `794a8fdd8`: 27.29 vs 39.58 t/s at pp512 (slower) | - |
 | Fix quantized src1 row offset in `ggml_sycl_op_mul_mat` (latent outside Inkling) | done (correctness) | - |
 | Q8_0 B pack: one work item per 32-value block (load block once) | done | - |
 | OneDNN PD/primitive cache | done | - |
 
 The audit leaves these scalar on purpose: the plain unary ops
-(sigmoid/log/clamp), `scale_f32`, `k_sum_rows_f32`, the conv state kernel
-(`n_conv-1 = 3` tokens per conv), and the RELBIAS `col` broadcast
-(L1-served); `CTRL_NORM` is dead. `get_rows` copies one element per thread
-for F32/BF16/F16 (a `float4` row copy would help) and two values per thread
-for the quantized types; the Inkling embedding and output volumes are small.
+(sigmoid/log/clamp), `scale_f32`, and `k_sum_rows_f32`; `CTRL_NORM` is dead.
+`get_rows` copies one element per thread for F32/BF16/F16 (a `float4` row copy
+would help) and two values per thread for the quantized types; the Inkling
+embedding and output volumes are small.
 
 K-split is now rejected; the remaining double-digit structural candidates are
 device-side MMID/MMQ-with-ids prefill (XL) and cross-queue overlap (blocked by
 the driver). The README head table at `722a43d4c` (measured before the
-`4969c2a5a` K-slice default; the K-slice pair adds +1.2-1.3% at pp512/pp1024)
-is 43.0 t/s at pp1024 (42.4 at `49549bdd2`); the post-head compact/caching
-folds are worth roughly 1-4% in same-session pairs
-(individual kept pairs: gate cache +2.1%, scale fold +1.0%, epilogue +0.65%;
-not additive). The 3 TFLOPS peak is not reachable without XMX or a better GEMM
-kernel.
+`4969c2a5a` K-slice default and `794a8fdd8`; the K-slice pair adds +1.2-1.3%
+at pp512/pp1024) is 43.0 t/s at pp1024 (42.4 at `49549bdd2`); the `-r 1`
+reference after `794a8fdd8` is pp512/pp1024 `39.48`/`49.78` t/s `-fa off` and
+pp1024 `41.99` t/s `-fa on`. The post-head compact/caching folds are worth
+roughly 1-4% in same-session pairs (individual kept pairs: gate cache +2.1%,
+scale fold +1.0%, epilogue +0.65%; not additive). The 3 TFLOPS peak is not
+reachable without XMX or a better GEMM kernel.
 
 ## Caveats
 
@@ -915,15 +929,16 @@ kernel.
   `f339f9823` did not change the default path (`7a2fed4f3` gave one pp1024 at
   40.58 t/s). The K-slice is now default with F32/F16 src1
   (`GGML_SYCL_GATEUP_KSLICE=0` disables it); the README head table has not
-  been refreshed after `4969c2a5a`, and the K-slice pair adds +1.2-1.3% at
-  pp512/pp1024.
+  been refreshed after `4969c2a5a` or `794a8fdd8`, and the K-slice pair adds
+  +1.2-1.3% at pp512/pp1024. The `794a8fdd8` `-r 1` reference is pp512/pp1024
+  `39.48`/`49.78` t/s `-fa off` and pp1024 `41.99` t/s `-fa on`.
 - The post-head trial pass after `881f5e3eb` (gate_up F16 activation cache,
   compact SITU/epilogue, scale MUL fold) is committed as `722a43d4c`. Its
   same-session pair results are in the Audit trial pass section; the full
   README head run measured `42.96 +/- 0.17` t/s at pp1024 (`-r 3 -fa off`)
   and `38.08 +/- 0.17` t/s at pp512. An earlier cleaned-build run during host
   drift measured `41.74 +/- 0.12` t/s at pp1024.
-- Same pp512 FA off has ranged 31.4-38.1 t/s across sessions. The pp1024
+- Same pp512 FA off has ranged 31.4-39.5 t/s across sessions. The pp1024
   numbers drift by 1-2 t/s between sessions.
 - The GPU starts near 1.2 GHz / 12-13 W and settles around 1.0 GHz / 8 W at
   the package PL1. The first rep is a boost sample, the longer pp2048 rows
@@ -941,7 +956,10 @@ kernel.
   pre-cache one-chunk runs: baseline 6.7998/6.8094 against 6.7479/6.7524, with
   the direct check at ~7e-7 RMS relative error. The F16-src1 check is also
   ~7.2-7.6e-7 RMS relative error; no fresh full-model PPL run was done for
-  the new default K-slice path. The controlled pair for the sink
+  the new default K-slice path. After `794a8fdd8`, one-chunk PPL on a 4 KB
+  text file (`-c 256 --chunks 1 -fa off`) was `3.4561` against CPU `3.4505`;
+  `test-backend-ops -o SOFT_MAX` is 214/214; no multi-chunk PPL rerun was
+  done. The controlled pair for the sink
   fix + float4 + folds is 5.8844 -> 5.8874 on `prompt2.txt` (`-c 256`); the
   sink fix is a small correction in practice. The differences are sum-order
   or dequant rounding, not kernel bugs. The half2 decode stays opt-in.
