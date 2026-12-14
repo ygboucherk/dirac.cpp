@@ -44,20 +44,54 @@ weights + 15.9 activations) and carries 6.26 TFLOP; the glue (relative bias,
 short conv, loop control, mix, clip/norm, gate, norms) is 39.0 GB and carries
 almost no FLOPs.
 
+## FLOPs inventory
+
+A temporary node dump of one pp1024 pass (48 splits, 10,533 nodes, 1,166
+`MUL_MAT` and 96 `MUL_MAT_ID`) gives the exact GEMM arithmetic:
+
+| group | TFLOP |
+|---|---:|
+| MoE expert GEMMs (96 MMIDs) | 6.262 |
+| attention projections | 2.646 |
+| attention core (QK^T + AV) | 0.618 |
+| loop controllers | 0.116 |
+| relative-bias table | 0.039 |
+| router | 0.029 |
+| mix | 0.006 |
+| **GEMM total** | **9.716** |
+
+The non-GEMM arithmetic is about 30 Gop: softmax 8.5, GLU (SiTU + Q8_0) 4.5,
+MUL 3.8, RMS_NORM 3.2, UNARY 3.1, ADD 2.8, SSM_CONV 2.6, and the rest 1.5.
+
+The dequant is 50.21 G weight elements per pass, about 170.6 Gop at 2-5
+integer ops per element: iq2_xxs 16.99 G, q2_0 15.29, iq2_xs 7.47, iq1_s
+5.44, iq2_s 2.72, nvfp4 1.02, q8_0 0.86, q6_K 0.25, q5_K 0.09, q4_K 0.07,
+iq3_xxs 0.02. The F16 temp is 200.8 GB write+read (135.6 GB with the default
+down fusion).
+
+The executed arithmetic is therefore about 9.92 TFLOP-equivalent (9.716 GEMM +
+0.030 elementwise + 0.171 dequant), or 9.49 GFLOP per token. The dequant
+arithmetic is only 1.7% of the GEMM; its cost is the 200.8 GB of traffic, not
+the ops.
+
 ## Arithmetic intensity
 
-The pass is 9.64 TFLOP: MoE 6.26, attention projections 2.64, attention core
-0.62, loop control 0.09, router 0.03, the rest negligible.
+The pass is 9.64 TFLOP by the model below (the exact dump above is 9.716,
+within 1%): MoE 6.26, attention projections 2.64, attention core 0.62, loop
+control 0.09, router 0.03, the rest negligible.
 
-- `-fa off`: 9.64 / 102.1 = **94 FLOP/byte**
-- `-fa on`: 9.64 / 77.9 = **124 FLOP/byte**
+- `-fa off`: 9.64 / 102.1 = **94 FLOP/byte** for the base table
+- `-fa on`: 9.64 / 77.9 = **124 FLOP/byte** for the base table
 
-The machine balance at 3 TFLOPS FP16 and about 30 GB/s is ~100 FLOP/byte, so
-the pass sits near the balance on paper. The achieved rates are far below both
-rooflines: 9.64 TFLOP / 26.8 s = 360 GFLOPS (12% of the FP16 peak) and
-102 GB / 26.8 s = 3.8 GB/s (13% of the DDR bandwidth). The pass is
-latency/occupancy/fill bound, not bandwidth bound. That is why the byte
-reductions in the fusions were speed-neutral.
+These ratios exclude the F16 temp and the MMID packs. With the current default
+down fusion the GPU-visible total is about 272 GB (102.1 base + 135.6 temp +
+31.3 packs + 3.3 src1), so the real intensity is about 35 FLOP/byte; with the
+unfused down it is 9.64 / 337.5 = 28.6. Both are well below the ~100 FLOP/byte
+machine balance at 3 TFLOPS and 30 GB/s, so the pass is bandwidth-bound on
+paper. At the current head (pp1024 40.7 t/s, 25.2 s) that is about 10.8 GB/s
+(44% of the 24.5 GB/s measured peak) and 383 GFLOPS (13% of the FP16 peak).
+The pass is not saturated on either roofline; it is latency/occupancy/fill
+bound, which is why the byte reductions in the fusions were speed-neutral.
 
 ## What is not counted
 

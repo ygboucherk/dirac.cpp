@@ -57,10 +57,11 @@ context destructor, after the queue drains, because a queued command may still
 read it. It is limited to `dst->op == GGML_OP_MUL_MAT` and `src1->type == F32`,
 so the per-expert `MUL_MAT_ID` loop is not cached.
 
-The NVFP4 expert downs ask for BF16 accumulation (`ggml_prec_set_acc`). The F16
-route's accumulator is F32, which is more precise, and the NVFP4 -> F16 dequant
-is exact, so the F16 route is used for them too. That halves the down temp
-traffic versus the F32 SGEMM.
+The NVFP4 expert downs ask for BF16 accumulation (`ggml_prec_set_acc`). The
+fused down accumulates in F32, which is more precise, and the NVFP4 -> half
+decode is exact, so the request is met. When the fused route declines, the
+library F16 route is the fallback; it also accumulates in F32 and its NVFP4 ->
+F16 conversion is exact.
 
 Both changes are correct (the 16-token prefix matches; PPL `4.5033` vs
 `4.5027`) and speed-neutral within the session noise.
@@ -148,17 +149,18 @@ Same host, `-fa off`, `-r 1` (single runs on a shared machine):
 
 The grouped route is used only while the average routed width is at most 16
 (pp256); above that the per-expert per-matmul route is used. The per-matmul
-tile also requires more than 16 columns, so the 16-wide down experts stay on
-the library GEMM at pp256. The grouped route alone is the best pp256 (26.81);
+tile also requires more than 16 columns, so the 16-wide down experts take the
+tiled MMVQ path (N <= 32) at pp256. The grouped route alone is the best pp256
+(26.81);
 the combined config is 26.43 there and 33.09/35.96 at pp512/1024. Without the
 width gate the grouped route lost about 7% at pp1024 (34.83), which is why
 the gate exists. The grouped route stays behind its env; the MoE down is the
 only default fused route.
 
 The table predates the default down route. On the current build the base column
-already contains the fused down; one warm pp1024 is 40.33 t/s against 40.10
-+- 0.21 for the eager down, so the time is neutral and the win is the 65 GB of
-traffic.
+already contains the fused down; the README head is 40.7 t/s. An earlier
+same-session pair measured 40.33 against 40.10 +- 0.21 for the eager down, so
+the time is neutral and the win is the 65 GB of traffic.
 
 A 128x64 tile with 512 threads was measured and is slower
 (22.3/29.3/31.6 t/s), so the tile stays 128x32 with 256 threads.
@@ -172,9 +174,11 @@ pp256/512/1024, against 26.21/32.77/35.97 for the library route. The A temp,
 the Npad padding and the pack/copy ate the GEMM win. Do not revive it
 without a fused A.
 
-PPL: grouped 5.8628, per-matmul 7.7410 against 7.7726, down-fused per-matmul
-5.8749 against 5.8692. The NVFP4 `fg_stage_a` pair order was corrected to
-match the int8 branch.
+PPL: grouped 5.8628, per-matmul 7.7410 against 7.7726, and an earlier
+down-fused per-matmul 5.8749 against 5.8692. That 5.8749 predates the current
+default down: the f32 default is 5.8998 against 5.8943 eager, and the half2
+accumulator is wrong (PPL 6562). The NVFP4 `fg_stage_a` pair order was
+corrected to match the int8 branch.
 
 ## Glue and MMID vectorization
 
@@ -201,7 +205,7 @@ contiguous and src1 is either a contiguous vector or one scalar. The L2 clip
 reads the per-head scale during the norm, and the separate mul is folded into
 it. The concat dim1 copy is `float4`; the unary-mul gate is `float4`. The
 `ADD + SOFT_MAX` attention-bias and `MUL + L2_CLIP` chains are fused. The
-current pp reference is the README head table at `730ce1c9a`.
+current pp reference is the README head table at `e9d60ee9f`.
 
 The fusion audit: the GLU is already fused through
 `ggml_situ_split_q8_0` (the down consumes Q8_0), so the remaining GLU-into-down
@@ -236,12 +240,13 @@ matcher reports no norm and the fused call gets `clamp = nullptr`. norm+add,
 norm+matmul, `get_rows` and the strided `cpy` are the other unfused chains.
 
 The MMID routes are the fused MMVQ for decode, the device-scheduled grouped GEMM
-while an expert holds about one tile, and the host path otherwise. At pp1024 the
-device route declines (no XMX, about 64 rows per expert against the 16-row SIMT
-gate), so the host path runs: ids readback, host counting sort, pack, one library
-GEMM per expert, scatter. The CUDA backend instead takes an MMQ/MMVQ kernel with the
-ids as an argument (one launch, ids compacted on the device); SYCL has no
-MMQ-with-ids prefill path.
+while an expert holds about one tile, and the host path for the rest. At pp1024
+the device route declines for the gate_up (no XMX, about 64 rows per expert
+against the 16-row SIMT gate), so the gate_up runs the host path: ids readback,
+host counting sort, pack, one library GEMM per expert, scatter. The down is the
+fused per-matmul route by default (next paragraph). The CUDA backend instead
+takes an MMQ/MMVQ kernel with the ids as an argument (one launch, ids compacted
+on the device); SYCL has no MMQ-with-ids prefill path.
 
 The MoE down projection is fused by default: src1 is Q8_0 and the weight is
 Q2_0/NVFP4, so it uses the Q8_0 B pack and the f32 accumulator. It removes the
@@ -258,8 +263,9 @@ The audit deliberately leaves these scalar: the plain unary ops
 ## Why the F16 build was slower pre-ring
 
 Historical: this was measured with the experts on the GPU (`-ncmoe 99`),
-before the whole-layer ring. The current build is `GGML_SYCL_F16=ON`; the
-library F16 route is the default, and the NVFP4 downs use it too.
+before the whole-layer ring. The current build is `GGML_SYCL_F16=ON`. The
+library F16 route is the default for the gate_up and the dense projections; the
+NVFP4 down is the fused default, with the library F16 route as its fallback.
 
 The Alder Lake GT2 iGPU has no XMX matrix engines. In
 `ggml-sycl/fused-gemm.hpp` the ADL target is assigned `FG_AOT_SG 0`. As a
@@ -279,7 +285,9 @@ For that configuration the F16 build was kept off.
 
 `ggml_sycl_supports_mmq()` is also hard-coded to false because of accuracy
 issues. The MoE MMVQ kernels that support IQ1_S/IQ2_XXS/Q2_0 are decode paths
-only (`ne12 == 1`), so they do not cover prefill.
+only (`ne12 == 1`), so they do not cover prefill. The MMQ kernel itself
+implements Q4_0..Q6_K only; the IQ1_S/IQ2/Q2_0 DP4A variants exist in CUDA's
+`mmq.cuh`, so an MMQ-with-ids prefill port needs those too (XL).
 
 ## Historical pp1024 measurements (per-group cache)
 

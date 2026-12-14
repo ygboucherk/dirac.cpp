@@ -38,7 +38,8 @@ Flash attention on (`-fa on`):
 
 The later Inkling 2 vectorization (softmax, elementwise, L2 clip, concat,
 unary-mul) and the `ADD + SOFT_MAX` / `MUL + L2_CLIP` folds are at or above
-the old table at pp512-1024. The `-fa off` pp2048 and pp2048 `-ub 2048` rows
+the `730ce1c9a` table at pp512-1024 (34.5/38.4). The `-fa off` pp2048 and
+pp2048 `-ub 2048` rows
 are lower than the `93865cad3` table in this session (33.8/30.8 against
 36.2/36.3) with the same memory footprint; the `-fa on` pp2048 is slightly
 higher (30.7 against 29.1). This is consistent with the session thermal/power
@@ -138,10 +139,9 @@ Flash attention on (`-fa on`):
 | pp2048 | 27.01 | 2331 MiB | 9724 MiB |
 | pp2048 -ub 2048 | 27.08 | 3052 MiB | 10445 MiB |
 
-The grouped route is now used only while the average expert width is at most
-16; above that the per-expert per-matmul route is used. The `MMID_SIMT=1`
-column above is the pre-gate measurement, so its pp1024 row is no longer the
-selected route.
+The grouped `MMID_SIMT=1` route is used only while the average expert width is
+at most 16; above that the per-expert per-matmul route is used. The grouped
+numbers are in the session doc, not in the table above.
 
 The gate_up route is neutral against the head table, not a speed win. The
 same-session `-r 1` A/B is a wash (pp256 25.81 vs 26.31, pp512 33.80 vs

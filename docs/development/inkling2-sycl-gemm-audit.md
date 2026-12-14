@@ -83,7 +83,9 @@ vector peak at 1.05 GHz is about 1.3 TFLOPS. The GPU is busy but stalled.
 
 The expert path dequantizes each routed expert to F16 and feeds oneDNN. About
 10680 `to_fp16` conversions were logged in a pp512 bench process, about 5340
-per ubatch, roughly 86 GB of extra F16 write+read traffic per ubatch. The loop
+per ubatch, roughly 86 GB of extra F16 write+read traffic per ubatch (historical
+estimate; the current exact count is 200.8 GB write+read, or 135.6 GB with the
+default down fusion; see `inkling2-traffic.md`). The loop
 expansion repeats this for blocks 6..17. Caching the F16 weights is not
 possible: one layer of F16 weights is about 2.2 GB.
 

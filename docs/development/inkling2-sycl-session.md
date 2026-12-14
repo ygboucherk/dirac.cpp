@@ -8,7 +8,8 @@ the attention-bias and L2-clip folds, and the fusion audit (the GLU is
 already fused, the CTRL_NORM matcher is dead, the down + weighted sum is
 fused). The code details are in `inkling2-sycl.md`; the historical GEMM audit
 is in `inkling2-sycl-gemm-audit.md`. This file is the session state, the
-measurements, and the remaining work.
+measurements, and the remaining work. Updated 2026-12-14: the MoE down
+projection is the default fused route.
 
 ## Start state
 
@@ -44,9 +45,10 @@ The causes, in order:
 1. Every expert GEMM materializes the weight as F16 first. The temp is 15.9
    MB per expert pair; over 6144 pairs per ubatch that is 200.8 GB write+read
    (gate_up 130.5, down 65.2, dense 5.2; see `inkling2-traffic.md`). The down is
-   fused by default now, so the current temp is 135.6 GB. The F16 temp halves
-   the arithmetic intensity from ~64 to ~31 FLOP/byte, so the expert roofline
-   drops from ~1.9 to ~0.9 TFLOPS.
+   fused by default now, so the current temp is 135.6 GB. The full F16 temp
+   halves the expert GEMM intensity from ~64 to ~31 FLOP/byte, so the expert
+   roofline drops from ~1.9 to ~0.9 TFLOPS. The default down fusion removes
+   65 GB of it; the gate_up carries most of the remaining 135.6 GB.
 2. The MoE is 128 narrow GEMMs per MMID, N~64, launched serially. At a 64x64
    oneDNN tile that is 36 work-groups for 80 EUs; the device is underfilled.
 3. The backend uses a single in-order queue. Dequant, GEMM, dequant, GEMM
@@ -83,11 +85,12 @@ The improvement table from the audit, with the session status:
 
 `ggml/src/ggml-sycl/fused-gemm.cpp`:
 
-- `fg_simt_tile<block_q_t, reordered, BN, WG>`: 128 rows x 32 columns with
-  256 threads, A decoded in the tile, B from the packed activation, dot in
-  `half2`. The dot loads one `half8` of A per 8 K and two `half8` of B per K,
-  and sums 16 K in `half2` before the f32 widen. The A tile is padded to 40
-  halves (`FG_SIMT_A_STRIDE`) so the loads stay 16-byte aligned and the 16
+- `fg_simt_tile<block_q_t, reordered, BN, WG, ACC_F32>`: 128 rows x 32 columns
+  with 256 threads, A decoded in the tile, B from the packed activation, dot in
+  `half2` for the gate_up and `float2` for the down. The dot loads one `half8`
+  of A per 8 K and two `half8` of B per K, and sums 16 K before the f32 widen.
+  The A tile is padded to 40 halves (`FG_SIMT_A_STRIDE`) so the loads stay
+  16-byte aligned and the 16
   rows of a warp spread over 8 SLM banks instead of 2. The B stage loads one
   `half8` per packed column instead of one half per column. `fg_simt_launch`
   (grouped, row map) and `fg_simt_launch_plain` (per-matmul, `dst[n*ldd+m]`).
@@ -108,17 +111,18 @@ The improvement table from the audit, with the session status:
 - `FG_SIMT_BN=32`, `FG_SIMT_WG=256`, `FG_SIMT_GROUPED_MAX_AVG=16`.
 - `ggml_sycl_build_mmid_schedule` takes the tile width `bn`.
 - `fg_stage_a` for NVFP4 now uses the int8 branch pair order.
-- The type gate allows Q2_0/NVFP4 when `K % 64 == 0`; the gather mask keeps
-  them off by default.
+- The type gate allows Q2_0/NVFP4 when `K % 64 == 0`; the gather mask gates
+  only the XMX path, and the per-matmul down is default.
 
 Dispatch:
 
 - `GGML_SYCL_FG_SIMT=1`: per-matmul fused, N > 16 and N <= 128.
 - `GGML_SYCL_MMID_SIMT=1`: grouped fused, only while the average routed
   width is <= 16, and never for Q2_0.
-- `GGML_SYCL_XMX_GATHER_TYPES=131071`: enables the Q2_0/NVFP4 downs. NVFP4
-  is correct in both paths; Q2_0 is correct in the per-matmul path but wrong
-  in the grouped path, so the grouped path declines it.
+- `GGML_SYCL_XMX_GATHER_TYPES=131071`: enables the XMX/grouped Q2_0/NVFP4
+  paths. The per-matmul down is default and does not need it. NVFP4 is correct
+  in both paths; Q2_0 is correct in the per-matmul path but wrong in the
+  grouped path, so the grouped path declines it.
 - With both envs, small N uses the grouped route, large N the per-expert
   per-matmul route. The batched oneDNN env was removed.
 
@@ -174,8 +178,9 @@ vs 37.37; neutral. (Historical; the current default down route is in the
 down-only section below.)
 
 PPL: baseline 5.8692; grouped 5.8628; per-matmul 7.7410 against 7.7726 on
-the longer text; down fused 5.8749; NVFP4 grouped 5.8724; Q2_0 grouped
-200058 (wrong, so it is declined).
+the longer text; the earlier down fused 5.8749 (historical; the current
+default down is 5.8998, the half2 down 6562); NVFP4 grouped 5.8724; Q2_0
+grouped 200058 (wrong, so it is declined).
 
 `test-backend-ops -o MUL_MAT_ID -b SYCL0`: 206/207 with the grouped/per-matmul
 paths (the `q1_0` pre-existing failure), then the pre-existing `f8_e4m3`
@@ -261,10 +266,11 @@ dispatches 2,346 SYCL nodes; the device sees about 23,152 kernel scopes
 The amplification is the expert MMID path: 96 MMID nodes (48 gate_up + 48
 down) loop over up to 128 experts and launch one GEMM per non-empty expert,
 7,204 in total. Of the 8,084 `mul_mat` calls, 5,965 log two `to_fp16`
-conversions (src1 activation and src0 weight) and 136 log one. The wide
-chunks take the library GEMM, which dequantizes the full expert weight to F16
-per call: that is the src0 part of the 12,066 conversions and the 200.8 GB temp
-round trip (135.6 GB with the default down fusion).
+conversions (src1 activation and src0 weight) and 136 log one. The gate_up
+wide chunks take the library GEMM, which dequantizes the full expert weight
+to F16 per call: that is the src0 part of the 12,066 conversions and the
+200.8 GB temp round trip (135.6 GB with the default down fusion; the down
+chunks are fused now).
 
 CPU/GPU split, same pass shape (36.3 t/s, 28.2 s wall). GPU render busy from
 `/proc/<pid>/fdinfo` (`drm-engine-render`), oneDNN GEMM from
@@ -285,9 +291,10 @@ phases from `GGML_SYCL_MMID_TIMING=1`:
   unchanged (5.8858). The rest of the host time is the fill copy and about
   7% of submission.
 
-Per layer (587 ms average): 202 ms host sleep while the GPU runs attention/
-dense/router, 18 ms host sort+launch, 282 ms GPU expert phase (165 ms GEMM +
-117 ms dequant), 104 ms GPU idle/bubble.
+Per layer (587 ms average, before the default down fusion): 202 ms host sleep
+while the GPU runs attention/dense/router, 18 ms host sort+launch, 282 ms GPU
+expert phase (165 ms GEMM + 117 ms dequant), 104 ms GPU idle/bubble. The down's
+dequant is gone now; the total is neutral.
 
 ```sh
 GGML_SYCL_MMID_TIMING=1 build-sycl/bin/llama-bench -m ... -p 1024 -n 0 -ngl 99 -r 1 --no-warmup -fa off -v
@@ -313,7 +320,7 @@ to BN=64 with the same gate gave 20.33 t/s: the wider tile halves the A restagin
 but the grouped SIMT tile at 64 rows is still about 1.8x behind the oneDNN F16 GEMM.
 Tuning the current tile cannot close that, so the host path stays.
 
-Same pass, two related negatives:
+Same pass, three related negatives:
 
 - Ring depth: `LLAMA_STREAM_CACHE_DEPTH=3` (4 slots, 1628.94 MiB bank) is 81.4% GPU
   busy against 81.8% at depth 2 (3 slots, 1221.70 MiB), so the ticket fill join is
@@ -324,23 +331,32 @@ Same pass, two related negatives:
   dispatch outside the MMID is about 1 s per pass, so batching the dequant launches
   would save about 0.16 s, not the 3 s a naive per-call estimate suggested. Without the JIT skip
   the per-call numbers are 10-30x too high.
+- Split input copy: implementing the 4-arg `cpy_tensor_async` (host -> SYCL)
+  gave 34.51 t/s and 80.5% GPU busy (5.61 s idle) against 81.8% and 4.86 s
+  idle. No gain:
+  `ggml_backend_sched_copy_input` still waits on the single input buffer
+  (`n_copies = 1`) before reuse, so the host stays at most one split ahead.
+  Reverted.
 
 The ~5 s that `GGML_SCHED_TIMING` reports above the per-op total is the first-pass
 SYCL JIT, not a per-split cost: with the first graph execution skipped, the split
 prologue is 0.0 ms, the per-node loop 7 ms, and the split total (11.2 s per pass)
 equals the node dispatch (MMID 10.5 s, 9.6 s of it the overlapped ids readback wait;
 `MUL_MAT` 0.45 s; the rest 0.2 s). The same applies to the `--no-warmup -r 1` pp1024
-numbers used earlier in this file and in the README: pp1024 is 39.57 t/s with a
-warmup against 33-37 without, so those tables carry the JIT. The build only
-AOT-compiles the joint_matrix combinations; the other kernels JIT on first use. A
-warmup pass or a full AOT build removes it.
+numbers earlier in this file: pp1024 is 39.57 t/s with a warmup against 33-37
+without, so those tables carry the JIT. The README table is `-r 3` and warm.
+The build only AOT-compiles the joint_matrix combinations; the other kernels
+JIT on first use. A warmup pass or a full AOT build removes it.
 
 The CUDA backend has no such round trip: `ggml_cuda_mul_mat_id` takes an
 MMQ/MMVQ/MMF kernel with the ids as an argument (one launch for all experts, ids
 compacted on the device by `mmid.cu`), and the host-sort path is only the fallback
-that cannot be graph-captured. SYCL has the fused MMVQ for decode and the host path
-for prefill, but no MMQ-with-ids prefill path. Porting it means a grouped MMQ tile
-that consumes the device schedule; the grouped SIMT result above is the bar.
+that cannot be graph-captured. SYCL has the fused MMVQ for decode, the host
+path for the gate_up prefill, and the fused per-matmul down, but no
+MMQ-with-ids prefill path. The SYCL MMQ kernel implements Q4_0..Q6_K only and
+`ggml_sycl_supports_mmq()` is false; the IQ1_S/IQ2/Q2_0 DP4A variants are
+CUDA-only. A port needs those decode paths too, so it is XL, not L; the grouped
+SIMT result above is the risk signal.
 
 ## Down-only fused decode (default, bandwidth win)
 
@@ -363,8 +379,9 @@ Correctness:
   That is acceptable for the gate_up (PPL 5.9336 with `GGML_SYCL_FG_SIMT=1`) but
   the down derailed the loop model: `[1]7.06, [2]1188, [3]6562`, PPL 6562. The
   first chunk was normal; the recurrent state amplified the error from chunk 2.
-- A fused-vs-eager check on the same pass (`GGML_SYCL_FG_SIMT_CHECK=1`) showed the
-  kernel was close: RMS relative error 3e-4, mean absolute 0.3-0.8 on values
+- A fused-vs-eager check on the same pass (`GGML_SYCL_FG_SIMT_CHECK=1`, Q2_0
+  experts; the NVFP4 layer is covered by the PPL run) showed the kernel was
+  close: RMS relative error 3e-4, mean absolute 0.3-0.8 on values
   around 3000, max 1.5%. That is half precision, not a layout bug. The check must
   copy the pooled device buffers to the host before the compare; reading the
   pool pointer on the host faults.
@@ -548,7 +565,7 @@ The clock headroom is 950 -> 1200 MHz (up to +26%). The oneDNN GEMMs are
 | `get_rows`, strided `cpy`, `set_rows` | +1-2% | M |
 | B-only prefetch / double buffer | +1-3% | M |
 | N bucketing / PD cache | first-run only | S |
-| Make the N dispatch the default (still needs both envs) | +1% at pp512 | S |
+| Make the gate_up N dispatch the default (still needs both envs) | +1% at pp512 | S |
 
 The audit leaves these scalar on purpose: the plain unary ops
 (sigmoid/log/clamp), `scale_f32`, `k_sum_rows_f32`, the conv state kernel
@@ -557,15 +574,15 @@ The audit leaves these scalar on purpose: the plain unary ops
 for F32/BF16/F16 (a `float4` row copy would help) and two values per thread
 for the quantized types; the Inkling embedding and output volumes are small.
 
-The only double-digit candidates are the K-split and the overlap. The
-realistic next target is pp1024 ~40-42 t/s; the 3 TFLOPS peak is not
-reachable without XMX or a better GEMM kernel.
+The only double-digit candidates are the K-split and the overlap. The head is
+already 40.7 t/s at pp1024; the next target is ~42-44 t/s. The 3 TFLOPS peak
+is not reachable without XMX or a better GEMM kernel.
 
 ## Caveats
 
 - `-r 1` numbers are noisy on the shared machine. The README table is the
-  `-r 3` reference and was measured at `730ce1c9a`.
-- Same pp512 FA off has ranged 31.4-34.5 t/s across sessions. The pp1024
+  `-r 3` reference and was measured at `e9d60ee9f`.
+- Same pp512 FA off has ranged 31.4-36.0 t/s across sessions. The pp1024
   numbers drift by 1-2 t/s between sessions.
 - The GPU starts near 1.2 GHz / 12-13 W and settles around 1.0 GHz / 8 W at
   the package PL1. The first rep is a boost sample, the longer pp2048 rows
@@ -577,7 +594,9 @@ reachable without XMX or a better GEMM kernel.
   fine. Restoring `policy0/scaling_max_freq` to 4400000 returned pp512 to the
   32-35 range. Check `cpu0` before trusting a slow run.
 - The PPL is model-sensitive: default 5.8692; glue 5.8948; f32 fused 5.8986;
-  half2 decode 5.9432. The controlled pair for the sink fix + float4 + folds
+  half2 decode 5.9432. The current default down is 5.8998 against 5.8943 eager;
+  the half2 accumulation on the down is 6562, separate from the half2 decode.
+  The controlled pair for the sink fix + float4 + folds
   is 5.8844 -> 5.8874 on `prompt2.txt` (`-c 256`); the sink fix is a small
   correction in practice. The differences are sum-order or dequant rounding,
   not kernel bugs. The half2 decode stays opt-in.

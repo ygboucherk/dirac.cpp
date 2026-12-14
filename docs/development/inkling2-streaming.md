@@ -148,15 +148,13 @@ The ring stores raw host bytes. There is no CPU conditioning and no Q8_0 or F32
 bank mode.
 
 The Q2_0/NVFP4 grouped GEMM is F32-activation only. Q8_0 expert activations
-(`GGML_PREC_Q8`) are dequantized to F32 first. The dequant is gated on the
-grouped support, so it only runs when the grouped path is available. On an XMX
-device the down experts can then use the grouped path; on the Iris Xe the XMX
-combos are 0x0, so the grouped path is not selected by default and the
-per-expert library fallback runs. That fallback now uses the F16 route for the NVFP4 downs (the
-dequant is exact); the grouped XMX path still uses F32 activations because its
-A-stage takes F32, while the library fallback can use the F16 route. The
-Q2_0/NVFP4 gather bits stay off by default; with them on, a wrong
-plain Q2_0 x Q8_0 path is selected.
+(`GGML_PREC_Q8`) are dequantized to F32 first, and the dequant is gated on the
+grouped support. On an XMX device the down experts can use the grouped path; on
+the Iris Xe the XMX combos are 0x0. The MoE down is the per-matmul fused route
+by default on the no-XMX path (Q8_0 B pack, f32 accumulator), so it does not
+need the gather bits and the per-expert library F16 fallback no longer runs for
+the down. The gather bits stay off by default; they only select the grouped/XMX
+path, and the Q2_0 grouped path is wrong on the loop model, so it declines.
 
 ## Prefetch depth
 
@@ -240,8 +238,8 @@ pass is fill-bound. On build `0ef509447` the two are within noise (35.7 vs
 produced coherent text.
 
 These are pre-FA numbers. The current table is the README head table at
-`730ce1c9a` (code `40934b1cf`); `-fa off` pp512 34.5, pp1024 38.4, pp2048
-32.4, `pp2048 -ub 2048` 30.6, and `-fa on` 31.5/34.2/29.8/29.6 t/s. The
+`e9d60ee9f` (code `279d0f639`); `-fa off` pp512 36.0, pp1024 40.7, pp2048
+33.8, `pp2048 -ub 2048` 30.8, and `-fa on` 32.4/35.8/30.7/30.9 t/s. The
 `+3%` for `-ub 2048` does not reproduce there; the longer row is the most
 sensitive to the GPU boost/PL1 state (near 1.2 GHz / 12-13 W at the start,
 ~1.0 GHz / 8 W sustained).
@@ -306,7 +304,8 @@ The gate/up and down expert matmuls of one layer use the same router ids, so the
 SYCL backend reads the ids back and counts the routed rows once per layer use,
 not twice. The schedule (ids copy, expert counts and offsets, routed rows and a
 skipped flag, grouped tile schedule) lives in `ggml_sycl_mmid_schedule`.
-This is the default host path; `GGML_SYCL_MMID_SIMT=1` uses the device-side
+This is the default host path for the gate_up MMID; the down is the fused
+per-matmul route by default. `GGML_SYCL_MMID_SIMT=1` uses the device-side
 schedule instead (see `inkling2-sycl.md`).
 
 The schedule is valid only for the split it was built in: a later split can
