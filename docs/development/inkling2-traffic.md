@@ -102,8 +102,30 @@ bound, which is why the byte reductions in the fusions were speed-neutral.
   is 135.6 GB (gate_up + dense); 200.8 GB is the unfused down.
 - The CPU ring fill: about 15 GB from disk plus the ring write, on the CPU,
   sharing the same DDR.
-- Cache hits: the small tensors are L2/L3 resident; the 100 MB bias table and
-  the 96 MB score matrix are not.
+- Cache hits: the small tensors are L2/L3 resident. The relative-bias source
+  table is 16 x 1024 F32 = 64 KiB and fits L2; Rcur is 16 x 24 x 1024 F32 =
+  1.5 MiB and fits L3. The gathered `kq_b` output (about 100 MB F32) and the
+  score matrix are not resident.
+
+## Cache residency
+
+`clinfo` reports a 480 KiB global memory cache (L2), 64 KiB local memory and
+a 512 max work-group; `lscpu` reports 12 MiB L3 shared with the CPU. The
+relevant working sets are:
+
+- gate_up F16 temp: 10.1 MiB per expert (130.5 GB write+read per pass), 21x
+  the L2 and about 85% of the L3;
+- MMID staging buffers: 72 MiB each for gate_up and down `src1`/`dst`, 6x
+  the L3; the down Q8_0 `src1` buffer is now 9.6 MiB after `7a2fed4f3`;
+- packed B for the fused tile: 144 KiB for the down, 288 KiB for the gate_up;
+- down weights: 0.71 MiB for a Q2_0 expert, 1.49 MiB for the NVFP4 layer.
+
+The gate_up K-slice (`3194e287a`, opt-in) keeps the same 130.5 GB temp traffic
+but uses a 3.5 MiB slab per expert. The MMID staging buffers and the temp
+account for most of the traffic that cannot be cache resident; the small
+packed B buffers fit L2 when not evicted. The relative-bias source table is
+64 KiB and fits L2, Rcur is 1.5 MiB and fits L3, and the streaming object is
+the ~100 MB gathered `kq_b` output.
 
 ## Changes since
 
@@ -118,6 +140,11 @@ bound, which is why the byte reductions in the fusions were speed-neutral.
   `ADD + SOFT_MAX` fold removes the `kq + kq_b` pass over the score tensor and
   the `MUL + L2_CLIP` fold removes the clip's separate mul pass; the attention
   core (26.2 GB) and clip/norm (3.9 GB) figures above are not re-tabulated.
+- The host MMID src1 staging now uses the src1 type row size (`7a2fed4f3`):
+  the Q8_0 down buffer falls from 36 MiB to 9.6 MiB per MMID and the extra
+  non-contiguous copy is gone. Not re-tabulated.
+- The opt-in gate_up K-slice (`3194e287a`) keeps the same temp bytes but in
+  3.5 MiB slabs. Not re-tabulated.
 
 ## Fusion audit
 

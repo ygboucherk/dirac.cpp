@@ -136,6 +136,8 @@ GGML_SYCL_MMID_SIMT=1        SIMT grouped expert GEMM prototype (small-N win, se
 GGML_SYCL_FG_SIMT=1          SIMT per-matmul fused GEMM for the gate_up (the down is default, see inkling2-sycl.md)
 GGML_SYCL_FG_SIMT_Q8=1       fused Q8_0-src1 matmuls outside the MoE down (the down is default)
 GGML_SYCL_FG_SIMT_CHECK=1    compare the fused down with the eager path
+GGML_SYCL_GATEUP_KSLICE=1    opt-in K-sliced gate_up dequant (3 x 768 slab, see inkling2-sycl.md)
+GGML_SYCL_GATEUP_KSLICE_CHECK=1  compare the K-sliced gate_up with the full path
 -fa on                       force flash attention (row lists are gathered)
 ```
 
@@ -143,6 +145,11 @@ GGML_SYCL_FG_SIMT_CHECK=1    compare the fused down with the eager path
 With the mmap fill, the source layer is also read ahead before the copy, which
 pulls it into page cache without changing the pinned ring. The direct fill does
 not read ahead, because its whole point is to stay out of the page cache.
+`GGML_SYCL_GATEUP_KSLICE` is the opt-in gate_up K-slice (three 768-value slabs
+accumulated with oneDNN sum post-ops); `GGML_SYCL_GATEUP_KSLICE_CHECK=1`
+compares the first expert of each type with the full path. The current gate
+does not check `src1_ncols`, so it also fires on decode and small-N prefill;
+see `inkling2-sycl-session.md`.
 
 The ring stores raw host bytes. There is no CPU conditioning and no Q8_0 or F32
 bank mode.

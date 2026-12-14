@@ -9,7 +9,9 @@ already fused, the CTRL_NORM matcher is dead, the down + weighted sum is
 fused). The code details are in `inkling2-sycl.md`; the historical GEMM audit
 is in `inkling2-sycl-gemm-audit.md`. This file is the session state, the
 measurements, and the remaining work. Updated 2026-12-14: the MoE down
-projection is the default fused route.
+projection is the default fused route. Later commits add the Q8_0 MMID staging
+fix (`7a2fed4f3`), the opt-in gate_up K-slice (`3194e287a`) and its check
+(`f339f9823`).
 
 ## Start state
 
@@ -20,7 +22,8 @@ projection is the default fused route.
 - Branch `chasing-teraflops`, base `ba8a6f5b3`.
 - Commits: `49c9286c2`, `7812c380b`, `71b443476`, `f7e2fcbda`,
   `dec301eba`, `f60000c50`, `f62e40cab`, `5669e96fc`, `40934b1cf`; the docs
-  `c3de699e2`, `730ce1c9a`, `e11ae151d`, `4437e788a`.
+  `c3de699e2`, `730ce1c9a`, `e11ae151d`, `4437e788a`; later `7a2fed4f3`,
+  `3194e287a`, `f339f9823`.
 - Build `build-sycl`, oneDNN 2026.1, `GGML_SYCL_F16=ON`, `GGML_SYCL_DNNL=on`.
 
 ## The 350 GFLOPS audit
@@ -98,7 +101,8 @@ The improvement table from the audit, with the session status:
 - The glue kernels use float4: RELBIAS's 16-value dot, MIX's two `i` loops,
   CTRL_TAIL's four hidden elements, and the short CONV's four channels
   (`f60000c50`). The expert pack reads two float4 and writes one half8, the
-  MMID src1/dst row copies are float4, and the SiTU flat kernel is float4
+  MMID dst row copy is float4, the src1 copy uses type-sized raw row bytes,
+  and the SiTU flat kernel is float4
   (`f62e40cab`). The softmax is float4 with a per-row sink read (the same
   shape branches as the CPU) and the ADD+SOFT_MAX and MUL+L2_CLIP folds; the
   binbcast, L2 clip, concat and unary-mul kernels are also float4. The CPU
@@ -551,20 +555,96 @@ The clock headroom is 950 -> 1200 MHz (up to +26%). The oneDNN GEMMs are
   fused against 5.8851 eager; the temp-0 answer is identical and the pp
   difference is inside the noise.
 
+## Cache residency audit and gate_up K-slice (2026-12-14)
+
+`clinfo` reports a 480 KiB global memory cache (L2), 64 KiB local memory and
+a 512 max work-group; `lscpu` reports 12 MiB L3 shared with the CPU. The main
+working sets are:
+
+- gate_up F16 temp: 10.1 MiB per expert (130.5 GB write+read per pass), 21x
+  the 480 KiB L2 and about 85% of the 12 MiB L3;
+- MMID staging buffers: 72 MiB each for gate_up and down `src1`/`dst`, 6x
+  the L3; the down Q8_0 `src1` buffer is now 9.6 MiB instead of 36 MiB;
+- packed B for the fused tile: 144 KiB for the down, 288 KiB for the gate_up;
+- down weights: 0.71 MiB for a Q2_0 expert, 1.49 MiB for the NVFP4 layer.
+
+The Q8_0 host MMID src1 copy was the first fix (`7a2fed4f3`): the staging
+buffer and row stride now use `ggml_row_size(src1->type, ne10)`, the copy
+reads raw row bytes with aligned 16/8-byte paths and a byte tail, the buffer
+falls from 36 MiB to 9.6 MiB, the out-of-bounds read is gone, and the extra
+non-contiguous copy inside `ggml_sycl_op_mul_mat` is skipped. One pp1024 run
+gave 40.58 t/s against the 40.7 README head, inside the noise.
+
+The gate_up K-slice prototype (`3194e287a`, `GGML_SYCL_GATEUP_KSLICE=1`) cuts
+the gate_up temp to a 3.5 MiB slab of 3 superblocks (768 values) and runs
+three oneDNN GEMMs with a sum post-op. The standalone probe was neutral
+isolated and faster under continuous CPU fill, while K=128/256 slabs were
+slower; details are in `inkling2-sycl.md`. `GGML_SYCL_GATEUP_KSLICE_CHECK=1`
+(`f339f9823`) matched the full path to 7e-7 RMS relative error on all four
+gate_up types. One-chunk PPL was baseline 6.7998/6.8094 against K-slice
+6.7479/6.7524; the capital-of-France prompt answers `The capital of France is
+Paris.`. The full-model pp1024 result was reported acceptable.
+
+Still open from the cache audit: the 72 MiB MMID staging buffers (direct dst
+row-map writes for the down, per-expert activation gather for the gate_up),
+a 64x64 fused tile with 256 threads (halves weight decode for N <= 64, 9 KiB
+SLM), partial half2 accumulation (widen every 4 or 8 K), oneDNN PD caching
+(more relevant with three K-slice calls per expert), fill pacing and cache
+hints, and the RELBIAS head reuse.
+
+### Second audit pass
+
+- K-slice has no `src1_ncols` gate. `mmid_run_host_decode()` passes a dst whose
+  op is still `MUL_MAT_ID`, so with `GGML_SYCL_GATEUP_KSLICE=1` it also runs
+  three GEMMs per expert on decode (N=1) and small-N prefill (N~8-16). Add a
+  width gate, for example `src1_ncols > 16` or `> 32`, and guard
+  `ne10 >= 3 * QK_K`.
+- The K-slice probe showed two slices (K=1152 synthetic) faster than 3 x 768
+  both isolated and under fill. K=2304 is 9 superblocks, so a valid 4+5 split
+  (K=1024 and K=1280) is worth testing before keeping 3 x 768.
+- `DnnlGemmWrapper::gemm()` creates a primitive descriptor on every call.
+  K-slice triples that per expert (18432 calls per pass instead of 6144);
+  a small PD/primitive cache keyed by shape, strides and accumulate flag is
+  needed.
+- The relative-bias cache diagnosis was corrected: the source table is 64 KiB
+  (fits L2), Rcur is 1.5 MiB (fits L3), and the ~100 MB gathered `kq_b` output
+  is the streaming object. Processing heads inside a work item would mainly
+  reduce L2/instruction traffic, not DRAM traffic.
+- The down expert-major output is 2304 x 8 x 1024 F32 = 75.5 MB per layer,
+  about 3.6 GB write plus 3.6 GB read per pass, not 1.8 GB. Direct row-map
+  writes or folding the epilogue into `finish()` save about 7 GB/pass.
+- Latent outside the Inkling 2 MMID path: `ggml_sycl_op_mul_mat` offsets
+  `src1_ddf_i` with `ne10 * ggml_type_size(src1->type)` instead of
+  `ggml_row_size(src1->type, ne10)`. It is 32x too large for Q8_0 and only
+  works here because the per-expert MMID offset is zero.
+- Smaller candidates: the Q8_0 down pack still stages 9.6 MiB into
+  `src1_contiguous` and loads each 34-byte block four times per row; gate_up
+  activation conversion is not cached across experts; dense oneDNN tuning
+  remains.
+
 ## Remaining work
 
 | item | potential | effort |
 |---|---:|---|
 | K-split the per-matmul tile (36 work-groups at N=64, ~45% occupancy) | +5-10% | M-L |
 | Out-of-order queue / second stream (blocked: the driver serializes submissions, probe 1.00x) | 0 | - |
-| Down MMID + weighted sum: fold the 1.8 GB expert-major output into `mmid_host_run::finish` (the epilogue itself is fused) | +2% | M |
-| Write dst through the row map (drop the contiguous copies) | +2-4% | M |
+| Down MMID + weighted sum: fold the expert-major output into `mmid_host_run::finish` (3.6 GB write + 3.6 GB read, ~7 GB/pass) | +2% | M |
+| Write dst through the row map (drop the 72 MiB contiguous staging buffers, ~7 GB/pass on the down) | +2-4% | M |
+| Gate_up per-expert activation gather (drop the 72 MiB 8x `src1` staging) | +2-4% | M |
+| 64x64 fused tile with 256 threads (halves weight decode for N <= 64, 9 KiB SLM) | +? | M |
+| Partial half2 accumulation (widen every 4 or 8 K) for the fused tile | +? | M |
+| Cache hints / fill pacing (`annotated_ptr`, `large_data`, fill threads) | +? | S-M |
+| K-slice width gate (skip decode and N <= 16/32 prefill) | avoids regression | S |
+| K-slice 4+5 superblock split (two GEMMs instead of three) | +? | S-M |
+| Fix quantized src1 row offset in `ggml_sycl_op_mul_mat` (latent outside Inkling) | correctness | S |
+| Q8_0 B pack: one work item per 32-value block (load block once) | +? | S |
+| Gate_up F16 activation cache (4.7 MiB for 1024 tokens) | +? | M |
 | Gate/up pack dedup (8x) or the down GLU into the B pack | +1-2% | M |
 | Dense wide-N tile / oneDNN tuning | +2-4% | L |
 | Attention/glue fusion audit: relbias+softmax/QK, norm+add | +2-4% | M-L |
 | `get_rows`, strided `cpy`, `set_rows` | +1-2% | M |
 | B-only prefetch / double buffer | +1-3% | M |
-| N bucketing / PD cache | first-run only | S |
+| N bucketing / PD cache (three K-slice calls make the PD cache more useful) | first-run only | S |
 | Make the gate_up N dispatch the default (still needs both envs) | +1% at pp512 | S |
 
 The audit leaves these scalar on purpose: the plain unary ops
@@ -581,7 +661,9 @@ is not reachable without XMX or a better GEMM kernel.
 ## Caveats
 
 - `-r 1` numbers are noisy on the shared machine. The README table is the
-  `-r 3` reference and was measured at `e9d60ee9f`.
+  `-r 3` reference and was measured at `e9d60ee9f`. The later commits do not
+  change the default path; `7a2fed4f3` gave one pp1024 at 40.58 t/s and the
+  K-slice is opt-in.
 - Same pp512 FA off has ranged 31.4-36.0 t/s across sessions. The pp1024
   numbers drift by 1-2 t/s between sessions.
 - The GPU starts near 1.2 GHz / 12-13 W and settles around 1.0 GHz / 8 W at
@@ -599,7 +681,9 @@ is not reachable without XMX or a better GEMM kernel.
   The controlled pair for the sink fix + float4 + folds
   is 5.8844 -> 5.8874 on `prompt2.txt` (`-c 256`); the sink fix is a small
   correction in practice. The differences are sum-order or dequant rounding,
-  not kernel bugs. The half2 decode stays opt-in.
+  not kernel bugs. The half2 decode stays opt-in. The K-slice one-chunk PPL is
+  baseline 6.7998/6.8094 against 6.7479/6.7524, with the direct check at
+  ~7e-7 RMS relative error.
 - The GLU is already fused through `ggml_situ_split_q8_0`; the down consumes
   Q8_0. The `CTRL_NORM` matcher is dead: `control()` splits the down
   projection instead of the `RMS_NORM RMS_NORM CONCAT`. The down + weighted

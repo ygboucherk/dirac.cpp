@@ -184,9 +184,11 @@ corrected to match the int8 branch.
 
 The glue kernels use `float4`: RELBIAS's 16-value dot, MIX's two `i` loops,
 CTRL_TAIL's four hidden elements, and the short CONV's four channels. The
-expert pack reads two `float4` and writes one `half8`; the MMID src1/dst row
-copies are `float4`; the SiTU flat kernel is `float4`. In one session the base
-pp512 moved from 32.70 to 34.2-34.7 and the grouped pp256 from 27.2 to 28.3;
+expert pack reads two `float4` and writes one `half8`; the MMID dst row
+copy is `float4`, while the src1 copy uses type-sized raw row bytes with
+aligned 16/8-byte and byte-tail paths; the SiTU flat kernel is `float4`. In
+one session the base pp512 moved from 32.70 to 34.2-34.7 and the grouped pp256
+from 27.2 to 28.3;
 PPL stayed 5.8948. The conv was neutral (34.25 vs 34.68).
 
 The softmax `float4` is in. Four columns per work item, `float4` loads for
@@ -253,7 +255,53 @@ Q2_0/NVFP4, so it uses the Q8_0 B pack and the f32 accumulator. It removes the
 down's 65 GB F16 temp, but the time is neutral because the f32 accumulator is
 slower than the oneDNN F16 GEMM. The half2 accumulator is not usable there: it
 derails the loop model's recurrent state (PPL 6562). The gate_up stays on
-oneDNN; `GGML_SYCL_FG_SIMT=1` makes it opt-in with half2.
+oneDNN; `GGML_SYCL_FG_SIMT=1` makes it opt-in with half2, and
+`GGML_SYCL_GATEUP_KSLICE=1` gives the oneDNN route a cache-sized F16 slab.
+
+### Host MMID src1 staging
+
+`mmid_host_run` sizes `src1_contiguous` and the per-expert row stride with
+`ggml_row_size(src1->type, ne10)` instead of `sizeof(float) * ne10`.
+`k_copy_src1_to_contiguous` copies raw row bytes with aligned 16-byte and
+8-byte paths plus a byte tail, and the launch size follows the row bytes.
+The Q8_0 down MMID stages 9.6 MiB per MMID instead of 36 MiB, does not read
+past the last source row, and leaves `src1_row` contiguous at the Q8_0 row
+size, so `ggml_sycl_op_mul_mat` skips its extra non-contiguous copy. The F32
+gate_up path is unchanged. Commit `7a2fed4f3`. One warm pp1024 run gave
+40.58 t/s against the 40.7 README head, inside the noise.
+
+### Gate_up K-slice (opt-in)
+
+`GGML_SYCL_GATEUP_KSLICE=1` makes the host gate_up MMID dequantize the weight
+in K slices instead of one full F16 temp. It applies to `MUL_MAT_ID` with F32
+src1, non-reordered weights, and the gate_up types IQ1_S, IQ2_XXS, IQ2_XS and
+IQ2_S when K is a multiple of 3 superblocks (768 values). Each slice is a
+3.5 MiB slab for the 2304 x 2304 gate_up shape; three oneDNN GEMMs accumulate
+into the output with a sum post-op (`DnnlGemmWrapper::row_gemm_kslice`,
+`append_sum`). The default path is unchanged. Commit `3194e287a`.
+
+The standalone probe, full temp write+GEMM per gate_up expert, was ~0.87-0.90
+ms isolated and ~0.90-0.92 ms with a K=768 slab; with continuous CPU fill into
+shared USM it was ~1.14 ms full against ~0.90 ms for K=768. K=128 and K=256
+slabs were slower because the extra oneDNN calls and sum post-ops cost more
+than the cache gain. The full-model pp1024 result was reported acceptable, but
+no timing table is recorded here.
+
+`GGML_SYCL_GATEUP_KSLICE_CHECK=1` compares the first K-sliced expert of each
+type against full dequant plus oneDNN. RMS relative errors were `7.57e-7`
+(IQ1_S), `7.56e-7` (IQ2_XXS), `7.28e-7` (IQ2_XS) and `6.98e-7` (IQ2_S); the
+differences are F32 accumulation order. One-chunk PPL (`prompt2.txt`, `-c 256`,
+`--chunks 1`, `-fa off`) gave baseline `6.7998/6.8094` against K-slice
+`6.7479/6.7524`; the small shift is consistent with routing sensitivity to
+the accumulation order. The capital-of-France prompt answers
+`The capital of France is Paris.`. Commit `f339f9823`.
+
+Open review notes from the second audit: the current K-slice gate does not
+check `src1_ncols`, so with the env set it also runs on decode (N=1) and
+small-N prefill (N~8-16); a width gate is needed. The probe showed a two-slice
+split (K=1152 synthetic) was faster than 3 x 768, so the valid 4+5 superblock
+split (K=1024 and 1280) is an open experiment. Each K-slice call also creates
+its own oneDNN primitive descriptor until a PD cache is added.
 
 The audit deliberately leaves these scalar: the plain unary ops
 (sigmoid/log/clamp), `scale_f32`, `k_sum_rows_f32`, the conv state kernel
@@ -297,6 +345,8 @@ current whole-layer ring.
 The MMID activation copy fix belongs here too: the contiguous buffer row stride
 is `sizeof(float)*ne10`, not the original tensor stride `nb11`. Without that
 fix, current-source SYCL aborted on `GGML_ASSERT(nb11 == sizeof(float)*ne10)`.
+This was later superseded by the type-sized row stride in `7a2fed4f3`; see the
+host MMID src1 staging section above.
 
 Measured on `pp1024`, `-fa on`, warmed page cache:
 
