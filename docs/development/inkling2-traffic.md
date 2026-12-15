@@ -43,6 +43,9 @@ of the build after `72f33fe5b`.
 | router | 0.8 | 0.8 | 37 |
 | **total** | **102.1** | **77.9** | **94 / 124** |
 
+The attention-core row (`26.2` GB for `-fa off`) is a pre-`794a8fdd8` upper
+bound and is not re-tabulated; see Changes since.
+
 The weights are 14.6 GB of the total, about 14%. The MoE is 29.2 GB (13.3
 weights + 15.9 activations) and carries 6.26 TFLOP; the glue (relative bias,
 short conv, loop control, mix, clip/norm, gate, norms) is 39.0 GB and carries
@@ -93,7 +96,7 @@ base + 135.6 temp + 31.3 packs + 3.3 src1), so the modeled intensity is about
 35 FLOP/byte; with the unfused down it is 9.64 / 337.5 = 28.6. Both are well
 below the nominal ~100 FLOP/byte machine balance at 3 TFLOPS and 30 GB/s, so
 the roofline says the pass is memory-bound in theory. Effective traffic is only
-47% of the older 24.5 GB/s prefill baseline used here: at the README head
+47% of the older 24.5 GB/s prefill baseline used here: at the previous README head
 (`722a43d4c`, pp1024 43.0 t/s, 23.8 s) that is about 11.4 GB/s (47% of
 24.5 GB/s) and 404 GFLOPS (13% of the FP16 peak); the previous `49549bdd2`
 reference (42.4 t/s, 24.1 s) was 11.3 GB/s and 399 GFLOPS, and the earlier
@@ -105,7 +108,9 @@ Since `4969c2a5a` the gate_up K-slice is default with F32/F16 src1 and consumes
 3.5-5.6 MiB L3-resident slabs; the 130.5 GB temp and the 272 GB total are
 therefore an upper bound and are not re-tabulated hardware traffic. The pass
 is not saturated on either roofline; it is latency/occupancy/fill bound, which
-is why the byte reductions in the fusions were speed-neutral.
+is why the earlier glue byte reductions were speed-neutral within noise. The
+`794a8fdd8` attention traffic reduction was not speed-neutral (it raised pp1024
+throughput); its bytes are not re-tabulated.
 
 ## What is not counted
 

@@ -167,8 +167,9 @@ grouped support. On an XMX device the down experts can use the grouped path; on
 the Iris Xe the XMX combos are 0x0. The MoE down is the per-matmul fused route
 by default on the no-XMX path (Q8_0 B pack, f32 accumulator), so it does not
 need the gather bits and the per-expert library F16 fallback no longer runs for
-the down. The gather bits stay off by default; they only select the grouped/XMX
-path, and the Q2_0 grouped path is wrong on the loop model, so it declines.
+the down. The Q2_0/NVFP4 gather bits (15/16) stay off by default; the other
+gather bits only select the grouped/XMX path, and the Q2_0 grouped path is
+wrong on the loop model, so it declines.
 
 ## Prefetch depth
 
@@ -255,7 +256,7 @@ pass is fill-bound. On build `0ef509447` the two are within noise (35.7 vs
 35.7 t/s), so the +3% does not reproduce. The short completion test still
 produced coherent text.
 
-These are pre-FA numbers. The README head table at `722a43d4c` gives
+These are pre-FA numbers. The previous README head table at `722a43d4c` gives
 `-fa off` pp512/1024/2048/`-ub 2048` 38.1/43.0/35.5/32.0 and `-fa on`
 34.1/37.7/32.2/32.9 t/s. The previous `49549bdd2` table was
 37.4/42.4/36.5/32.7 off and 33.3/36.5/31.5/32.7 on; the earlier `e9d60ee9f`

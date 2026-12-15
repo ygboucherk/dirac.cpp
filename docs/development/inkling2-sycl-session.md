@@ -1,12 +1,12 @@
-# Inkling 2 SYCL session, 2026-12-11/12
+# Inkling 2 SYCL session, 2026-12-11/15
 
-This note records the session that started with the 350 GFLOPS audit and
-ended with the SIMT fused expert GEMM, the vectorized B stage, the N-based
-dispatch, the down fused path, the vectorized dot/glue/pack/SiTU kernels, the
-env-gated half2 A decode, the remaining elementwise/softmax vectorization,
-the attention-bias and L2-clip folds, and the fusion audit (the GLU is
-already fused, the CTRL_NORM matcher is dead, the down + weighted sum is
-fused). The code details are in `inkling2-sycl.md`; the historical GEMM audit
+This note records the session and follow-up passes: it started with the
+350 GFLOPS audit and covers the SIMT fused expert GEMM, the vectorized B stage,
+the N-based dispatch, the down fused path, the vectorized dot/glue/pack/SiTU
+kernels, the env-gated half2 A decode, the elementwise/softmax vectorization,
+the attention-bias and L2-clip folds, the fusion audit (the GLU is already
+fused, the CTRL_NORM matcher is dead, the down + weighted sum is fused), and
+the later attention/glue pass. The code details are in `inkling2-sycl.md`; the historical GEMM audit
 is in `inkling2-sycl-gemm-audit.md`. This file is the session state, the
 measurements, and the remaining work. Updated 2026-12-14: the MoE down
 projection is the default fused route. Later commits add the Q8_0 MMID staging
@@ -26,7 +26,7 @@ softmax-to-KQV F16, tiled Inkling glue, and oneDNN exec caching.
 - Model: `Inkling-2-Mini-UD-IQ1_S.gguf`, 7.22 GiB, 26.07 B, 24 layers,
   loop over 6..17 x3, 128 experts, top-8.
 - Ring: 3 slots, depth 2, 1221.70 MiB `SYCL0_shared`, direct fill.
-- Branch `chasing-teraflops`, base `ba8a6f5b3`.
+- Branch `chasing-gigaflops`, base `ba8a6f5b3`.
 - Commits: `49c9286c2`, `7812c380b`, `71b443476`, `f7e2fcbda`,
   `dec301eba`, `f60000c50`, `f62e40cab`, `5669e96fc`, `40934b1cf`; the docs
   `c3de699e2`, `730ce1c9a`, `e11ae151d`, `4437e788a`; later `7a2fed4f3`,
@@ -34,10 +34,11 @@ softmax-to-KQV F16, tiled Inkling glue, and oneDNN exec caching.
   the audit follow-up and its docs are `49549bdd2`; the post-head trial pass
   and its docs are `722a43d4c`; the gate_up cache-locality pass is `4969c2a5a`,
   with docs follow-ups `d88491746` and `fd2adb6e9`; the attention/glue pass
-  is `794a8fdd8`, with docs `be38497b7`.
+  is `794a8fdd8`, with docs `be38497b7` and benchmark refresh docs `4d8c9b781`.
 - Build `build-sycl`, oneDNN 2026.1, `GGML_SYCL_F16=ON`, `GGML_SYCL_DNNL=on`;
   the benchmark binary reports build stamp `be38497b7 (12791)` (source commit
-  `794a8fdd8`, docs head `be38497b7`).
+  `794a8fdd8`; docs head at measurement `be38497b7`, benchmark refresh docs
+  `4d8c9b781`).
 
 ## The 350 GFLOPS audit
 
@@ -877,11 +878,10 @@ Tried and reverted:
 | B-only prefetch / double buffer | +1-3% | M |
 | Gate/up pack dedup (8x) or the down GLU into the B pack | +1-2% | M |
 | Dense wide-N tile / oneDNN tuning | +2-4% | L |
-| Remaining glue fusion: norm+add, norm+matmul, `get_rows`/strided `cpy` | +1-2% | M-L |
-| `get_rows`, strided `cpy`, `set_rows` | +1-2% | M |
+| Remaining glue fusion: norm+add, norm+matmul, `get_rows`/strided `cpy`/`set_rows` | +1-2% | M-L |
 | N bucketing | first-run only | S |
 | oneDNN memory/args caching (PD cache is done) | done in `794a8fdd8`: memory objects cached, direct exec args, 512-entry PD cache | - |
-| Wide-row shared-memory softmax + SOFT_MAX/KQV F16 fusion | done in `794a8fdd8`: pp1024 49.78 vs 43.0 t/s (`-r 1`), softmax tests 214/214 | - |
+| Wide-row shared-memory softmax + SOFT_MAX/KQV F16 fusion | done in `794a8fdd8`: pp1024 49.5 vs 43.0 t/s (`-r 3`, README), softmax tests 214/214 | - |
 | Inkling glue tiling: RELBIAS/CONV/MIX/SITU/MoE epilogue | done in `794a8fdd8`: see Audit fix pass section | - |
 | K-split the per-matmul tile | rejected post-head: 2/3 split neutral (43.21/43.32 vs 43.32) | - |
 | Down MMID weighted sum / dst staging | done post-head: compact epilogue reads the expert-major buffer through the row map; finish scatter skipped | - |
@@ -924,8 +924,8 @@ reachable without XMX or a better GEMM kernel.
 
 ## Caveats
 
-- `-r 1` numbers are noisy on the shared machine. The README head table at
-  `722a43d4c` is the `-r 3` reference (`-fa off` pp1024 `42.96 +/- 0.17`
+- `-r 1` numbers are noisy on the shared machine. The previous README head
+  table at `722a43d4c` was the `-r 3` reference (`-fa off` pp1024 `42.96 +/- 0.17`
   t/s); the previous `49549bdd2` table gave `42.4 +/- 0.34` t/s, and an
   earlier `-r 3` run at that code gave `41.41 +/- 0.31` t/s. Commits through
   `f339f9823` did not change the default path (`7a2fed4f3` gave one pp1024 at
@@ -938,8 +938,8 @@ reachable without XMX or a better GEMM kernel.
   t/s `-fa on`.
 - The post-head trial pass after `881f5e3eb` (gate_up F16 activation cache,
   compact SITU/epilogue, scale MUL fold) is committed as `722a43d4c`. Its
-  same-session pair results are in the Audit trial pass section; the full
-  README head run measured `42.96 +/- 0.17` t/s at pp1024 (`-r 3 -fa off`)
+  same-session pair results are in the Audit trial pass section; its full
+  README head run at that commit measured `42.96 +/- 0.17` t/s at pp1024 (`-r 3 -fa off`)
   and `38.08 +/- 0.17` t/s at pp512. An earlier cleaned-build run during host
   drift measured `41.74 +/- 0.12` t/s at pp1024.
 - Same pp512 FA off has ranged 31.4-39.5 t/s across sessions. The pp1024

@@ -4,8 +4,8 @@
 
 Full model (`Inkling-2-Mini-UD-IQ1_S.gguf`, 7.22 GiB, 26.07 B), one
 whole-layer ring (dense + experts), depth 2 (3 slots, 1221.70 MiB
-`SYCL0_shared`), measured at code `794a8fdd8` (docs head `be38497b7`; the
-binary build stamp reports `be38497b7`) with the per-head flash-attention
+`SYCL0_shared`), measured at code `794a8fdd8` (docs head at measurement `be38497b7`;
+the binary build stamp reports `be38497b7`) with the per-head flash-attention
 patch and the 8-row llama-bench output cap, direct fill:
 
 ```sh
@@ -92,7 +92,7 @@ context buffers, excluding the mmap model (`CPU_Mapped`). The host has 7.5 GiB
 of RAM, so the model stays mmap-backed and the runs remain sensitive to memory
 pressure. Repeat runs spread by up to about +/-0.6 t/s in this set; pp1024
 and pp2048 FA off are the noisiest.
-Across sessions the same pp512 FA off test has ranged 31.4-39.1 t/s, so
+Across sessions the same pp512 FA off test has ranged 31.4-39.5 t/s, so
 compare configurations back to back. The first rep of a run is a boost sample;
 airflow/fan and the package power limit set the sustained clock, so prefer
 `-r 3` and compare at the same thermal state.
@@ -137,8 +137,8 @@ test passes too. Wide rows now use shared-memory softmax values and the
 `ADD + SOFT_MAX` result is written as F16 for the batched KQV matmul. The
 attention-bias fold and `MUL + L2_CLIP` are also in.
 
-Measured at `ba8a6f5b3` plus the opt-in gate_up SIMT changes, `-r 3 -fa off,on`, same host
-and ring as the head table above:
+Historical measurement at `ba8a6f5b3` plus the opt-in gate_up SIMT changes, `-r 3 -fa off,on`,
+same host and ring as the head table above:
 
 Flash attention off (`-fa off`):
 

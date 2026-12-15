@@ -162,7 +162,7 @@ the gate exists. The grouped route stays behind its env; the MoE down is the
 only default fused route.
 
 The table predates the default down route; on the current build the base
-column already contains the fused down. The README head at `722a43d4c` (before
+column already contains the fused down. The previous README head at `722a43d4c` (before
 the `4969c2a5a` K-slice default; the K-slice pair adds +1.2-1.3% at
 pp512/pp1024) is 43.0 t/s at pp1024 (42.4 at `49549bdd2`; 40.7 at the earlier
 `e9d60ee9f` reference). An earlier same-session pair measured 40.33 against
@@ -272,8 +272,9 @@ the buffer after. The `CTRL_NORM` matcher is dead because `control()` splits
 the down projection
 (no `RMS_NORM RMS_NORM CONCAT`). The attention bias add is folded into the
 softmax (`ADD + SOFT_MAX`), and the clip's scale mul into the L2 clip
-(`MUL + L2_CLIP`). The relbias+softmax/QK is the `-fa on` path (the full
-fusion, slower here). The SYCL topk-moe fusion now fires for the Inkling
+(`MUL + L2_CLIP`). The relative-bias output feeds the `-fa on` flash-attention
+path (slower here); it is not a single fused kernel for the whole chain. The
+SYCL topk-moe fusion now fires for the Inkling
 router, including the `exp_probs_b` routing bias: `SIGMOID -> RESHAPE ->
 ADD(bias) -> ARGSORT -> VIEW -> GET_ROWS` runs as one kernel that stores the
 unbiased weights and the selected ids. The weight normalization stays eager
@@ -562,7 +563,7 @@ host. With the cap it fits; see the README.
 The dp4a MMID paths were removed. The 8-column, weight-only tiled, and 2D
 per-slab versions were all slower than the library GEMM on the ADL iGPU.
 
-The 40 t/s target is not reached. The hybrid is now limited by the CPU MoE
+At the time the 40 t/s target was not reached. The hybrid is then limited by the CPU MoE
 experts, while putting the experts on the GPU is slower because the iGPU has
 no XMX and the library fallback dequantizes each expert before the GEMM.
 
@@ -828,8 +829,10 @@ The current defaults differ from this historical measurement:
 - the ring stores raw host bytes only; the Q8_0 bank mode is gone
 - the tiled MMVQ kernels were fixed to count each dot once
 - Q2_0/NVFP4 fused-GEMM A-stages exist; Q8_0 B is dequantized to F32 before
-  the grouped GEMM, gated on grouped support. This Iris Xe has no XMX combo,
-  so the fallback remains.
-- FA row lists are gathered; use `-fa on`
+  the grouped GEMM, gated on grouped support. On this Iris Xe (no XMX combo)
+  the default down is the per-matmul fused SIMT route; the library F16 route
+  is the fallback.
+- FA row lists are gathered; use `-fa off` for prefill speed and `-fa on`
+  only when memory is tight (the FA path is slower here; see README).
 
 See `inkling2-streaming.md` for the current controls.
