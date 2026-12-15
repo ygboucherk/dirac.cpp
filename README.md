@@ -124,9 +124,9 @@ same KV and recurrent caches in `SYCL0_shared`. At commit `569bcbee4` (binary
 linked before the commit, build stamp `f58161f53 (12800)`), the hybrid path
 measured pp512 `46.23` t/s (`-r 1 -fa off`),
 tg128 `3.68` t/s (`-r 1 -fa off`), and one-chunk PPL `3.4515 +/- 0.61841`;
-the completion check still answered `The capital of France is Paris.`. Fix
-`3ab9625fa` keeps shared ring slots in raw layout, so short prefills and the
-server probe no longer corrupt them. The full benchmark table was not rerun
+the completion check still answered `The capital of France is Paris.`. The
+`3ab9625fa` fix keeps shared ring slots in raw layout, so short prefills and
+the server probe no longer corrupt them. The full benchmark table was not rerun
 for this pass. For `llama-bench`, pass
 `--stream-weights 0` to load the weights normally and `-opo 1` to enable op
 offload. The SYCL logits are not bit-reproducible; use `--temp 0` or the CPU
@@ -262,9 +262,9 @@ build-sycl/bin/llama-cli -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf -p "What is th
 ```
 
 For Inkling 2, the GGUF template omits `add_generation_prompt`; the chat parser
-adds the assistant `<|message_model|>` header for `llama-cli --jinja`,
-`llama-completion`, and `llama-server`. The same path also works with
-`llama-completion --no-conversation` and the full template prompt:
+adds the assistant `<|message_model|>` header for the Inkling chat path
+(`llama-cli --jinja` and `llama-server`). `llama-completion --no-conversation`
+also works with the full template prompt:
 ```sh
 build-sycl/bin/llama-completion --no-conversation \
   -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf -c 512 -ngl 99 \

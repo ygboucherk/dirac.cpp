@@ -890,5 +890,7 @@ The current defaults differ from this historical measurement:
   `SYCL0_shared` and runs prefill on the GPU ring and decode on the CPU with
   the same cache buffers; see `inkling2-streaming.md` for the measurements and
   caveats.
+- Shared buffers skip persistent reorder extras (`3ab9625fa`), so short
+  prefills keep raw ring layout; see `inkling2-streaming.md`.
 
 See `inkling2-streaming.md` for the current controls.

@@ -109,8 +109,8 @@ forced a CPU segment and a copy of the gate/up tensors per layer.
 
 The ring is used when `n_tokens > 1`. Decode reads the host weights. The ring
 is filled by the layer's first streamed op and prefetched `depth` layers ahead.
-A graph may use at most 8 streamed uses per layer; beyond that the cache keeps
-the host weights and logs a warning once per graph.
+The ticket pool holds `8 * (n_layer + 1)` streamed layer uses; beyond that the
+cache keeps the host weights and logs a warning once per graph.
 
 ## Hybrid GPU prefill / CPU decode
 
@@ -135,7 +135,8 @@ prefetch before switching.
 The option requires streamed host weights and a backend with a CPU-writable
 device buffer; otherwise the context logs a warning and disables it. It
 enables KV offload if it was disabled. `llama-bench` takes
-`--hybrid-decode-cpu <0|1>` and needs `--stream-weights 1`. The initial fit
+`--hybrid-decode-cpu <0|1>`; it only activates with `--stream-weights 1`
+(otherwise the context logs the disabling warning). The initial fit
 simulation uses a `no_alloc` model and may print
 `hybrid decode CPU needs host weights and a CPU-writable GPU cache buffer,
 disabling`; that probe is not the real context and the real context follows
@@ -362,16 +363,16 @@ pp1024; the gate_up K-slice is now default with F16 src1 (see
 `llama_context_params.n_outputs_max` is the maximum number of output rows a
 ubatch may request. 0 means `n_batch`. The context reserves a worst-case graph
 at creation, and the output tensor is `[n_vocab, min(n_tokens, n_outputs_max)]`
-F32. For this model `n_vocab` is 201024, so one row is 786 KiB. The pp graph is
-reserved twice (before and after the tg graph), so the host compute holds about
-two matrices:
+F32. For this model `n_vocab` is 200058 (the GGUF padded `vocab_size` is
+201024), so one row is about 782 KiB. The pp graph is reserved twice (before
+and after the tg graph), so the host compute holds about two matrices:
 
 | tokens | one matrix | two matrices |
 |---|---:|---:|
-| 128 | 98 MiB | 196 MiB |
-| 256 | 196 MiB | 393 MiB |
-| 512 | 393 MiB | 785 MiB |
-| 1024 | 785 MiB | 1571 MiB |
+| 128 | 98 MiB | 195 MiB |
+| 256 | 195 MiB | 391 MiB |
+| 512 | 391 MiB | 781 MiB |
+| 1024 | 781 MiB | 1563 MiB |
 
 These rows are reserved, not written. A chat prefill flags only the last token
 (`common_batch_get_one`), so the actual graph writes one row and the rest is a
@@ -500,10 +501,11 @@ in the [README](../../README.md) and
 ## Usage
 
 For prefill on this host, the whole-layer ring is the fastest configuration.
-For interactive chat, the CPU path is faster, because the ring is prefill-only
-and the mixed GPU/CPU context decodes slowly. `--hybrid-decode-cpu` uses the
-GPU ring for prefill and the CPU for decode with one shared KV/recurrent
-cache; see the hybrid section above for the measured trade-offs.
+For interactive chat, the CPU path is faster: the ring is prefill-only, the
+mixed GPU/CPU context decodes slowly, and hybrid CPU decode still pins the
+ring. `--hybrid-decode-cpu` uses the GPU ring for prefill and the CPU for
+decode with one shared KV/recurrent cache; see the hybrid section above for
+the measured trade-offs.
 
 The Vulkan CPU-expert configuration (experts on CPU, attention on GPU):
 
@@ -590,7 +592,8 @@ Consequences:
 
 ## Remaining work
 
-- Use the ring at decode as well; it is prefill-only today.
+- Use the ring for GPU decode as well; it is prefill-only today (hybrid CPU
+  decode intentionally skips it).
 - Hybrid CPU decode still keeps the full ring pinned; test depth 1, a smaller
   ring cap, or releasing the ring during decode to recover CPU page cache.
 - Enforce a full memory budget across the bank, KV cache, compute buffers,

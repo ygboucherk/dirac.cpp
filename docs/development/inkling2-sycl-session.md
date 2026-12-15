@@ -8,7 +8,8 @@ the attention-bias and L2-clip folds, the fusion audit (the GLU is already
 fused, the CTRL_NORM matcher is dead, the down + weighted sum is fused), and
 the later attention/glue pass. The code details are in `inkling2-sycl.md`; the historical GEMM audit
 is in `inkling2-sycl-gemm-audit.md`. This file is the session state, the
-measurements, and the remaining work. Updated 2026-12-14: the MoE down
+measurements, and the remaining work. Updated 2026-12-15 for the hybrid pass
+and the short-prefill/header fix. Updated 2026-12-14: the MoE down
 projection is the default fused route. Later commits add the Q8_0 MMID staging
 fix (`7a2fed4f3`), the opt-in gate_up K-slice (`3194e287a`), its check
 (`f339f9823`), and the audit follow-up (`49549bdd2`). The post-head trial pass
@@ -48,7 +49,7 @@ the S/M follow-up pass is `38229340d`.
   section `ad01329df`, docs update `6c69fc8ab`, S/M follow-up pass `38229340d`,
   docs audit `f58161f53`, hybrid GPU prefill / CPU decode pass `569bcbee4`, and
   SYCL short-prefill / Inkling header fix `3ab9625fa` on branch
-  `hybrid-prefill-decode`.
+  `hybrid-prefill-decode` (docs refresh `5c067cbf7`).
 - Build `build-sycl`, oneDNN 2026.1, `GGML_SYCL_F16=ON`, `GGML_SYCL_DNNL=on`;
   at `794a8fdd8` the benchmark binary reported build stamp `be38497b7 (12791)`;
   after the `eede54100` rebuild it reports `eede54100 (12794)`; the
@@ -1120,7 +1121,7 @@ Observed caveats:
 | RELBIAS head-shared table loads + masked softmax exp skip | done in `38229340d` | - |
 | Dense weight F16 cache trial | rejected: 54.52 vs 56.92 t/s, memory pressure; reverted | - |
 | Compact gate_up F16 | assessed: worse net traffic without F16 GEMM dst; not implemented | - |
-| Hybrid GPU prefill / CPU decode with shared KV/recurrent cache | committed as `569bcbee4`: pp512 46.23, tg128 3.68 t/s, PPL 3.4515, completion answered; full table and edge cases not tested | - |
+| Hybrid GPU prefill / CPU decode with shared KV/recurrent cache | committed as `569bcbee4`; short-prefill reorder and header fix `3ab9625fa`: pp512 46.23, tg128 3.68 t/s, PPL 3.4515, completion and `llama-cli --jinja` answered; full table and edge cases not tested | - |
 
 The audit leaves these scalar on purpose: the plain unary ops
 (sigmoid/log/clamp), `scale_f32`, and `k_sum_rows_f32`; `CTRL_NORM` is dead.
@@ -1207,8 +1208,9 @@ reachable without XMX or a better GEMM kernel.
 - The batched oneDNN run and the earlier PPL work triggered an OOM in
   `llama-perplexity -c 64` (n_seq=32 on the 7.5 GiB host). The `-c 256` runs
   completed.
-- `--no-stream-weights` was never used; the ring and direct fill were active
-  in every run.
+- In the optimization pass, `--no-stream-weights` was never used; the ring
+  and direct fill were active in every run. The later CPU check used
+  `--no-stream-weights -ngl 0`.
 - Hybrid CPU decode still pins the full ring; on this 7.5 GiB host the CPU
   decode speed (`3.68 t/s` tg128) is below the CPU-only warm-cache range
   because the pinned ring and model compete for RAM. Short prompts pay the

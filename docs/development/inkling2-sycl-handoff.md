@@ -23,10 +23,10 @@ the hybrid results. Nothing has been pushed.
    `S/M follow-up pass (committed as 38229340d)`, and
    `Hybrid GPU prefill / CPU decode pass (committed as 569bcbee4)`, and
    `Follow-up fixes (committed as 3ab9625fa)`.
-3. Check `git status --short` and `git diff --check`. `3ab9625fa` is the
-   current committed head and the tree is clean unless later edits are
-   uncommitted. The earlier commits are `6f370dccc` (hybrid docs audit),
-   `569bcbee4` (hybrid pass),
+3. Check `git status --short` and `git diff --check`. The code fix commit is
+   `3ab9625fa` (follow-up docs commits may sit on top); the tree is clean
+   unless later edits are uncommitted. The earlier commits are `6f370dccc`
+   (hybrid docs audit), `569bcbee4` (hybrid pass),
    `eede54100` (code and checkpoint docs), `43cb3300c` (README and active
    docs refresh), `3482f8f54` and `ad01329df` (docs audits; the latter adds
    the measured Build (SYCL) README section), `6c69fc8ab` (SYCL prompt
@@ -74,8 +74,10 @@ the hybrid results. Nothing has been pushed.
 
 - Repo: `/home/yanis/git-repos/llama.cpp`, branch `hybrid-prefill-decode`.
 - Original base before the first pass: `b3ed093d9` (`docs : fix Inkling SYCL audit wording`).
-- Current HEAD: `3ab9625fa` (`llama : fix Inkling SYCL short-prompt prefill and chat header`).
-- Recent commits: `3ab9625fa` SYCL short-prefill and Inkling header fix,
+- Code fix commit: `3ab9625fa` (`llama : fix Inkling SYCL short-prompt prefill and chat header`).
+  Follow-up docs commits sit on top; check `git log` for the latest docs
+  update (`5c067cbf7` refreshed the short-prefill notes).
+- Recent code/docs commits: `3ab9625fa` SYCL short-prefill and Inkling header fix,
   `6f370dccc` hybrid docs audit, `569bcbee4` hybrid GPU
   prefill / CPU decode pass, `f58161f53` docs audit for `38229340d`,
   `38229340d` S/M follow-up pass, `6c69fc8ab` docs update
@@ -140,10 +142,11 @@ the hybrid results. Nothing has been pushed.
   26.07 B params, IQ1_S, 24 physical layers, loop over 6..17 x3, 128 experts,
   top-8.
 - Ring: 3 slots, depth 2, 1221.70 MiB `SYCL0_shared`, direct fill.
-- Benchmark binary build stamp: the current hybrid build reports
-  `f58161f53 (12800)` because it was linked before the `569bcbee4` commit and
-  was not rebuilt for `6f370dccc`; the `38229340d` working-tree build reported
-  `6c69fc8ab (12798)` because it was linked before that commit. The old
+- Benchmark binary build stamp: the current `build-sycl` reports
+  `6f370dccc (12802)` because CMake was configured before the `3ab9625fa`
+  working-tree fixes; the `569bcbee4` validation build reported
+  `f58161f53 (12800)` because it was linked before that commit, and the
+  `38229340d` working-tree build reported `6c69fc8ab (12798)`. The old
   `eede54100` relinked build reported `eede54100 (12794)`, and the `tinygroup`
   snapshot reports `b3ed093d9 (12793)`.
 
@@ -251,7 +254,8 @@ worse net traffic without an F16 GEMM destination and left unchanged.
   `--hybrid-decode-cpu` / `--no-hybrid-decode-cpu`
   (`LLAMA_ARG_HYBRID_DECODE_CPU`). Common tools enable stream weights and
   disable op offload when the flag is set; `llama-bench` takes
-  `--hybrid-decode-cpu <0|1>` and requires `--stream-weights 1`.
+  `--hybrid-decode-cpu <0|1>`; it only activates with `--stream-weights 1`
+  (otherwise the context logs the disabling warning).
 - `src/llama-graph.h`, `src/llama-graph.cpp`: add `prefill` to
   `llm_graph_params` / `llm_graph_context`; graph reuse checks it; stream
   ring use requires `prefill && n_tokens > 1`.
@@ -342,7 +346,8 @@ Two bugs behind the `llama-cli --jinja` failure were found and fixed on top of
 - Changed files in `3ab9625fa`: `common/parsers/inkling.cpp`,
   `ggml/src/ggml-sycl/ggml-sycl.cpp`, `tests/test-chat.cpp`, `README.md`,
   `docs/development/inkling2-streaming.md`,
-  `docs/development/inkling2-sycl-session.md`, and this handoff.
+  `docs/development/inkling2-sycl-session.md`, and this handoff. Docs commit
+  `5c067cbf7` refreshed those notes for the fix.
 
 ## Routing-skew discovery
 
@@ -641,7 +646,7 @@ Runtime precautions:
    - `-fa on` generic TILE path; oneDNN SDPA rejects sinks and per-head masks;
    - remaining dense K-slice/control/attention/compact-buffer items.
 4. If a future experiment regresses, revert only that experiment; use
-   `3ab9625fa` (current committed head; code baseline `569bcbee4`) rather than
+   `3ab9625fa` (current code fix commit; code baseline `569bcbee4`) rather than
    applying the historical `checkpoint_uncommitted.patch`.
 5. Hybrid pass next targets:
    - test `-fa on`/`-fa auto`, quantized KV, and multi-turn decode -> prefill
