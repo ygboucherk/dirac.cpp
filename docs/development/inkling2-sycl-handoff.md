@@ -4,8 +4,9 @@ This is the checkpoint handoff for the optimization passes after `b3ed093d9`
 through `38229340d`: `eede54100` and its follow-up benchmark/docs refresh
 `43cb3300c`, docs audits `3482f8f54` and `ad01329df`, docs update `6c69fc8ab`,
 and the S/M follow-up pass `38229340d`. It also records the hybrid
-GPU-prefill / CPU-decode pass committed as `569bcbee4` and its docs audit
-`6f370dccc` on branch `hybrid-prefill-decode`. The kept and reverted changes,
+GPU-prefill / CPU-decode pass committed as `569bcbee4`, its docs audit
+`6f370dccc`, and the SYCL short-prefill / Inkling header fix `3ab9625fa` on
+branch `hybrid-prefill-decode`. The kept and reverted changes,
 measurements, logs, snapshots, build commands, and next steps are below. The
 session history is in `docs/development/inkling2-sycl-session.md`; the kernel
 notes are in `docs/development/inkling2-sycl.md`; the streaming notes are in
@@ -20,11 +21,11 @@ the hybrid results. Nothing has been pushed.
    `Working-tree optimization pass (2026-12-15, committed as eede54100)`,
    `Tiny-expert grouped launch (2026-12-15, committed as eede54100)`,
    `S/M follow-up pass (committed as 38229340d)`, and
-   `Hybrid GPU prefill / CPU decode pass (committed as 569bcbee4)`.
-3. Check `git status --short` and `git diff --check`. `6f370dccc` is the
-   current committed head; working-tree fixes are uncommitted on top
-   (`common/parsers/inkling.cpp`, `ggml/src/ggml-sycl/ggml-sycl.cpp`,
-   `tests/test-chat.cpp`, and the active docs). The earlier commits are
+   `Hybrid GPU prefill / CPU decode pass (committed as 569bcbee4)`, and
+   `Follow-up fixes (committed as 3ab9625fa)`.
+3. Check `git status --short` and `git diff --check`. `3ab9625fa` is the
+   current committed head and the tree is clean unless later edits are
+   uncommitted. The earlier commits are `6f370dccc` (hybrid docs audit),
    `569bcbee4` (hybrid pass),
    `eede54100` (code and checkpoint docs), `43cb3300c` (README and active
    docs refresh), `3482f8f54` and `ad01329df` (docs audits; the latter adds
@@ -36,8 +37,8 @@ the hybrid results. Nothing has been pushed.
 5. Rebuild if needed with
    `cmake --build build-sycl --target llama-cli llama-bench llama-completion`
    (the hybrid build was done with `-j 12`; keep one model process at a time).
-6. The `569bcbee4` validation `build-sycl` has (the working tree was rebuilt
-   later with the parser and shared-ring reorder fixes):
+6. The `569bcbee4` validation `build-sycl` has (the build was rebuilt later
+   in `3ab9625fa` with the parser and shared-ring reorder fixes):
    - `libggml-sycl.so.1.0.0`:
      `afc4ab74ea6b6359fa70d5d62cc845d2f2dc504d36d50b2d7089dc439a2a002f`
    - `llama-bench`:
@@ -73,8 +74,9 @@ the hybrid results. Nothing has been pushed.
 
 - Repo: `/home/yanis/git-repos/llama.cpp`, branch `hybrid-prefill-decode`.
 - Original base before the first pass: `b3ed093d9` (`docs : fix Inkling SYCL audit wording`).
-- Current HEAD: `6f370dccc` (`docs : audit hybrid prefill/decode notes`).
-- Recent commits: `6f370dccc` hybrid docs audit, `569bcbee4` hybrid GPU
+- Current HEAD: `3ab9625fa` (`llama : fix Inkling SYCL short-prompt prefill and chat header`).
+- Recent commits: `3ab9625fa` SYCL short-prefill and Inkling header fix,
+  `6f370dccc` hybrid docs audit, `569bcbee4` hybrid GPU
   prefill / CPU decode pass, `f58161f53` docs audit for `38229340d`,
   `38229340d` S/M follow-up pass, `6c69fc8ab` docs update
   (third audit + SYCL prompt example), `ad01329df` second docs audit + Build
@@ -311,7 +313,7 @@ Known gaps for the hybrid pass:
   were intentionally not rewritten for the hybrid pass; active docs and this
   handoff carry the current state.
 
-## Follow-up fixes on the working tree (2026-12-15)
+## Follow-up fixes (committed as `3ab9625fa`)
 
 Two bugs behind the `llama-cli --jinja` failure were found and fixed on top of
 `6f370dccc`; no hybrid benchmarks were rerun.
@@ -337,9 +339,10 @@ Two bugs behind the `llama-cli --jinja` failure were found and fixed on top of
   both print reasoning (`[Start thinking]`) and coherent text. Clean rebuild
   covered `llama-cli`, `llama-completion`, `llama-server`, `llama-bench`, and
   `test-chat`.
-- Uncommitted files for these fixes: `common/parsers/inkling.cpp`,
-  `ggml/src/ggml-sycl/ggml-sycl.cpp`, `tests/test-chat.cpp`, and the active
-  docs.
+- Changed files in `3ab9625fa`: `common/parsers/inkling.cpp`,
+  `ggml/src/ggml-sycl/ggml-sycl.cpp`, `tests/test-chat.cpp`, `README.md`,
+  `docs/development/inkling2-streaming.md`,
+  `docs/development/inkling2-sycl-session.md`, and this handoff.
 
 ## Routing-skew discovery
 
@@ -638,7 +641,7 @@ Runtime precautions:
    - `-fa on` generic TILE path; oneDNN SDPA rejects sinks and per-head masks;
    - remaining dense K-slice/control/attention/compact-buffer items.
 4. If a future experiment regresses, revert only that experiment; use
-   `6f370dccc` (current committed head; code baseline `569bcbee4`) rather than
+   `3ab9625fa` (current committed head; code baseline `569bcbee4`) rather than
    applying the historical `checkpoint_uncommitted.patch`.
 5. Hybrid pass next targets:
    - test `-fa on`/`-fa auto`, quantized KV, and multi-turn decode -> prefill

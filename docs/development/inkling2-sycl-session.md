@@ -46,8 +46,9 @@ the S/M follow-up pass is `38229340d`.
   the attention/glue/tiny-MoE pass is `eede54100`, with benchmark refresh
   docs `43cb3300c`, docs audit `3482f8f54`, second audit plus SYCL build
   section `ad01329df`, docs update `6c69fc8ab`, S/M follow-up pass `38229340d`,
-  docs audit `f58161f53`, and hybrid GPU prefill / CPU decode pass `569bcbee4`
-  on branch `hybrid-prefill-decode`.
+  docs audit `f58161f53`, hybrid GPU prefill / CPU decode pass `569bcbee4`, and
+  SYCL short-prefill / Inkling header fix `3ab9625fa` on branch
+  `hybrid-prefill-decode`.
 - Build `build-sycl`, oneDNN 2026.1, `GGML_SYCL_F16=ON`, `GGML_SYCL_DNNL=on`;
   at `794a8fdd8` the benchmark binary reported build stamp `be38497b7 (12791)`;
   after the `eede54100` rebuild it reports `eede54100 (12794)`; the
@@ -1065,10 +1066,10 @@ Observed caveats:
 
 - `llama-cli --jinja` now works: the parser adds the assistant
   `<|message_model|>` header for Inkling 2 templates that omit
-  `add_generation_prompt`. The SYCL shared-buffer ring reorder fix also stops
-  short prefills (including the server 2-token probe) from corrupting the ring
-  layout. `llama-completion --no-conversation` with the full template prompt
-  works too.
+  `add_generation_prompt`. The SYCL shared-buffer ring reorder fix in
+  `3ab9625fa` also stops short prefills (including the server 2-token probe)
+  from corrupting the ring layout. `llama-completion --no-conversation` with
+  the full template prompt works too.
 - The decode/encode phase test is `n_tokens > 1`, so parallel multi-sequence
   decode or speculative multi-token decode is classified as prefill.
 - No `-n` limit on `llama-cli` can make the model appear to wander forever;

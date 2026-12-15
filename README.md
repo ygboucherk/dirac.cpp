@@ -124,8 +124,10 @@ same KV and recurrent caches in `SYCL0_shared`. At commit `569bcbee4` (binary
 linked before the commit, build stamp `f58161f53 (12800)`), the hybrid path
 measured pp512 `46.23` t/s (`-r 1 -fa off`),
 tg128 `3.68` t/s (`-r 1 -fa off`), and one-chunk PPL `3.4515 +/- 0.61841`;
-the completion check still answered `The capital of France is Paris.`. The
-full benchmark table was not rerun for this pass. For `llama-bench`, pass
+the completion check still answered `The capital of France is Paris.`. Fix
+`3ab9625fa` keeps shared ring slots in raw layout, so short prefills and the
+server probe no longer corrupt them. The full benchmark table was not rerun
+for this pass. For `llama-bench`, pass
 `--stream-weights 0` to load the weights normally and `-opo 1` to enable op
 offload. The SYCL logits are not bit-reproducible; use `--temp 0` or the CPU
 path for strict reproducibility.

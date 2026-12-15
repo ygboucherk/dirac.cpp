@@ -144,7 +144,11 @@ the normal validation. `sched_reserve()` reserves the prefill graph with
 and CPU compute buffers are sized up front. Crossing a phase still rebuilds
 the graph topology; repeated tokens within a phase reuse the active graph.
 The phase test is `n_tokens > 1`, so a multi-token decode batch (parallel
-sequences or speculative decoding) is classified as prefill.
+sequences or speculative decoding) is classified as prefill. Shared ring slots
+stay in raw layout: `ggml_backend_sycl_buffer_init_tensor` skips persistent
+reorder extras for shared buffers (`3ab9625fa`), since ring slots are refilled
+and reused. Short prefills (`n_tokens <= 8`), including the server 2-token
+`common_context_can_seq_rm` probe, no longer reorder ring slots in place.
 
 Measured at commit `569bcbee4` (`-fa off`, `-t 10`; the binary was linked
 before the commit and reports build stamp `f58161f53 (12800)`):
