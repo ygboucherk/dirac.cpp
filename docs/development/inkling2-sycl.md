@@ -130,8 +130,8 @@ pack and the f32 accumulator. It avoids the down's F16 temp for those experts;
 the old uniform-width estimate credited this route with all 65 GB of down temp,
 which does not hold under routing skew because big experts above 128 rows still
 use the library F16 route. Tiny gate_up (IQ1_S/IQ2_XXS/IQ2_XS/IQ2_S with `N <= 16`) is
-also fused by default with f32 accumulation, and all tiny experts of an MMID
-run in one grouped BN=16 SIMT launch. Wider gate_up (F32/F16/BF16 activation)
+also fused by default with f32 accumulation, and two or more tiny experts of
+an MMID run together in one grouped BN=16 SIMT launch. Wider gate_up (F32/F16/BF16 activation)
 stays opt-in through `GGML_SYCL_FG_SIMT=1`, with the half2 accumulator. The
 down needs f32 accumulation: half2 over 16 K values derails the loop model's
 recurrent state (PPL 6562), while f32 gives PPL 5.8998 against 5.8943 eager.
@@ -311,8 +311,8 @@ get 1-16 rows (about 56-380 rows total), 3-82 experts get 17-128 rows, and
 8-21 big experts get more than 128 rows and carry most of the 8192 routed rows.
 The host path reads ids back, counting-sorts rows once per layer pair, and
 pre-gathers all valid src1 rows into an expert-major buffer once per MMID.
-Gate_up: experts with `N <= 16` (IQ1_S/IQ2_*) use the fused f32 route and all
-tiny experts of the MMID run in one grouped BN=16 SIMT launch; wider experts
+Gate_up: experts with `N <= 16` (IQ1_S/IQ2_*) use the fused f32 route and two
+or more tiny experts of the MMID run together in one grouped BN=16 SIMT launch; wider experts
 use the library/K-slice route, with one GEMM per expert for the big experts, and
 send a compact output to SITU (skipping the 72 MiB scatter copy and the
 per-expert scale MUL). Down: Q2_0/NVFP4 with Q8_0 src1 is fused for `N <= 128`;

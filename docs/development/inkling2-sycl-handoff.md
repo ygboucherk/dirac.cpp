@@ -2,11 +2,11 @@
 
 This is the checkpoint handoff for the optimization pass after `b3ed093d9`,
 committed as `eede54100` and followed by the benchmark/docs refresh
-`43cb3300c`. It records the kept and reverted changes, measurements, logs,
-snapshots, build commands, and next steps. The session history is in
-`docs/development/inkling2-sycl-session.md`; the kernel notes are in
-`docs/development/inkling2-sycl.md`; the kernel notes and README carry the
-`eede54100` results. Nothing has been pushed.
+`43cb3300c` and the docs audit `3482f8f54`. It records the kept and reverted
+changes, measurements, logs, snapshots, build commands, and next steps. The
+session history is in `docs/development/inkling2-sycl-session.md`; the kernel
+notes are in `docs/development/inkling2-sycl.md`; the kernel notes and README
+carry the `eede54100` results. Nothing has been pushed.
 
 ## Restart checklist
 
@@ -14,11 +14,10 @@ snapshots, build commands, and next steps. The session history is in
 2. Read this file and `docs/development/inkling2-sycl-session.md` sections
    `Working-tree optimization pass (2026-12-15, committed as eede54100)` and
    `Tiny-expert grouped launch (2026-12-15, committed as eede54100)`.
-3. Check `git status --short` and `git diff --check`. At the `43cb3300c`
-   baseline the tree is clean; later docs audit edits may be uncommitted on
-   top of it. `eede54100` contains the code and checkpoint docs, and
-   `43cb3300c` refreshes README and the active docs. The pass base was
-   `b3ed093d9`.
+3. Check `git status --short` and `git diff --check`. The tree is clean at
+   `3482f8f54`; `eede54100` contains the code and checkpoint docs,
+   `43cb3300c` refreshes README and the active docs, and `3482f8f54` is the
+   docs audit pass. The pass base was `b3ed093d9`.
 4. Source the oneAPI environment before running or rebuilding:
    `source /opt/intel/oneapi/setvars.sh`.
 5. Rebuild if needed with
@@ -44,11 +43,11 @@ snapshots, build commands, and next steps. The session history is in
 
 - Repo: `/home/yanis/git-repos/llama.cpp`, branch `chasing-gigaflops`.
 - Base before the pass: `b3ed093d9` (`docs : fix Inkling SYCL audit wording`).
-- Current HEAD: `43cb3300c` (`docs : refresh SYCL head benchmarks for eede54100`).
-- Recent commits: `43cb3300c` docs/benchmark refresh, `eede54100` optimization
-  pass (code + checkpoint docs), `4d8c9b781` README head refresh, `be38497b7`
-  attention/glue docs, `794a8fdd8` attention/glue code, `fd2adb6e9` docs audit
-  follow-up.
+- Current HEAD: `3482f8f54` (`docs : audit Inkling SYCL route and benchmark notes`).
+- Recent commits: `3482f8f54` docs audit, `43cb3300c` docs/benchmark refresh,
+  `eede54100` optimization pass (code + checkpoint docs), `4d8c9b781` README
+  head refresh, `be38497b7` attention/glue docs, `794a8fdd8` attention/glue
+  code, `fd2adb6e9` docs audit follow-up.
 - Code files in `eede54100`:
   - `ggml/src/ggml-sycl/ggml-sycl.cpp` (+106 / -27 lines in diff)
   - `ggml/src/ggml-sycl/fused-gemm.cpp` (+156 / -11)
@@ -64,6 +63,7 @@ snapshots, build commands, and next steps. The session history is in
 - Follow-up docs in `43cb3300c`: `README.md`,
   `docs/development/inkling2-sycl.md`, `inkling2-streaming.md`,
   `inkling2-sycl-session.md`, `inkling2-sycl-handoff.md`.
+- Docs audit in `3482f8f54`: the same files plus `inkling2-traffic.md`.
 - No push for this pass.
 - Build: `build-sycl`, oneDNN 2026.1, SYCL compiler 2026.2, Release.
   Build macros in the benchmark log:
@@ -141,9 +141,10 @@ snapshots, build commands, and next steps. The session history is in
      lives in the persistent MMID schedule because `queue::memcpy` of the tile
      list from host memory is asynchronous; a local vector was freed too early
      and produced garbage outputs.
-   - `ggml_sycl_fused_dequant_gemm_tiny_grouped` runs all tiny experts in one
-     `fg_simt_launch` with `BN=16`, `WG=128`, f32 accumulation, instead of one
-     underfilled launch per expert. Gate_up packs from the gathered F16 rows
+   - `ggml_sycl_fused_dequant_gemm_tiny_grouped` runs the selected tiny
+     experts (the host requires at least two) in one `fg_simt_launch` with
+     `BN=16`, `WG=128`, f32 accumulation, instead of one underfilled launch
+     per expert. Gate_up packs from the gathered F16 rows
      (`fg_simt_pack_b_tiny_f16`); down packs from the gathered Q8_0 rows
      (`fg_simt_pack_b_tiny_q8_0`). Tiny experts are skipped in the host
      per-expert loop only when the grouped launch succeeds.
@@ -172,7 +173,7 @@ The log is `~/.cache/llama-bins/logs/dist_dbg.log` and the debug run log is
 
 ## Measurements
 
-Current binary (`~/.cache/llama-bins/tinygroup`), same host and ring,
+The tinygroup snapshot (`~/.cache/llama-bins/tinygroup`), same host and ring,
 `-fa off` (logs `logs/tinygroup_bench_r3.log`,
 `logs/tinygroup_ppl.log`):
 
@@ -368,8 +369,8 @@ Runtime precautions:
    (`tinygroup_completion.log`), `SOFT_MAX` tests are `214/214`, the p32 down
    check has `rms_rel=4.6e-7`, and the follow-up README refresh reran
    pp128-2048 plus `-ub 2048` with both FA modes (logs `readme_*.log`).
-2. README and the kernel notes carry the `eede54100` `-r 3` tables and are
-   committed as `43cb3300c`.
+2. README and the kernel notes carry the `eede54100` `-r 3` tables; they were
+   committed as `43cb3300c` and audited in `3482f8f54`.
 3. The optimization pass is committed as `eede54100`. If continuing, the best
    next targets are:
    - big down experts (>128 rows) still use oneDNN F16 temp;
@@ -379,5 +380,5 @@ Runtime precautions:
    - `-fa on` generic TILE path; oneDNN SDPA rejects sinks and per-head masks;
    - remaining dense/control/GQA/softmax/dense-K-slice items from the audit.
 4. If a future experiment regresses, revert only that experiment; use
-   `eede54100`/`43cb3300c` as the committed baseline rather than applying the
-   historical `checkpoint_uncommitted.patch`.
+   `eede54100` (code) and `3482f8f54` (current docs) as the committed baseline
+   rather than applying the historical `checkpoint_uncommitted.patch`.

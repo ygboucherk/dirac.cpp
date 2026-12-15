@@ -14,11 +14,11 @@ build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
   -p <N> -n 0 -ngl 99 -r 3 -fa off,on
 ```
 
-The default route is fused down for routed widths up to 128 rows (1-16 row
-experts run together in one grouped SIMT launch per MMID), fused gate_up for
-`N <= 16` on the IQ1_S/IQ2 expert types (also grouped the same way), and the
-library/K-slice gate_up for wider experts; big down experts above 128 rows use
-the library F16 route. The host gate_up MMID uses the K-slice slab path by
+The default route is fused down for routed widths up to 128 rows (when an MMID
+has two or more 1-16 row experts, they run together in one grouped SIMT
+launch), fused gate_up for `N <= 16` on the IQ1_S/IQ2 expert types (also
+grouped the same way), and the library/K-slice gate_up for wider experts; big
+down experts above 128 rows use the library F16 route. The host gate_up MMID uses the K-slice slab path by
 default when the width and type gates pass (`GGML_SYCL_GATEUP_KSLICE=0`
 disables it; unset or `=1` enables it); it supports F32 and F16 src1, so it
 engages with the F16 activation cache. The tables below are measured at code
@@ -123,9 +123,9 @@ are gone for those experts; it was neutral in time when first enabled. The
 earlier uniform-width estimate credited this route with all 65 GB of down F16
 temp, which does not hold under routing skew: big down experts above 128 rows
 still use the library F16 route. Tiny gate/up experts (IQ1_S, IQ2_XXS, IQ2_XS,
-IQ2_S with `N <= 16`) are also fused by default with f32 accumulation, and all
-tiny gate/up experts of an MMID run in one grouped BN=16 SIMT launch. Wider
-gate/up experts stay on the library/K-slice route unless
+IQ2_S with `N <= 16`) are also fused by default with f32 accumulation, and two
+or more tiny gate/up experts of an MMID run together in one grouped BN=16
+SIMT launch. Wider gate/up experts stay on the library/K-slice route unless
 `GGML_SYCL_FG_SIMT=1`, which uses the half2 accumulator.
 `GGML_SYCL_FG_HALF_DECODE=1` selects the half2 A-decode arithmetic; it is off
 by default because it moves the PPL to 5.9432 against 5.8986 for f32.
@@ -194,6 +194,49 @@ old uniform-width 65 GB figure does not hold because big experts above 128 rows
 still use the library F16 route), and it was neutral in time when enabled. The
 grouped variant and the per-type details are in
 `docs/development/inkling2-sycl.md`.
+
+## Build (SYCL)
+
+This is the build used for the SYCL runs in this repo on the Iris Xe iGPU:
+Intel oneAPI `icpx`/`icx`, FP16 SYCL path, oneDNN, Release, with the default
+SYCL graph, XMX code paths, and host-memory fallback enabled. Measured with
+oneAPI 2026.2 and oneDNN 2026.1.
+
+```sh
+# once per shell: puts icx/icpx, oneDNN and the oneAPI runtime on PATH and LD_LIBRARY_PATH
+source /opt/intel/oneapi/setvars.sh
+
+cmake -B build-sycl \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_C_COMPILER=icx \
+    -DCMAKE_CXX_COMPILER=icpx \
+    -DGGML_NATIVE=ON \
+    -DGGML_SYCL=ON \
+    -DGGML_SYCL_F16=ON \
+    -DGGML_SYCL_DNN=ON \
+    -DGGML_SYCL_GRAPH=ON \
+    -DGGML_SYCL_HOST_MEM_FALLBACK=ON \
+    -DGGML_SYCL_SUPPORT_XMX=ON
+cmake --build build-sycl --target llama-cli llama-bench -j 2
+```
+
+`-DGGML_SYCL_F16=ON` is the measured path; the default is FP32. oneDNN is
+required for the measured path and is enabled by default (`GGML_SYCL_DNN=ON`):
+when `setvars.sh` is sourced, CMake auto-detects the oneAPI-bundled GPU oneDNN
+build, or pass `-DDNNL_DIR=<dnnl-prefix>/lib/cmake/dnnl`; CMake fails if oneDNN
+is missing or CPU-only. On this 7.5 GiB host use `-j 2` for the build to keep
+memory pressure down (use `-j4` only when the machine is otherwise quiet).
+`GGML_SYCL_GRAPH=ON` only compiles graph support in; the measured runs use the
+runtime default `GGML_SYCL_ENABLE_GRAPH=0`. The benchmark log reports
+`GGML_SYCL_DNNL: yes`, `GGML_SYCL_F16: yes`, `GGML_SYCL_SUPPORT_XMX: yes`, and
+`GGML_SYCL_SUPPORT_LEVEL_ZERO_API: no` on this host (the Level Zero loader or
+development headers are not installed, so the runtime uses the SYCL API).
+
+Run the SYCL prefill benchmark:
+
+```sh
+build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf -p 512 -n 0 -ngl 99 -r 3 -fa off
+```
 
 ## Build (CPU, icx/icpx)
 

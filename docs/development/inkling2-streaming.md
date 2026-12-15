@@ -166,8 +166,9 @@ The Q2_0/NVFP4 grouped GEMM is F32-activation only. Q8_0 expert activations
 grouped support. On an XMX device the down experts can use the grouped path; on
 the Iris Xe the XMX combos are 0x0. The MoE down is the fused per-matmul route
 by default for 1-128 rows on the no-XMX path (Q8_0 B pack, f32 accumulator);
-1-16 rows also run in the grouped BN=16 tiny-expert launch, and big experts
-above 128 rows still fall back to the library F16 route. The Q2_0/NVFP4 gather
+1-16 rows also run in the grouped BN=16 tiny-expert launch when there are at
+least two such experts, and big experts above 128 rows still fall back to the
+library F16 route. The Q2_0/NVFP4 gather
 bits (15/16) stay off by default; the other gather bits only select the
 grouped/XMX path, and the Q2_0 grouped path is wrong on the loop model, so it
 declines. Tiny gate_up is fused by default; wider gate_up uses oneDNN/K-slice.
@@ -507,9 +508,9 @@ Consequences:
 - The direct fill uses one synchronous `pread` stream per fill thread; the drive
   still has headroom, so a deeper queue (io_uring, or more fill threads) may
   help.
-- Improve the GPU expert GEMM: the default down is fused for 1-128 rows (tiny
-  experts 1-16 share one grouped BN=16 launch); tiny gate_up is fused and
-  grouped the same way, while wider gate_up uses oneDNN with the default
+- Improve the GPU expert GEMM: the default down is fused for 1-128 rows (two
+  or more tiny experts 1-16 share one grouped BN=16 launch); tiny gate_up is
+  fused and grouped the same way, while wider gate_up uses oneDNN with the default
   K-slice (F32/F16 src1; `GGML_SYCL_GATEUP_KSLICE=0` disables it). Big down
   experts (>128 rows) and wider gate_up are the remaining library fallbacks.
   The post-head pass removes the MMID dst scatter copies for the SITU and MoE

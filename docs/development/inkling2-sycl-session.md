@@ -23,7 +23,7 @@ attention/glue/tiny-MoE pass (`eede54100`) adds plain `SOFT_MAX -> MUL_MAT`
 F16, F16 relative-bias masks, RELBIAS `KV_TILE=16` with mask skipping and
 vector stores, vec4 wide-row softmax sizing, one-shot MMID routed-row
 pre-gather, fused tiny/mid expert routes, and the grouped tiny-expert launch.
-The benchmark/docs refresh is `43cb3300c`.
+The benchmark/docs refresh is `43cb3300c`; the docs audit pass is `3482f8f54`.
 
 ## Start state
 
@@ -41,7 +41,7 @@ The benchmark/docs refresh is `43cb3300c`.
   with docs follow-ups `d88491746` and `fd2adb6e9`; the attention/glue pass
   is `794a8fdd8`, with docs `be38497b7` and benchmark refresh docs `4d8c9b781`;
   the attention/glue/tiny-MoE pass is `eede54100`, with benchmark refresh
-  docs `43cb3300c`.
+  docs `43cb3300c` and docs audit `3482f8f54`.
 - Build `build-sycl`, oneDNN 2026.1, `GGML_SYCL_F16=ON`, `GGML_SYCL_DNNL=on`;
   at `794a8fdd8` the benchmark binary reported build stamp `be38497b7 (12791)`;
   after the `eede54100` rebuild it reports `eede54100 (12794)`.
@@ -147,9 +147,11 @@ The improvement table from the audit, with the session status:
 
 Dispatch:
 
-- `GGML_SYCL_FG_SIMT=1`: per-matmul fused, N > 16 and N <= 128.
-- `GGML_SYCL_MMID_SIMT=1`: grouped fused, only while the average routed
-  width is <= 16, and never for Q2_0.
+- `GGML_SYCL_FG_SIMT=1`: per-matmul fused for wider experts, N > 16 and
+  N <= 128 (tiny gate_up is now fused by default since `eede54100`).
+- `GGML_SYCL_MMID_SIMT=1`: opt-in grouped prototype, only while the average
+  routed width is <= 16, and never for Q2_0; the default tiny-expert grouped
+  launch is separate and does not use this env.
 - `GGML_SYCL_XMX_GATHER_TYPES=131071`: enables the XMX/grouped Q2_0/NVFP4
   paths. The per-matmul down is default and does not need it. NVFP4 is correct
   in both paths; Q2_0 is correct in the per-matmul path but wrong in the
@@ -421,18 +423,21 @@ Correctness:
   around 3000, max 1.5%. That is half precision, not a layout bug. The check must
   copy the pooled device buffers to the host before the compare; reading the
   pool pointer on the host faults.
-- The down now takes the float2 accumulator (template `ACC_F32`); the gate_up
-  keeps half2. The default pass gives PPL 5.8998 (`[1]7.12, [2]5.85, [3]5.90`)
-  against 5.8943 eager on the same build, inside the run-to-run spread. A
-  456-token prefill answers the capital-of-France prompt with
-  `The capital of France is Paris.`
+- The down now takes the float2 accumulator (template `ACC_F32`); the wider
+  gate_up keeps half2 (tiny gate_up became default f32 with `eede54100`). The
+  default pass gives PPL 5.8998 (`[1]7.12, [2]5.85, [3]5.90`) against 5.8943
+  eager on the same build, inside the run-to-run spread. A 456-token prefill
+  answers the capital-of-France prompt with `The capital of France is Paris.`
 
-Traffic effect: the default F16 temp drops from 200.8 GB to 135.6 GB (gate_up
-130.5 + dense 5.2), so the GPU-visible total falls from ~337.5 GB to ~272.3 GB
-(19% less). The down dequant was 65 GB, about 1.9 s of the pass, but the
-F32-accumulating tile is slower than the oneDNN F16 GEMM: one warm pp1024 gives
-40.33 t/s against 40.10 +- 0.21 for the eager down. The win is the traffic, not
-the clock, and it is inside the run noise.
+Traffic effect: the default F16 temp was estimated to drop from 200.8 GB to
+135.6 GB (gate_up 130.5 + dense 5.2), so the GPU-visible total falls from
+~337.5 GB to ~272.3 GB (19% less). That estimate assumed every expert fit the
+fused down width; the later routing-skew discovery makes the down saving
+partial because big experts above 128 rows still use the library F16 route.
+The down dequant was 65 GB, about 1.9 s of the pass, but the F32-accumulating
+tile is slower than the oneDNN F16 GEMM: one warm pp1024 gives 40.33 t/s
+against 40.10 +- 0.21 for the eager down. The win is the traffic, not the
+clock, and it is inside the run noise.
 
 The hard result stays: any future fused expert route for this model must
 accumulate in F32, or widen more often than every 16 K, including the gate_up's
@@ -960,7 +965,7 @@ zero padding. Full details and logs are in
 | Gate_up F16 activation cache (4.5 MiB / 4.7 MB for 1024 tokens) | done post-head: +2.1% pair (41.65 vs 40.81) | - |
 | 64-row fused tile with 128 threads | rejected post-head: 42.26 vs 43.14 (slower) | - |
 | Float B pack for Q8_0 down | rejected post-head: 42.11 vs 43.09 (slower) | - |
-| Fused gate_up with F16 activation cache | left opt-in: 42.41 vs 43.14 (slower) | - |
+| Fused wider gate_up with F16 activation cache | left opt-in: 42.41 vs 43.14 (slower); tiny gate_up fused default grouped in `eede54100` | - |
 | Gate_up per-expert src1 gather (small buffer instead of 72 MiB staging) | done; buffer residency win, clock neutral | - |
 | 64x64 fused tile with 256 threads | rejected: 39.38 vs 41.44 off (slower) | - |
 | Partial half2 accumulation (widen every 4 or 8 K) for the fused tile | rejected: neutral (40.89 vs 40.78), accuracy risk | - |
