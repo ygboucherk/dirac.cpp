@@ -232,10 +232,11 @@ it. The concat dim1 copy is `float4`; the unary-mul gate is `float4`. The
 `ADD + SOFT_MAX` attention-bias and `MUL + L2_CLIP` chains are fused. The
 previous README head table at `722a43d4c` (pp1024 43.0 t/s; 42.4 at
 `49549bdd2`; earlier `e9d60ee9f` reference 40.7 t/s) predated the `4969c2a5a`
-K-slice default (+1.2-1.3% in pp512/pp1024 pairs). The README head table is
-now refreshed at `eede54100` (`-r 3`, `-fa off` pp128/256/512/1024/2048/
+K-slice default (+1.2-1.3% in pp512/pp1024 pairs). The README head table was
+refreshed at `eede54100` (`-r 3`, `-fa off` pp128/256/512/1024/2048/
 `-ub 2048` `22.4`/`34.8`/`45.7`/`56.7`/`54.5`/`58.0` t/s; `-fa on`
-`21.3`/`32.3`/`39.5`/`46.4`/`41.3`/`44.6` t/s). The previous `794a8fdd8`
+`21.3`/`32.3`/`39.5`/`46.4`/`41.3`/`44.6` t/s; the current README table is the
+hybrid `182b8b6ec` rerun). The previous `794a8fdd8`
 table was `-fa off` pp512/1024/2048/`-ub 2048` `39.1`/`49.5`/`45.9`/`48.0`
 t/s and `-fa on` `34.6`/`42.5`/`37.3`/`40.7` t/s. The `-r 1` reference
 after `794a8fdd8` is pp512/pp1024 `39.48`/`49.78` t/s `-fa off`, pp1024
@@ -259,8 +260,9 @@ masks, RELBIAS `KV_TILE=16` with all-dropped mask tiles skipped and vector
 stores, vec4 wide-row softmax sizing, one routed-row pre-gather per MMID,
 fused tiny/mid down and tiny gate_up routes with f32 accumulation and
 128-thread tiny tiles, and one grouped BN=16 SIMT launch for all tiny experts.
-Its `-r 3` table is in the README; one-chunk PPL is `3.4664` against `3.4652`
-at `794a8fdd8` (CPU `3.4505`), and the p32 down check has `rms_rel=4.6e-7`.
+Its `-r 3` table was in the README before the hybrid refresh (current table:
+`182b8b6ec`); one-chunk PPL is `3.4664` against `3.4652` at `794a8fdd8`
+(CPU `3.4505`), and the p32 down check has `rms_rel=4.6e-7`.
 Fast SITU math (`3.4827` PPL), exact MIX state buckets, fused max-N 256/1024,
 the direct down epilogue, grouped mid experts, and packed-B padding skip were
 neutral or regressed and were reverted.
@@ -884,13 +886,17 @@ The current defaults differ from this historical measurement:
   experts above 128 rows still fall back to the library F16 route. Tiny gate_up
   is fused by default and grouped across tiny experts; wider gate_up uses the
   library/K-slice route with the width gate default 256 rows.
-- FA row lists are gathered; use `-fa off` for prefill speed and `-fa on`
-  only when memory is tight (the FA path is slower here; see README).
+- FA row lists (`ggml_flash_attn_ext_rows`) are used only when `kv_unified`
+  enables `fused_kv_rows`; the SYCL row-list path requires F16 K/V
+  (`ggml/src/ggml-sycl/fattn.cpp:472-480`), so quantized KV falls back to
+  dense-mask FA. Use `-fa off` for prefill speed and `-fa on` only when
+  memory is tight (the FA path is slower here; see README).
 - `--hybrid-decode-cpu` puts the attention KV and recurrent caches in
   `SYCL0_shared` and runs prefill on the GPU ring and decode on the CPU with
   the same cache buffers; see `inkling2-streaming.md` for the measurements and
   caveats.
-- Shared buffers skip persistent reorder extras (`3ab9625fa`), so short
-  prefills keep raw ring layout; see `inkling2-streaming.md`.
+- Shared buffers skip persistent reorder extras (`3ab9625fa`), so shared ring
+  slots and shared KV/recurrent buffers stay in raw layout; short prefills
+  were the observed corruption case; see `inkling2-streaming.md`.
 
 See `inkling2-streaming.md` for the current controls.

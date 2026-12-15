@@ -1,18 +1,20 @@
-# Inkling 2 SYCL handoff and checkpoint (2026-12-15)
+# Inkling 2 SYCL handoff and checkpoint (2026-12-16)
 
 This is the checkpoint handoff for the optimization passes after `b3ed093d9`
 through `38229340d`: `eede54100` and its follow-up benchmark/docs refresh
 `43cb3300c`, docs audits `3482f8f54` and `ad01329df`, docs update `6c69fc8ab`,
 and the S/M follow-up pass `38229340d`. It also records the hybrid
 GPU-prefill / CPU-decode pass committed as `569bcbee4`, its docs audit
-`6f370dccc`, and the SYCL short-prefill / Inkling header fix `3ab9625fa` on
-branch `hybrid-prefill-decode`. The kept and reverted changes,
+`6f370dccc`, the SYCL short-prefill / Inkling header fix `3ab9625fa`, the
+phase/cache cleanups `f471b5924` and `182b8b6ec`, and the README hybrid
+benchmark refresh `070a90b73` on branch `hybrid-prefill-decode`. The kept and reverted changes,
 measurements, logs, snapshots, build commands, and next steps are below. The
 session history is in `docs/development/inkling2-sycl-session.md`; the kernel
 notes are in `docs/development/inkling2-sycl.md`; the streaming notes are in
-`docs/development/inkling2-streaming.md`; the kernel notes, README, and tool
-READMEs carry the `eede54100` results, the `38229340d` pp512/pp1024 note, and
-the hybrid results. Nothing has been pushed.
+`docs/development/inkling2-streaming.md`; README carries the hybrid
+`182b8b6ec` `-r 3` results (including `tg32`/`tg128`), while the kernel notes
+and session history retain the eede54100/38229340d measurements; the tool
+READMEs list the current CLI/bench options. Nothing has been pushed.
 
 ## Restart checklist
 
@@ -23,10 +25,12 @@ the hybrid results. Nothing has been pushed.
    `S/M follow-up pass (committed as 38229340d)`, and
    `Hybrid GPU prefill / CPU decode pass (committed as 569bcbee4)`, and
    `Follow-up fixes (committed as 3ab9625fa)`.
-3. Check `git status --short` and `git diff --check`. The code fix commit is
-   `3ab9625fa` (follow-up docs commits may sit on top); the tree is clean
-   unless later edits are uncommitted. The earlier commits are `6f370dccc`
-   (hybrid docs audit), `569bcbee4` (hybrid pass),
+3. Check `git status --short` and `git diff --check`. The latest code commit is
+   `182b8b6ec` (phase backend policy and stream ring split), with cleanup
+   commit `f471b5924` and README/docs refresh `070a90b73` (docs commits may
+   sit on top); the tree is clean unless later edits are uncommitted. The
+   earlier commits include `3ab9625fa` (SYCL short-prefill / Inkling header
+   fix), `6f370dccc` (hybrid docs audit), `569bcbee4` (hybrid pass),
    `eede54100` (code and checkpoint docs), `43cb3300c` (README and active
    docs refresh), `3482f8f54` and `ad01329df` (docs audits; the latter adds
    the measured Build (SYCL) README section), `6c69fc8ab` (SYCL prompt
@@ -35,10 +39,10 @@ the hybrid results. Nothing has been pushed.
 4. Source the oneAPI environment before running or rebuilding:
    `source /opt/intel/oneapi/setvars.sh`.
 5. Rebuild if needed with
-   `cmake --build build-sycl --target llama-cli llama-bench llama-completion`
-   (the hybrid build was done with `-j 12`; keep one model process at a time).
+   `cmake --build build-sycl --target llama-cli llama-bench llama-completion llama-server`
+   (keep one model process at a time).
 6. The `569bcbee4` validation `build-sycl` has (the build was rebuilt later
-   in `3ab9625fa` with the parser and shared-ring reorder fixes):
+   through `182b8b6ec` with the parser, shared-ring, and cleanup fixes):
    - `libggml-sycl.so.1.0.0`:
      `afc4ab74ea6b6359fa70d5d62cc845d2f2dc504d36d50b2d7089dc439a2a002f`
    - `llama-bench`:
@@ -74,10 +78,12 @@ the hybrid results. Nothing has been pushed.
 
 - Repo: `/home/yanis/git-repos/llama.cpp`, branch `hybrid-prefill-decode`.
 - Original base before the first pass: `b3ed093d9` (`docs : fix Inkling SYCL audit wording`).
-- Code fix commit: `3ab9625fa` (`llama : fix Inkling SYCL short-prompt prefill and chat header`).
-  Follow-up docs commits sit on top; check `git log` for the latest docs
-  update (`5c067cbf7` refreshed the short-prefill notes).
-- Recent code/docs commits: `3ab9625fa` SYCL short-prefill and Inkling header fix,
+- Latest code commit: `182b8b6ec` (`llama : split stream ring state and phase backend policy`).
+  Follow-up docs commit `070a90b73` refreshed the README benchmarks; check
+  `git log` for the latest docs update.
+- Recent code/docs commits: `070a90b73` README hybrid benchmark refresh,
+  `182b8b6ec` stream ring / phase backend cleanup, `f471b5924` hybrid phase
+  and cache cleanup, `3ab9625fa` SYCL short-prefill and Inkling header fix,
   `6f370dccc` hybrid docs audit, `569bcbee4` hybrid GPU
   prefill / CPU decode pass, `f58161f53` docs audit for `38229340d`,
   `38229340d` S/M follow-up pass, `6c69fc8ab` docs update
@@ -143,12 +149,11 @@ the hybrid results. Nothing has been pushed.
   top-8.
 - Ring: 3 slots, depth 2, 1221.70 MiB `SYCL0_shared`, direct fill.
 - Benchmark binary build stamp: the current `build-sycl` reports
-  `6f370dccc (12802)` because CMake was configured before the `3ab9625fa`
-  working-tree fixes; the `569bcbee4` validation build reported
-  `f58161f53 (12800)` because it was linked before that commit, and the
-  `38229340d` working-tree build reported `6c69fc8ab (12798)`. The old
-  `eede54100` relinked build reported `eede54100 (12794)`, and the `tinygroup`
-  snapshot reports `b3ed093d9 (12793)`.
+  `182b8b6ec (12808)` (built after the cleanup commits; `070a90b73` only
+  changes docs). Earlier validation builds reported `f58161f53 (12800)` for
+  `569bcbee4`, `6c69fc8ab (12798)` for `38229340d`, `eede54100 (12794)` for
+  the `eede54100` relinked build, and `b3ed093d9 (12793)` for the `tinygroup`
+  snapshot.
 
 ## Kept changes in `eede54100`
 
@@ -267,9 +272,12 @@ worse net traffic without an F16 GEMM destination and left unchanged.
   `resolve_fused_ops`; reserve prefill and token-generation schedules with
   explicit `llm_graph_phase` values.
 - `ggml/src/ggml-sycl/ggml-sycl.cpp`: `SYCL0_shared` uses a buffer interface
-  with `is_host = true`; CPU backend accepts the shared USM buffer. Added
-  `llama_backend_dev_shared_buft()` in `src/llama-impl.*` and reused it in
-  `src/llama-stream.cpp`.
+  with `is_host = true`; CPU backend accepts the shared USM buffer. The initial
+  commit added `llama_backend_dev_shared_buft()` in `src/llama-impl.*` and
+  reused it in `src/llama-stream.cpp`; `f471b5924` replaced it with the
+  generic `ggml_backend_dev_shared_buffer_type()` proc-address contract in
+  `ggml-backend` plus `llama_memory_opts` / `llama_kv_cache_opts`. `182b8b6ec`
+  split the stream state into `stream_ring` and `stream_tickets`.
 - `src/llama-kv-cache.*`, `src/llama-memory-recurrent.*`,
   `src/llama-memory-hybrid*`, `src/llama-model.cpp`: optional shared cache
   allocation; Inkling allocates attention KV and recurrent short-conv state in
@@ -302,12 +310,16 @@ range on this 7.5 GiB host.
 
 Known gaps for the hybrid pass:
 
-- No `-fa on` / `-fa auto`, quantized KV (`-ctk`/`-ctv`), multi-turn
-  decode -> prefill, or multi-sequence server/parallel decode test.
+- `-fa on` / `-fa auto` and quantized KV (`-ctk`/`-ctv q4_0`/`q8_0`) were
+  exercised at the wiring/throughput level, but there is no PPL or logits
+  comparison; `kv_unified` with quantized KV (the `ggml_flash_attn_ext_rows`
+  fallback), multi-turn decode -> prefill, and multi-sequence server/parallel
+  decode tests remain open.
 - No full `test-backend-ops` run after marking `SYCL0_shared` host-accessible;
   the prior `SOFT_MAX` pass was not rerun for this change.
-- No `-r 3` or full README table rerun; only `-r 1` pp512/tg128/pp24, PPL,
-  and completion were measured. No same-session CPU-only decode baseline.
+- The hybrid `-r 3` README table was rerun at `182b8b6ec` / `070a90b73`
+  (including `tg32` and `tg128`); there is still no same-session CPU-only
+  decode baseline, and the short decode rows are noisy.
 - `llama-bench` output columns do not include `hybrid_decode_cpu` (nor the
   pre-existing `stream_weights`), so CSV/JSON/MD rows do not record the flag;
   use the command line and logs for provenance.
@@ -391,11 +403,11 @@ refresh (`43cb3300c`) reran the complete `-r 3` table on the relinked
 `eede54100` build (`logs/readme_off.log`, `readme_off_ub2048.log`,
 `readme_on.log`, `readme_on_ub2048.log`): `-fa off` pp128/256/512/1024/2048/
 `-ub 2048` `22.4`/`34.8`/`45.7`/`56.7`/`54.5`/`58.0` t/s and `-fa on`
-`21.3`/`32.3`/`39.5`/`46.4`/`41.3`/`44.6` t/s; README carries those values.
-Against the previous README head at `794a8fdd8` (`-r 3 -fa off`
-`39.1`/`49.5`, `-fa on` `34.6`/`42.5`), the README table is about
-+16.9% / +14.5% at pp512/pp1024 with `-fa off` and +14.2% / +9.2% with
-`-fa on`. For completeness, the previous checkpoint binary
+`21.3`/`32.3`/`39.5`/`46.4`/`41.3`/`44.6` t/s. README carried those values
+until the hybrid refresh (`070a90b73`). Against the previous README head at
+`794a8fdd8` (`-r 3 -fa off` `39.1`/`49.5`, `-fa on` `34.6`/`42.5`), the
+`eede54100` table was about +16.9% / +14.5% at pp512/pp1024 with `-fa off`
+and +14.2% / +9.2% with `-fa on`. For completeness, the previous checkpoint binary
 (`~/.cache/llama-bins/checkpoint`) measured pp512 `41.21 +/- 0.80`, pp1024
 `53.03 +/- 0.19` (`-fa off -r 3`), PPL `3.4652`, and `SOFT_MAX` `214/214`
 (`logs/checkpoint_bench_r3.log`).
@@ -411,8 +423,9 @@ stamp `6c69fc8ab (12798)`; terminal runs, no new log files saved):
 | `test-backend-ops test -o SOFT_MAX` | `214/214` |
 | paired `-r 1` pp1024 vs old head | `+1.9%` to `+5.1%` across sessions |
 
-The README full table remains the `eede54100` `-r 3` table; the follow-up
-note in README records only these new pp512/pp1024 values.
+The README full table was refreshed at `070a90b73` (measurements at
+`182b8b6ec`) with the hybrid `-r 3` rows including `tg32` and `tg128`; the
+`38229340d` measurements above remain the historical pre-hybrid reference.
 
 Useful earlier A/B in the same session before routing-skew fixes:
 `row2` snapshot pp1024 `-r 1` `50.14` t/s against `quickwins` snapshot
@@ -635,10 +648,9 @@ Runtime precautions:
    commit with build stamp `f58161f53 (12800)`) passed pp512 `46.23`,
    tg128 `3.68`, one-chunk PPL `3.4515 +/- 0.61841`, and the completion check
    with the manual Inkling template prompt.
-2. README and the kernel notes carry the `eede54100` `-r 3` tables; they were
-   committed as `43cb3300c`, audited in `3482f8f54` and `ad01329df`, updated
-   in `6c69fc8ab`, and given a `38229340d` pp512/pp1024 follow-up note.
-   The full table was not rerun for `38229340d`.
+2. README carries the hybrid `182b8b6ec` `-r 3` tables (committed as
+   `070a90b73`, including `tg32` and `tg128`); earlier `eede54100` and
+   `38229340d` measurements are recorded in the session doc.
 3. The optimization pass is committed as `eede54100` and the S/M follow-up as
    `38229340d`. If continuing, the best next targets are:
    - big down experts (>128 rows) still use oneDNN F16 temp;
@@ -648,11 +660,13 @@ Runtime precautions:
    - `-fa on` generic TILE path; oneDNN SDPA rejects sinks and per-head masks;
    - remaining dense K-slice/control/attention/compact-buffer items.
 4. If a future experiment regresses, revert only that experiment; use
-   `3ab9625fa` (current code fix commit; code baseline `569bcbee4`) rather than
-   applying the historical `checkpoint_uncommitted.patch`.
+   `182b8b6ec` (latest code commit, with docs refresh `070a90b73` on top; the
+   earlier code baseline is `3ab9625fa`) rather than applying the historical
+   `checkpoint_uncommitted.patch`.
 5. Hybrid pass next targets:
-   - test `-fa on`/`-fa auto`, quantized KV, and multi-turn decode -> prefill
-     transitions;
+   - add a PPL/logits comparison for `-fa on`/`-fa auto` and quantized KV,
+     test `kv_unified` + quantized KV fallback, and test multi-turn
+     decode -> prefill transitions;
    - recover CPU decode speed by shrinking or releasing the pinned ring during
      decode (`LLAMA_STREAM_CACHE_DEPTH=1`, smaller `LLAMA_STREAM_CACHE_MIB`, or
      a free/recreate path);

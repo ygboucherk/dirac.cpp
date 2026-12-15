@@ -283,13 +283,14 @@ and about `14 s` to generate 23 tokens, so it can look hung. During CPU decode
 the CPU is saturated and disk use is low; during GPU ring prefill the disk is
 busy. Use an explicit `-n`; without it generation is unbounded.
 
-Run the SYCL prefill benchmark:
+Run the SYCL hybrid benchmark (matches the tables above):
 
 ```sh
-build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf -p 512 -n 0 -ngl 99 -r 3 -fa off
+build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
+  -p 512 -n 0 -ngl 99 --stream-weights 1 --hybrid-decode-cpu 1 -r 3 -fa off
 ```
 
-Hybrid checks (`-fa off`; pass `--stream-weights 1` to `llama-bench`):
+Quick hybrid checks (`-fa off`; separate prefill and decode invocations):
 
 ```sh
 build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \

@@ -8,8 +8,10 @@ the attention-bias and L2-clip folds, the fusion audit (the GLU is already
 fused, the CTRL_NORM matcher is dead, the down + weighted sum is fused), and
 the later attention/glue pass. The code details are in `inkling2-sycl.md`; the historical GEMM audit
 is in `inkling2-sycl-gemm-audit.md`. This file is the session state, the
-measurements, and the remaining work. Updated 2026-12-15 for the hybrid pass
-and the short-prefill/header fix. Updated 2026-12-14: the MoE down
+measurements, and the remaining work. Updated 2026-12-16 for the phase/cache
+cleanups (`f471b5924`, `182b8b6ec`) and README hybrid benchmark refresh
+(`070a90b73`). Updated 2026-12-15 for the hybrid pass and the
+short-prefill/header fix. Updated 2026-12-14: the MoE down
 projection is the default fused route. Later commits add the Q8_0 MMID staging
 fix (`7a2fed4f3`), the opt-in gate_up K-slice (`3194e287a`), its check
 (`f339f9823`), and the audit follow-up (`49549bdd2`). The post-head trial pass
@@ -47,15 +49,17 @@ the S/M follow-up pass is `38229340d`.
   the attention/glue/tiny-MoE pass is `eede54100`, with benchmark refresh
   docs `43cb3300c`, docs audit `3482f8f54`, second audit plus SYCL build
   section `ad01329df`, docs update `6c69fc8ab`, S/M follow-up pass `38229340d`,
-  docs audit `f58161f53`, hybrid GPU prefill / CPU decode pass `569bcbee4`, and
-  SYCL short-prefill / Inkling header fix `3ab9625fa` on branch
-  `hybrid-prefill-decode` (docs refresh `5c067cbf7`).
+  docs audit `f58161f53`, hybrid GPU prefill / CPU decode pass `569bcbee4`,
+  SYCL short-prefill / Inkling header fix `3ab9625fa`, phase/cache cleanups
+  `f471b5924` and `182b8b6ec`, and README hybrid benchmark refresh `070a90b73`
+  on branch `hybrid-prefill-decode` (earlier docs refresh `5c067cbf7`).
 - Build `build-sycl`, oneDNN 2026.1, `GGML_SYCL_F16=ON`, `GGML_SYCL_DNNL=on`;
   at `794a8fdd8` the benchmark binary reported build stamp `be38497b7 (12791)`;
-  after the `eede54100` rebuild it reports `eede54100 (12794)`; the
-  `38229340d` working-tree build reports `6c69fc8ab (12798)` because the
-  binary was linked before the commit; the `569bcbee4` hybrid build reports
-  `f58161f53 (12800)` because it was linked before that commit.
+  after the `eede54100` rebuild it reported `eede54100 (12794)`; the
+  `38229340d` working-tree build reported `6c69fc8ab (12798)` because the
+  binary was linked before the commit; the `569bcbee4` hybrid build reported
+  `f58161f53 (12800)`; the current benchmark binary reports `182b8b6ec (12808)`
+  after the cleanup commits (`070a90b73` is docs-only).
 
 ## The 350 GFLOPS audit
 
@@ -980,7 +984,7 @@ Measured on the working tree before the commit (binary build stamp
 - one-chunk PPL: `3.4464 +/- 0.61640` (prior `3.4664`, CPU `3.4505`).
 - `test-backend-ops test -o SOFT_MAX`: `214/214`.
 - `-r 3 -fa off`: pp512 `46.67 +/- 0.13`, pp1024 `58.38 +/- 0.58` t/s
-  (README `eede54100` table: `45.7`/`56.7`).
+  (`eede54100` README table: `45.7`/`56.7`).
 - Alternating `-r 1` pp1024 pairs against `baseline_sm` (old head) ranged from
   `+1.9%` to `+5.1%` across sessions; pooled runs were ~`55.9` old against
   ~`57.8-58.0` new t/s.
@@ -1019,8 +1023,12 @@ Implemented in `569bcbee4`:
   `resolve_fused_ops` probes the prefill phase with at least 2 tokens when
   hybrid is enabled; `sched_reserve` reserves prefill and token-generation
   schedules.
-- `src/llama-impl.h` / `src/llama-impl.cpp`: `llama_backend_dev_shared_buft()`
-  resolves the SYCL shared buffer; `src/llama-stream.cpp` reuses it.
+- `src/llama-impl.h` / `src/llama-impl.cpp`: the initial commit added
+  `llama_backend_dev_shared_buft()` to resolve the SYCL shared buffer and
+  reused it in `src/llama-stream.cpp`; `f471b5924` replaced this with the
+  generic `ggml_backend_dev_shared_buffer_type()` proc-address contract in
+  `ggml-backend`, `llama_memory_opts` / `llama_kv_cache_opts`, and the
+  `stream_ring` / `stream_tickets` split in `src/llama-stream.cpp` (`182b8b6ec`).
 - `ggml/src/ggml-sycl/ggml-sycl.cpp`: `SYCL0_shared` uses a buffer interface
   with `is_host = true`, so the CPU backend accepts the shared USM buffer.
 - `src/llama-kv-cache.*`, `src/llama-memory-recurrent.*`,
@@ -1062,7 +1070,8 @@ Validation for `569bcbee4` (`-fa off`, `-t 10`):
   nothing, so it looks hung, then CPU decode saturates the CPU with low disk
   use.
 - `-fa on`/`-fa auto`, quantized KV, multi-turn decode -> prefill, and a full
-  test-backend-ops run were not done for this pass.
+  test-backend-ops run were not done for this pass (FA and quantized-KV
+  wiring was checked later; see the caveats below).
 
 Observed caveats:
 
@@ -1123,7 +1132,7 @@ Observed caveats:
 | RELBIAS head-shared table loads + masked softmax exp skip | done in `38229340d` | - |
 | Dense weight F16 cache trial | rejected: 54.52 vs 56.92 t/s, memory pressure; reverted | - |
 | Compact gate_up F16 | assessed: worse net traffic without F16 GEMM dst; not implemented | - |
-| Hybrid GPU prefill / CPU decode with shared KV/recurrent cache | committed as `569bcbee4`; short-prefill reorder and header fix `3ab9625fa`: pp512 46.23, tg128 3.68 t/s, PPL 3.4515, completion and `llama-cli --jinja` answered; full table and edge cases not tested | - |
+| Hybrid GPU prefill / CPU decode with shared KV/recurrent cache | committed as `569bcbee4`; fixes `3ab9625fa`; cleanups `f471b5924` / `182b8b6ec`; README hybrid `-r 3` table refreshed as `070a90b73` (pp512 46.6 `-fa off` / 39.1 `-fa on`, tg32/tg128 in README); no PPL/logits comparison for FA/quantized KV, multi-turn, or server/parallel decode | - |
 
 The audit leaves these scalar on purpose: the plain unary ops
 (sigmoid/log/clamp), `scale_f32`, and `k_sum_rows_f32`; `CTRL_NORM` is dead.
@@ -1138,7 +1147,7 @@ the driver). The previous README head table at `722a43d4c` (before the
 at pp512/pp1024) was 43.0 t/s at pp1024 (42.4 at `49549bdd2`); the
 `794a8fdd8` table was `-fa off` pp512/1024/2048/`-ub 2048`
 `39.1`/`49.5`/`45.9`/`48.0` and `-fa on` `34.6`/`42.5`/`37.3`/`40.7` t/s.
-The README table at `eede54100` (`-r 3`) is `-fa off` pp128/256/512/1024/
+The `eede54100` README table (`-r 3`) was `-fa off` pp128/256/512/1024/
 2048/`-ub 2048` `22.4`/`34.8`/`45.7`/`56.7`/`54.5`/`58.0` and `-fa on`
 `21.3`/`32.3`/`39.5`/`46.4`/`41.3`/`44.6` t/s. The `-r 1` reference after
 `794a8fdd8` is pp512/pp1024 `39.48`/`49.78` t/s `-fa off` and pp1024 `41.99`
@@ -1156,14 +1165,16 @@ reachable without XMX or a better GEMM kernel.
   `f339f9823` did not change the default path (`7a2fed4f3` gave one pp1024 at
   40.58 t/s). The K-slice is now default with F32/F16 src1 for experts above
   `GGML_SYCL_GATEUP_KSLICE_MIN_N` (default 256 in `38229340d`;
-  `GGML_SYCL_GATEUP_KSLICE=0` disables it); the README head table is
-  refreshed at `eede54100` (`-r 3`, `-fa off` pp128/256/512/1024/2048/
-  `-ub 2048` `22.4`/`34.8`/`45.7`/`56.7`/`54.5`/`58.0`, `-fa on`
-  `21.3`/`32.3`/`39.5`/`46.4`/`41.3`/`44.6` t/s; the previous `794a8fdd8`
+  `GGML_SYCL_GATEUP_KSLICE=0` disables it); the README hybrid table was
+  refreshed at `182b8b6ec` / `070a90b73` (`-r 3`, `-fa off` pp128/256/512/1024/2048/
+  `-ub 2048` `21.8`/`35.3`/`46.6`/`57.7`/`55.6`/`59.1`, `-fa on`
+  `19.7`/`30.1`/`39.1`/`46.9`/`41.6`/`45.9` t/s plus `tg32`/`tg128`; the
+  previous `eede54100` table was `22.4`/`34.8`/`45.7`/`56.7`/`54.5`/`58.0`
+  and `21.3`/`32.3`/`39.5`/`46.4`/`41.3`/`44.6`; the previous `794a8fdd8`
   table was `39.1`/`49.5`/`45.9`/`48.0` and `34.6`/`42.5`/`37.3`/`40.7`),
   and the K-slice pair adds +1.2-1.3% at pp512/pp1024. The follow-up
-  `38229340d` measured `-r 3 -fa off` pp512/pp1024 `46.67`/`58.38` t/s (full
-  table not rerun; README note added). The `794a8fdd8` `-r 1`
+  `38229340d` measured `-r 3 -fa off` pp512/pp1024 `46.67`/`58.38` t/s
+  before the hybrid table refresh. The `794a8fdd8` `-r 1`
   reference is pp512/pp1024 `39.48`/`49.78` t/s `-fa off` and pp1024 `41.99`
   t/s `-fa on`.
 - The post-head trial pass after `881f5e3eb` (gate_up F16 activation cache,
@@ -1214,7 +1225,9 @@ reachable without XMX or a better GEMM kernel.
   and direct fill were active in every run. The later CPU check used
   `--no-stream-weights -ngl 0`.
 - Hybrid CPU decode still pins the full ring; on this 7.5 GiB host the CPU
-  decode speed (`3.68 t/s` tg128) is below the CPU-only warm-cache range
-  because the pinned ring and model compete for RAM. Short prompts pay the
-  full ring fill (`pp24` 0.35 t/s), and the unmeasured `-fa on`/quantized-KV
-  and multi-turn cases remain open.
+  decode speed is below the CPU-only warm-cache range because the pinned ring
+  and model compete for RAM (current noisy README `tg32`/`tg128` rows). Short
+  prompts pay the full ring fill (`pp24` 0.35 t/s in the initial pass);
+  `-fa on`/`-fa auto` and quantized-KV wiring was checked later at the
+  throughput level, but PPL/logits comparisons, `kv_unified` fallback,
+  multi-turn, and server/parallel cases remain open.

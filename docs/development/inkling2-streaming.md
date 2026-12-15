@@ -142,19 +142,25 @@ simulation uses a `no_alloc` model and may print
 `hybrid decode CPU needs host weights and a CPU-writable GPU cache buffer,
 disabling`; that probe is not the real context and the real context follows
 the normal validation. `sched_reserve()` reserves the prefill graph with
-`prefill = 1` and the token-generation graph with `prefill = 0`, so both GPU
-and CPU compute buffers are sized up front. Crossing a phase still rebuilds
-the graph topology; repeated tokens within a phase reuse the active graph.
-The phase test is `n_tokens > n_seqs_unq`: a ubatch with one token per unique
+`LLM_GRAPH_PHASE_PREFILL` and the token-generation graph with
+`LLM_GRAPH_PHASE_DECODE` (`graph_reserve()` infers the phase from
+`n_tokens > n_seqs_unq` when no explicit phase is passed), so both GPU and
+CPU compute buffers are sized up front. Crossing a phase still rebuilds the
+graph topology; repeated tokens within a phase reuse the active graph. The
+phase test is `n_tokens > n_seqs_unq`: a ubatch with one token per unique
 sequence is decode, so parallel multi-sequence decode stays on the CPU path.
-Shared ring slots
-stay in raw layout: `ggml_backend_sycl_buffer_init_tensor` skips persistent
-reorder extras for shared buffers (`3ab9625fa`), since ring slots are refilled
-and reused. Short prefills (`n_tokens <= 8`), including the server 2-token
-`common_context_can_seq_rm` probe, no longer reorder ring slots in place.
+Shared buffers stay in raw layout: `ggml_backend_sycl_buffer_init_tensor`
+skips persistent reorder extras for all shared buffers (`3ab9625fa`), since
+ring slots are refilled and reused and shared KV/recurrent buffers are
+written directly by both backends. Short prefills (`n_tokens <= 8`),
+including the server 2-token `common_context_can_seq_rm` probe, were the
+observed failure case and no longer reorder ring slots in place.
 
-Measured at commit `569bcbee4` (`-fa off`, `-t 10`; the binary was linked
-before the commit and reports build stamp `f58161f53 (12800)`):
+The current `-r 3` hybrid tables (including `tg32` and `tg128`) are in the
+[README](../../README.md); they supersede the initial single-run numbers
+below. The initial hybrid pass at commit `569bcbee4` (`-fa off`, `-t 10`; the
+binary was linked before the commit and reports build stamp
+`f58161f53 (12800)`) measured:
 
 | test | result |
 |---|---:|
@@ -164,14 +170,15 @@ before the commit and reports build stamp `f58161f53 (12800)`):
 | completion (`llama-completion --no-conversation`) | `The capital of France is Paris.` |
 | shared context, `-c 512` | `1321.36 MiB` (`1221.70` ring + `96.00` KV + `3.66` RS) |
 
-The pp512 result is within the existing prefill range (`45.7`/`46.67` t/s),
-and the PPL matches the earlier GPU/CPU references (`3.4464`/`3.4505`). The
-tg128 run still has the pinned `1221.70 MiB` ring allocated even when no
-prefill happened; CPU decode at `3.68 t/s` is therefore below the CPU-only
-decode range because the host only has 7.5 GiB RAM. Short prompts pay the
-full ring fill: `llama-bench -p 24 -n 0` measured `0.35 t/s` and the
-completion prompt eval was `64.5 s` for 24 tokens, while `llama-bench -p 512`
-hides the fill behind compute.
+At that first pass, the pp512 result was within the existing prefill range
+(`45.7`/`46.67` t/s), and the PPL matched the earlier GPU/CPU references
+(`3.4464`/`3.4505`). The tg128 run still had the pinned `1221.70 MiB` ring
+allocated even when no prefill happened; CPU decode at `3.68 t/s` was
+therefore below the CPU-only decode range because the host only has 7.5 GiB
+RAM. Short prompts pay the full ring fill: `llama-bench -p 24 -n 0` measured
+`0.35 t/s` and the completion prompt eval was `64.5 s` for 24 tokens, while
+`llama-bench -p 512` hides the fill behind compute. These short-prompt
+timings are from the initial pass.
 
 Usage notes:
 
@@ -181,10 +188,13 @@ Usage notes:
 - `llama-completion` also works with `--no-conversation`, the full Inkling
   template prompt, and an explicit `-n`;
 - `llama-completion` prints the prompt first and has no output during prompt
-  eval, so a short prompt can look hung for about a minute;
+  eval, so a short prompt can look hung for about a minute (initial-pass
+  timing; see the table above);
 - high CPU and low disk activity mean CPU decode, not the GPU ring fill;
-- `-fa on`/`-fa auto` and quantized KV cache types have not been tested with
-  the hybrid path;
+- `-fa on`/`-fa auto` and quantized KV (`q4_0`/`q8_0`) have been run with
+  hybrid at the wiring/throughput level, but there is no PPL or logits
+  comparison yet; `kv_unified` with quantized KV (the
+  `ggml_flash_attn_ext_rows` fallback) is untested;
 - multi-turn decode -> prefill transitions have not been tested yet;
 - multi-sequence decode uses the decode phase, but no server or parallel-client
   regression test covers it yet.
@@ -223,7 +233,7 @@ GGML_SYCL_FG_HALF_DECODE=1   half2 A decode in the fused tile (off by default, a
 GGML_SYCL_GATEUP_KSLICE=0    disable the default K-sliced gate_up dequant for F32/F16-src1 MMID (unset/1 enables)
 GGML_SYCL_GATEUP_KSLICE_MIN_N=<n>  only K-slice gate_up experts wider than n rows (default 256)
 GGML_SYCL_GATEUP_KSLICE_CHECK=1  compare the K-sliced gate_up with the full path
--fa on                       force flash attention (row lists are gathered)
+-fa on                       force flash attention (row-list path needs F16 K/V)
 ```
 
 `LLAMA_STREAM_FILL_THREADS` splits one layer fill across threads, default 2.
@@ -272,15 +282,19 @@ the fill threads, so the large expert tensors do not all land on one worker.
 
 ## Flash attention
 
-The looped model uses `ggml_flash_attn_ext_rows`. The SYCL FA path gathers the
-K/V rows named by the row list into contiguous F16 buffers before the dense
-kernel. The per-head mask patch makes `-fa auto` enable FA for this model; the
-gather is correct, but FA is slower than the manual oneDNN attention path at
-pp1024: the current README head table at `eede54100` has `56.7` vs `46.4` t/s
-(about -18%); the previous `794a8fdd8` table had `49.5` vs `42.5` (about
--14%), the earlier `722a43d4c` table showed -12% (`43.0` vs `37.7`), and the
-`-r 1` reference after `794a8fdd8` is `49.78` vs `41.99` (about -16%). Use
-`-fa off` for prefill speed and `-fa on` only when memory is tight.
+The row-list path (`ggml_flash_attn_ext_rows`) is gated by `fused_kv_rows`,
+which is enabled only when `kv_unified` is set and the probe succeeds; the
+default CLI/bench runs use dense `ggml_flash_attn_ext`. On SYCL the row-list
+path gathers K/V rows into contiguous F16 buffers and requires F16 K/V
+(`ggml/src/ggml-sycl/fattn.cpp:472-480`), so quantized KV with unified cache
+must fall back to dense-mask attention. The per-head mask patch makes
+`-fa auto` enable FA for this model; the gather is correct, but FA is slower
+than the manual oneDNN attention path at pp1024: the current README hybrid
+table at `182b8b6ec` has `57.7` vs `46.9` t/s (about -19%); the previous
+`794a8fdd8` table had `49.5` vs `42.5` (about -14%), the earlier `722a43d4c`
+table showed -12% (`43.0` vs `37.7`), and the `-r 1` reference after
+`794a8fdd8` is `49.78` vs `41.99` (about -16%). Use `-fa off` for prefill
+speed and `-fa on` only when memory is tight.
 
 ## Parallel prefetch
 
@@ -496,9 +510,9 @@ expert weights resident, the GPU path was 2.2x to 4.7x slower than the CPU on
 this iGPU.
 
 The numbers above are from the earlier expert-on-CPU configuration and are
-historical. The unified whole-layer ring and its current prefill benchmarks are
-in the [README](../../README.md) and
-[inkling2-stream-design.md](inkling2-stream-design.md).
+historical. The unified whole-layer ring and its current prefill/decode
+benchmarks are in the [README](../../README.md); see the hybrid section in
+this file for the design details.
 
 ## Usage
 
@@ -506,8 +520,8 @@ For prefill on this host, the whole-layer ring is the fastest configuration.
 For interactive chat, the CPU path is faster: the ring is prefill-only, the
 mixed GPU/CPU context decodes slowly, and hybrid CPU decode still pins the
 ring. `--hybrid-decode-cpu` uses the GPU ring for prefill and the CPU for
-decode with one shared KV/recurrent cache; see the hybrid section above for
-the measured trade-offs.
+decode with one shared KV/recurrent cache; see the hybrid section above and
+the README for the current measurements.
 
 The Vulkan CPU-expert configuration (experts on CPU, attention on GPU):
 
@@ -629,8 +643,8 @@ Consequences:
 
 ## Related documentation
 
-- `docs/development/inkling2-stream-design.md`: generalized host-weight
-  streaming, the ticket and ring design, and the measurement plan.
+- `docs/development/inkling2-stream-design.md`: historical design plan for
+  host-weight streaming, the ticket and ring design, and the measurement plan.
 - `docs/development/inkling2-sycl.md`: SYCL kernels, fusions, and earlier
   streaming experiments.
 - `docs/development/inkling2-traffic.md`: pp1024 GPU traffic and arithmetic
