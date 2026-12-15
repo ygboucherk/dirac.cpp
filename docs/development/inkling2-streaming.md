@@ -168,9 +168,11 @@ hides the fill behind compute.
 
 Usage notes:
 
-- use `llama-completion --no-conversation` with the full Inkling template
-  prompt and an explicit `-n`; `llama-cli --jinja` currently omits
-  `<|message_model|><|content_text|>` and produces an empty/bad answer;
+- `llama-cli --jinja` works; for Inkling 2 the parser adds the assistant
+  `<|message_model|>` header when the GGUF template omits
+  `add_generation_prompt`;
+- `llama-completion` also works with `--no-conversation`, the full Inkling
+  template prompt, and an explicit `-n`;
 - `llama-completion` prints the prompt first and has no output during prompt
   eval, so a short prompt can look hung for about a minute;
 - high CPU and low disk activity mean CPU decode, not the GPU ring fill;
@@ -534,8 +536,8 @@ used when `n_tokens > 1`; decode reads the host weights. `llama-bench` takes
 `llama-bench` to load the weights normally.
 
 For a chat prompt, the Inkling 2 template uses its own message tokens. The
-`llama-cli --jinja` chat path currently omits the final
-`<|message_model|><|content_text|>` and can produce an empty/bad answer. Use
+GGUF template omits `add_generation_prompt`; the parser adds the assistant
+`<|message_model|>` header, so `llama-cli --jinja` works. You can also use
 `llama-completion --no-conversation` with the full template prompt:
 
 ```sh

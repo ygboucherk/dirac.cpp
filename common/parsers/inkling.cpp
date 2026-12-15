@@ -53,18 +53,18 @@ common_chat_params common_chat_params_init_inkling(const common_chat_template & 
                                                    const autoparser::generation_params & inputs) {
     common_chat_params data;
 
+    const std::string HEADER    = "<|message_model|>";
+    const std::string THINK     = "<|content_thinking|>";
+    const std::string TEXT      = "<|content_text|>";
+    const std::string TOOL_JSON = "<|content_invoke_tool_json|>";
+    const std::string END       = "<|end_message|>";
+
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
     data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = true;
 
     inkling_split_media(data.prompt);
-
-    const std::string HEADER    = "<|message_model|>";
-    const std::string THINK     = "<|content_thinking|>";
-    const std::string TEXT      = "<|content_text|>";
-    const std::string TOOL_JSON = "<|content_invoke_tool_json|>";
-    const std::string END       = "<|end_message|>";
 
     data.preserved_tokens = { HEADER, THINK, TEXT, TOOL_JSON, END };
 
@@ -92,6 +92,10 @@ common_chat_params common_chat_params_init_inkling(const common_chat_template & 
             data.generation_prompt += HEADER + TEXT + msg.render_content();
         }
 
+        data.prompt.append(data.generation_prompt);
+    } else if (inputs.add_generation_prompt && data.generation_prompt.empty()) {
+        // Inkling 2 templates omit add_generation_prompt; add the assistant header
+        data.generation_prompt = HEADER;
         data.prompt.append(data.generation_prompt);
     }
 

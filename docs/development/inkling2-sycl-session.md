@@ -280,10 +280,12 @@ given the raw template prompt via `llama-completion -no-cnv`:
 <|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the capital of France?<|end_message|><|message_model|><|content_text|>
 ```
 
-`llama-cli`'s chat path renders the prompt without `<|message_model|>` and the
-model ends the turn immediately. `llama-cli` does show reasoning when the
-model emits it (`[Start thinking]` / `[End thinking]`, `reasoning_content`);
-these runs emitted none.
+`llama-cli`'s chat path previously rendered the prompt without
+`<|message_model|>` and the model ended the turn immediately. This was fixed
+later: the parser adds the assistant header when the GGUF template omits
+`add_generation_prompt`. `llama-cli` does show reasoning when the model emits
+it (`[Start thinking]` / `[End thinking]`, `reasoning_content`); these runs
+emitted none.
 
 The CPU0 400 MHz cap affected the earlier runs: `cpu0` had
 `scaling_max_freq=400000` while `cpu1-3` were 4.4 GHz and the E-cores 3.3 GHz.
@@ -1061,10 +1063,12 @@ Validation for `569bcbee4` (`-fa off`, `-t 10`):
 
 Observed caveats:
 
-- `llama-cli --jinja` still renders Inkling without
-  `<|message_model|><|content_text|>` and gives an empty/bad answer; this is
-  the existing chat-path bug documented above, not a hybrid decode bug.
-  `llama-completion --no-conversation` with the full template prompt works.
+- `llama-cli --jinja` now works: the parser adds the assistant
+  `<|message_model|>` header for Inkling 2 templates that omit
+  `add_generation_prompt`. The SYCL shared-buffer ring reorder fix also stops
+  short prefills (including the server 2-token probe) from corrupting the ring
+  layout. `llama-completion --no-conversation` with the full template prompt
+  works too.
 - The decode/encode phase test is `n_tokens > 1`, so parallel multi-sequence
   decode or speculative multi-token decode is classified as prefill.
 - No `-n` limit on `llama-cli` can make the model appear to wander forever;
