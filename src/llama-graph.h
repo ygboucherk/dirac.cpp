@@ -854,6 +854,8 @@ struct llm_graph_params {
 
     llm_graph_type gtype;
 
+    bool prefill = true; // prompt processing phase vs token decode phase
+
     ggml_backend_sched_t sched;
     ggml_backend_t backend_cpu;
 
@@ -966,6 +968,7 @@ struct llm_graph_params {
             h_nextn_src   == other.h_nextn_src   &&
             model == other.model &&
             gtype == other.gtype &&
+            prefill == other.prefill &&
             cvec  == other.cvec  &&
             loras == other.loras &&
             cross == other.cross;
@@ -1126,6 +1129,7 @@ struct llm_graph_context {
 
     const int64_t n_tokens;
     const int64_t n_outputs;
+    const bool    prefill;
     const int32_t n_ctx_orig; // yarn
 
     const enum llama_pooling_type pooling_type;

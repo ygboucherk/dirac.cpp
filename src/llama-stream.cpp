@@ -41,15 +41,6 @@ static bool stream_shape_ok(const ggml_tensor * t, bool expert) {
     return expert ? (t->ne[2] > 1 && t->ne[1] > 1) : (t->ne[2] == 1);
 }
 
-// a CPU writable bank lets the prefetch write the weights in place
-static ggml_backend_buffer_type_t stream_shared_buft(ggml_backend_t backend) {
-    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
-    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
-    using shared_buft_t = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t);
-    auto fn = (shared_buft_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_sycl_shared_buffer_type");
-    return fn != nullptr ? fn(dev) : nullptr;
-}
-
 // reads the model file directly, bypassing the page cache; the fill falls back to the
 // mmap copy when this is not available. the platform split stays in this type.
 struct stream_io {
@@ -210,8 +201,7 @@ struct llama_stream_cache::impl {
         backend = backends[idev];
         buft    = bufts[idev];
 
-        // the shared USM bank is CPU writable even though its buft is not marked as host
-        ggml_backend_buffer_type_t buft_bank = stream_shared_buft(backend);
+        ggml_backend_buffer_type_t buft_bank = llama_backend_dev_shared_buft(ggml_backend_get_device(backend));
         if (buft_bank != nullptr) {
             buft = buft_bank;
         } else if (!ggml_backend_buft_is_host(buft)) {

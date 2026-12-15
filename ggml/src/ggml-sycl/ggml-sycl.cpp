@@ -1387,6 +1387,22 @@ static const ggml_backend_buffer_type_i ggml_backend_sycl_buffer_type_interface 
     /* .is_host             = */ NULL,
 };
 
+static bool ggml_backend_sycl_shared_buffer_type_is_host(ggml_backend_buffer_type_t buft) {
+    GGML_UNUSED(buft);
+    return true;
+}
+
+static const ggml_backend_buffer_type_i ggml_backend_sycl_shared_buffer_type_interface = {
+    /* .get_name            = */ ggml_backend_sycl_buffer_type_get_name,
+    /* .alloc_buffer        = */ ggml_backend_sycl_buffer_type_alloc_buffer,
+    /* .alloc_buffer_n      = */ NULL,
+    /* .get_alignment       = */ ggml_backend_sycl_buffer_type_get_alignment,
+    /* .get_max_size        = */ ggml_backend_sycl_buffer_type_get_max_size,
+    /* .get_alloc_size      = */ ggml_backend_sycl_buffer_type_get_alloc_size,
+    /* .get_alloc_size_n    = */ NULL,
+    /* .is_host             = */ ggml_backend_sycl_shared_buffer_type_is_host,
+};
+
 ggml_backend_buffer_type_t ggml_backend_sycl_buffer_type(int device) {
     static std::mutex mutex;
     std::lock_guard<std::mutex> lock(mutex);
@@ -1431,7 +1447,7 @@ static ggml_backend_buffer_type_t ggml_backend_sycl_shared_buffer_type_for_devic
             device, GGML_SYCL_NAME + std::to_string(device) + "_shared",
             &(dpct::get_device(device).default_queue()), true };
         buft[device] = {
-            /* .iface    = */ ggml_backend_sycl_buffer_type_interface,
+            /* .iface    = */ ggml_backend_sycl_shared_buffer_type_interface,
             /* .device   = */ nullptr,
             /* .context  = */ ctx,
         };

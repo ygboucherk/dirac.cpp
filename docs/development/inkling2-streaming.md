@@ -111,6 +111,70 @@ is filled by the layer's first streamed op and prefetched `depth` layers ahead.
 A graph may use at most 8 streamed uses per layer; beyond that the cache keeps
 the host weights and logs a warning once per graph.
 
+## Hybrid GPU prefill / CPU decode
+
+`--hybrid-decode-cpu` (also `llama_context_params.hybrid_decode_cpu` and
+`llama-bench --hybrid-decode-cpu <0|1>`) splits the phase work:
+
+- prefill (`n_tokens > 1`): the existing stream ring runs the layer weights
+  on the GPU;
+- decode: the ring is skipped, the whole graph is forced to the CPU backend,
+  and the host weights are read directly.
+
+The attention KV cache and recurrent short-conv state are allocated in the
+CPU-writable device buffer (`SYCL0_shared` on SYCL) when hybrid mode is
+enabled. The SYCL shared buffer type is now marked host-accessible so the CPU
+backend accepts it; both backends use the same buffer in place. The graph
+carries an explicit prefill phase through `llm_graph_params.prefill`. Decode
+graphs are forced to the CPU backend, and the `graph_get_cb` forcing of
+`norm` / `l_last` onto the model layer device is suppressed on decode. The
+context synchronizes at the prefill/decode transition and joins stream
+prefetch before switching.
+
+The option requires streamed host weights and a backend with a CPU-writable
+device buffer; otherwise the context logs a warning and disables it. It
+enables KV offload if it was disabled. `llama-bench` takes
+`--hybrid-decode-cpu <0|1>` and needs `--stream-weights 1`. The initial fit
+simulation uses a
+`no_alloc` model and may print
+`hybrid decode CPU needs host weights and a CPU-writable GPU cache buffer,
+disabling`; that probe is not the real context and the real context follows
+the normal validation. `sched_reserve()` reserves the prefill graph with
+`prefill = 1` and the token-generation graph with `prefill = 0`, so both GPU
+and CPU compute buffers are sized up front. Crossing a phase still rebuilds
+the graph topology; repeated tokens within a phase reuse the active graph.
+
+Measured on the working tree after `f58161f53` (`-fa off`, `-t 10`):
+
+| test | result |
+|---|---:|
+| pp512, hybrid, `-r 1` | `46.23 t/s` |
+| tg128, hybrid, `-r 1`, n_ctx=128 | `3.68 t/s` |
+| one-chunk PPL (`ppl.txt`, `-c 256 --chunks 1`) | `3.4515 +/- 0.61841` |
+| completion (`llama-completion --no-conversation`) | `The capital of France is Paris.` |
+| shared context, `-c 512` | `1321.36 MiB` (`1221.70` ring + `96.00` KV + `3.66` RS) |
+
+The pp512 result is within the existing prefill range (`45.7`/`46.67` t/s),
+and the PPL matches the earlier GPU/CPU references (`3.4464`/`3.4505`). The
+tg128 run still has the pinned `1221.70 MiB` ring allocated even when no
+prefill happened; CPU decode at `3.68 t/s` is therefore below the CPU-only
+decode range because the host only has 7.5 GiB RAM. Short prompts pay the
+full ring fill: `llama-bench -p 24 -n 0` measured `0.35 t/s` and the
+completion prompt eval was `64.5 s` for 24 tokens, while `llama-bench -p 512`
+hides the fill behind compute.
+
+Usage notes:
+
+- use `llama-completion --no-conversation` with the full Inkling template
+  prompt and an explicit `-n`; `llama-cli --jinja` currently omits
+  `<|message_model|><|content_text|>` and produces an empty/bad answer;
+- `llama-completion` prints the prompt first and has no output during prompt
+  eval, so a short prompt can look hung for about a minute;
+- high CPU and low disk activity mean CPU decode, not the GPU ring fill;
+- `-fa on`/`-fa auto` and quantized KV cache types have not been tested with
+  the hybrid path;
+- multi-turn decode -> prefill transitions have not been tested yet.
+
 The bank is a CPU-writable buffer:
 
 - SYCL shared USM: the CPU writes it directly and the GPU reads it in place;
@@ -123,6 +187,7 @@ Relevant controls:
 ```text
 --stream-weights             keep the weights in the CPU buffer and stream them for prefill (default)
 --no-stream-weights          load the weights normally
+--hybrid-decode-cpu          prefill on the GPU ring and decode on the CPU using shared caches (default: off)
 LLAMA_STREAM_CACHE_MIB=<n>   cap on the whole-layer ring, unset = depth only, 0 disables
 LLAMA_STREAM_CACHE_DEPTH=<n> layers prefetched ahead, default 2
 LLAMA_STREAM_FILL_THREADS=<n> split one layer fill across n threads, default 2
@@ -423,7 +488,9 @@ in the [README](../../README.md) and
 
 For prefill on this host, the whole-layer ring is the fastest configuration.
 For interactive chat, the CPU path is faster, because the ring is prefill-only
-and the mixed GPU/CPU context decodes slowly.
+and the mixed GPU/CPU context decodes slowly. `--hybrid-decode-cpu` uses the
+GPU ring for prefill and the CPU for decode with one shared KV/recurrent
+cache; see the hybrid section above for the measured trade-offs.
 
 The Vulkan CPU-expert configuration (experts on CPU, attention on GPU):
 
@@ -459,18 +526,22 @@ used when `n_tokens > 1`; decode reads the host weights. `llama-bench` takes
 `--no-stream-weights` in the common tools or `--stream-weights 0` in
 `llama-bench` to load the weights normally.
 
-For a chat prompt, pass `--jinja`. The Inkling 2 template uses its own
-`<|message_user|>` / `<|message_model|>` tokens, which the built-in template
-parser does not support:
+For a chat prompt, the Inkling 2 template uses its own message tokens. The
+`llama-cli --jinja` chat path currently omits the final
+`<|message_model|><|content_text|>` and can produce an empty/bad answer. Use
+`llama-completion --no-conversation` with the full template prompt:
 
 ```sh
-build-sycl/bin/llama-completion -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
-  -p "What is the capital of France?" --jinja -st -n 256 \
-  -ngl 99 --stream-weights -c 512 -t 10
+build-sycl/bin/llama-completion --no-conversation \
+  -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf -c 512 -ngl 99 \
+  --stream-weights --hybrid-decode-cpu -t 10 -n 24 --temp 0 -fa off \
+  --no-warmup \
+  --prompt "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the capital of France?<|end_message|><|message_model|><|content_text|>"
 ```
 
-This runs the ring; on this host it answers slowly because decode stays on the
-mixed GPU/CPU context. For a fast interactive run use the CPU path:
+This runs the GPU ring and the CPU decode path; a short prompt still pays the
+full ring fill and can look hung for about a minute before printing. For a
+fast interactive run without the ring, use the CPU path:
 `-ngl 0 --no-stream-weights -t 10`.
 
 Vulkan op offload test:
@@ -507,6 +578,8 @@ Consequences:
 ## Remaining work
 
 - Use the ring at decode as well; it is prefill-only today.
+- Hybrid CPU decode still keeps the full ring pinned; test depth 1, a smaller
+  ring cap, or releasing the ring during decode to recover CPU page cache.
 - Enforce a full memory budget across the bank, KV cache, compute buffers,
   and the fill bounce buffers.
 - The direct fill uses one synchronous `pread` stream per fill thread; the drive

@@ -986,6 +986,88 @@ Tried and not kept:
 - Compact gate_up F16 was assessed as net traffic worse without an F16 GEMM
   destination (F32 GEMM output + conversion adds a pass); left unchanged.
 
+## Hybrid GPU prefill / CPU decode pass (uncommitted after `f58161f53`)
+
+Goal: use the fast GPU ring for prompt processing and the CPU for token
+decode, using one shared KV/recurrent cache instead of copying state between
+devices.
+
+Implemented (working tree after `f58161f53`):
+
+- `include/llama.h` / `src/llama-cparams.h`: `llama_context_params.hybrid_decode_cpu`;
+  `common/arg.cpp` adds `--hybrid-decode-cpu` / `--no-hybrid-decode-cpu`
+  (`LLAMA_ARG_HYBRID_DECODE_CPU`), and common tools enable stream weights and
+  disable op offload when it is set; `tools/llama-bench` adds
+  `--hybrid-decode-cpu <0|1>`.
+- `src/llama-graph.h` / `src/llama-graph.cpp`: explicit `prefill` phase on
+  `llm_graph_params` / `llm_graph_context`; graph reuse checks it; the stream
+  ring is skipped when `!prefill` or `n_tokens <= 1`.
+- `src/llama-context.h` / `src/llama-context.cpp`: `graph_force_cpu()` assigns
+  every decode graph node and leaf to the CPU backend; `graph_get_cb` stops
+  forcing `norm` / `l_last` onto the model device on decode; phase switch
+  synchronizes and drains stream prefetch; `resolve_fused_ops` probes the
+  prefill phase with at least 2 tokens when hybrid is enabled; `sched_reserve`
+  reserves prefill (`prefill = 1`) and token-generation (`prefill = 0`)
+  schedules.
+- `src/llama-impl.h` / `src/llama-impl.cpp`: `llama_backend_dev_shared_buft()`
+  resolves the SYCL shared buffer; `src/llama-stream.cpp` reuses it.
+- `ggml/src/ggml-sycl/ggml-sycl.cpp`: `SYCL0_shared` uses a buffer interface
+  with `is_host = true`, so the CPU backend accepts the shared USM buffer.
+- `src/llama-kv-cache.*`, `src/llama-memory-recurrent.*`,
+  `src/llama-memory-hybrid*`, `src/llama-model.cpp`: optional `shared` cache
+  allocation path; Inkling's `llama_memory_hybrid_iswa` allocates both the
+  attention KV cache and recurrent state in `SYCL0_shared` when hybrid is
+  enabled.
+- Context creation validates hybrid mode: host weights, a shared GPU buffer,
+  and host-accessible context memory are required; otherwise it warns and
+  disables hybrid. It forces KV offload on when hybrid is enabled.
+
+Build:
+- Incremental build with `cmake --build build-sycl --target llama-cli llama-bench -j 12`
+  initially failed because `llama-context.cpp` needed `ggml-impl.h` for
+  `ggml_cgraph`; fixed and rebuilt successfully. `llama-completion` already
+  exists in `build-sycl/bin`.
+- Current build hashes: `libggml-sycl.so.1.0.0`
+  `afc4ab74ea6b6359fa70d5d62cc845d2f2dc504d36d50b2d7089dc439a2a002f`;
+  `libllama.so.1.0.0`
+  `0edb006b487db31c766316a4f51c6eb979bb1892a2806f8c59b32257602d39a4`;
+  `libllama-bench-impl.so`
+  `2dcaf59a8edf538a98bf5a280e94976e18cc51375807c8aef847895d9975470b`.
+
+Validation on this working tree (`-fa off`, `-t 10`):
+
+- pp512 hybrid (`-r 1`): `46.23 t/s`, same range as the existing prefill
+  table (`45.7`/`46.67`).
+- tg128 hybrid (`-r 1`, n_ctx=128): `3.68 t/s`; the shared context still had
+  the `1221.70 MiB` ring allocated (`1273.36 MiB` total shared context).
+- one-chunk PPL (`ppl.txt`, `-c 256 --chunks 1`): `3.4515 +/- 0.61841`
+  (earlier GPU `3.4464`, CPU `3.4505`).
+- completion with the manual Inkling template prompt and
+  `--no-conversation`: `The capital of France is Paris. ...`.
+  `-c 512` reported `1321.36 MiB` shared context (`1221.70` ring + `96.00`
+  KV + `3.66` RS).
+- `llama-bench -p 24 -n 0`: `0.35 t/s`, wall ~70 s; the completion prompt
+  eval was `64.5 s` for 24 tokens and decode `14.0 s` for 23 tokens. Short
+  prompts are dominated by the fixed ring fill; the prompt-eval phase prints
+  nothing, so it looks hung, then CPU decode saturates the CPU with low disk
+  use.
+- `-fa on`/`-fa auto`, quantized KV, multi-turn decode -> prefill, and a full
+  test-backend-ops run were not done for this pass.
+
+Observed caveats:
+
+- `llama-cli --jinja` still renders Inkling without
+  `<|message_model|><|content_text|>` and gives an empty/bad answer; this is
+  the existing chat-path bug documented above, not a hybrid decode bug.
+  `llama-completion --no-conversation` with the full template prompt works.
+- No `-n` limit on `llama-cli` can make the model appear to wander forever;
+  use an explicit `-n` for tests.
+- The fit simulation at context creation uses `no_alloc` and logs
+  `hybrid decode CPU needs host weights and a CPU-writable GPU cache buffer,
+  disabling`; the real context enables hybrid and uses `SYCL0_shared`.
+- `SYCL0_shared` is now `is_host = true`; this was tested for the hybrid path
+  and ring prefill, but not with the full backend test suite.
+
 ## Remaining work
 
 | item | potential | effort |
@@ -1026,6 +1108,7 @@ Tried and not kept:
 | RELBIAS head-shared table loads + masked softmax exp skip | done in `38229340d` | - |
 | Dense weight F16 cache trial | rejected: 54.52 vs 56.92 t/s, memory pressure; reverted | - |
 | Compact gate_up F16 | assessed: worse net traffic without F16 GEMM dst; not implemented | - |
+| Hybrid GPU prefill / CPU decode with shared KV/recurrent cache | kept in working tree after `f58161f53`: pp512 46.23, tg128 3.68 t/s, PPL 3.4515, completion answered; full table and edge cases not tested | - |
 
 The audit leaves these scalar on purpose: the plain unary ops
 (sigmoid/log/clamp), `scale_f32`, and `k_sum_rows_f32`; `CTRL_NORM` is dead.
@@ -1114,3 +1197,8 @@ reachable without XMX or a better GEMM kernel.
   completed.
 - `--no-stream-weights` was never used; the ring and direct fill were active
   in every run.
+- Hybrid CPU decode still pins the full ring; on this 7.5 GiB host the CPU
+  decode speed (`3.68 t/s` tg128) is below the CPU-only warm-cache range
+  because the pinned ring and model compete for RAM. Short prompts pay the
+  full ring fill (`pp24` 0.35 t/s), and the unmeasured `-fa on`/quantized-KV
+  and multi-turn cases remain open.

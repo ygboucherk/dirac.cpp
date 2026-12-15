@@ -118,10 +118,16 @@ pp1024 37.7 vs 29.1.
 `docs/development/inkling2-streaming.md` for the details.
 
 This is the recommended setup for this host: `--stream-weights` is enabled and
-op offload is disabled by default. For `llama-bench`, pass `--stream-weights 0`
-to load the weights normally and `-opo 1` to enable op offload. The SYCL logits
-are not bit-reproducible; use `--temp 0` or the CPU path for strict
-reproducibility.
+op offload is disabled by default. `--hybrid-decode-cpu` is an opt-in phase
+split: prefill uses the GPU ring, and token decode runs on the CPU with the
+same KV and recurrent caches in `SYCL0_shared`. On the working tree after
+`f58161f53`, the hybrid path measured pp512 `46.23` t/s (`-r 1 -fa off`),
+tg128 `3.68` t/s (`-r 1 -fa off`), and one-chunk PPL `3.4515 +/- 0.61841`;
+the completion check still answered `The capital of France is Paris.`. The
+full benchmark table was not rerun for this pass. For `llama-bench`, pass
+`--stream-weights 0` to load the weights normally and `-opo 1` to enable op
+offload. The SYCL logits are not bit-reproducible; use `--temp 0` or the CPU
+path for strict reproducibility.
 
 ### SIMT fused expert GEMM
 
@@ -230,7 +236,7 @@ cmake -B build-sycl \
     -DGGML_SYCL_GRAPH=ON \
     -DGGML_SYCL_HOST_MEM_FALLBACK=ON \
     -DGGML_SYCL_SUPPORT_XMX=ON
-cmake --build build-sycl --target llama-cli llama-bench -j 2
+cmake --build build-sycl --target llama-cli llama-bench llama-completion -j 2
 ```
 
 `-DGGML_SYCL_F16=ON` is the measured path; the default is FP32. oneDNN is
@@ -252,10 +258,35 @@ Run a prompt:
 build-sycl/bin/llama-cli -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf -p "What is the capital of France?" --jinja --stream-weights -t 10 -ngl 99 -c 1024 -st
 ```
 
+For Inkling, the `llama-cli --jinja` chat path currently renders the prompt
+without the final `<|message_model|><|content_text|>`, so the model can emit an
+empty or bad answer. Use `llama-completion --no-conversation` with the full
+template prompt when testing:
+```sh
+build-sycl/bin/llama-completion --no-conversation \
+  -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf -c 512 -ngl 99 \
+  --stream-weights --hybrid-decode-cpu -t 10 -n 24 --temp 0 -fa off --no-warmup \
+  --prompt "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the capital of France?<|end_message|><|message_model|><|content_text|>"
+```
+`llama-completion` prints the prompt first; the answer appears only after the
+prompt-eval phase. On this host a 24-token prompt took about `64.5 s` to prefill
+and about `14 s` to generate 23 tokens, so it can look hung. During CPU decode
+the CPU is saturated and disk use is low; during GPU ring prefill the disk is
+busy. Use an explicit `-n`; without it generation is unbounded.
+
 Run the SYCL prefill benchmark:
 
 ```sh
 build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf -p 512 -n 0 -ngl 99 -r 3 -fa off
+```
+
+Hybrid checks (`-fa off`; pass `--stream-weights 1` to `llama-bench`):
+
+```sh
+build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
+  -p 512 -n 0 -ngl 99 --stream-weights 1 --hybrid-decode-cpu 1 -r 1 -fa off
+build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
+  -p 0 -n 128 -ngl 99 --stream-weights 1 --hybrid-decode-cpu 1 -r 1 -fa off
 ```
 
 ## Build (CPU, icx/icpx)

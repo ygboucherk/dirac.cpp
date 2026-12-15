@@ -2437,6 +2437,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_STREAM_WEIGHTS"));
     add_opt(common_arg(
+        {"--hybrid-decode-cpu"},
+        {"--no-hybrid-decode-cpu"},
+        "run prefill on the GPU and decode on the CPU using shared KV and recurrent caches (default: disabled)",
+        [](common_params & params, bool value) {
+            params.hybrid_decode_cpu = value;
+            if (value) {
+                params.stream_weights = true;
+                params.no_op_offload = true;
+            }
+        }
+    ).set_env("LLAMA_ARG_HYBRID_DECODE_CPU"));
+    add_opt(common_arg(
         {"-ctk", "--cache-type-k"}, "TYPE",
         string_format(
             "KV cache data type for K\n"

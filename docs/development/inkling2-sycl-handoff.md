@@ -3,40 +3,53 @@
 This is the checkpoint handoff for the optimization passes after `b3ed093d9`
 through `38229340d`: `eede54100` and its follow-up benchmark/docs refresh
 `43cb3300c`, docs audits `3482f8f54` and `ad01329df`, docs update `6c69fc8ab`,
-and the S/M follow-up pass `38229340d`. It records the kept and reverted changes,
-measurements, logs, snapshots, build commands, and next steps. The session
-history is in `docs/development/inkling2-sycl-session.md`; the kernel notes
-are in `docs/development/inkling2-sycl.md`; the kernel notes and README carry
-the `eede54100` results and the `38229340d` pp512/pp1024 note. Nothing has been
-pushed.
+and the S/M follow-up pass `38229340d`. It also records the uncommitted hybrid
+GPU-prefill / CPU-decode pass on top of `f58161f53`. The kept and reverted
+changes, measurements, logs, snapshots, build commands, and next steps are
+below. The session history is in `docs/development/inkling2-sycl-session.md`;
+the kernel notes are in `docs/development/inkling2-sycl.md`; the streaming
+notes are in `docs/development/inkling2-streaming.md`; the kernel notes and
+README carry the `eede54100` results, the `38229340d` pp512/pp1024 note, and
+the uncommitted hybrid results. Nothing has been pushed.
 
 ## Restart checklist
 
 1. `cd /home/yanis/git-repos/llama.cpp`
 2. Read this file and `docs/development/inkling2-sycl-session.md` sections
    `Working-tree optimization pass (2026-12-15, committed as eede54100)`,
-   `Tiny-expert grouped launch (2026-12-15, committed as eede54100)`, and
-   `S/M follow-up pass (committed as 38229340d)`.
-3. Check `git status --short` and `git diff --check`. At `38229340d` the tree
-   is clean; later docs edits may be uncommitted on top of it. `eede54100`
-   contains the code and checkpoint docs, `43cb3300c` refreshes README and the
-   active docs, `3482f8f54` and `ad01329df` are docs audit passes (the latter
-   adds the measured Build (SYCL) README section), `6c69fc8ab` is the docs
-   update with the SYCL prompt example, and `38229340d` is the S/M follow-up
-   pass. The original pass base was `b3ed093d9`.
+   `Tiny-expert grouped launch (2026-12-15, committed as eede54100)`,
+   `S/M follow-up pass (committed as 38229340d)`, and
+   `Hybrid GPU prefill / CPU decode pass (uncommitted after f58161f53)`.
+3. Check `git status --short` and `git diff --check`. `f58161f53` is the
+   current committed head; the hybrid pass and its docs are uncommitted on top
+   of it. The earlier commits are `eede54100` (code and checkpoint docs),
+   `43cb3300c` (README and active docs refresh), `3482f8f54` and `ad01329df`
+   (docs audits; the latter adds the measured Build (SYCL) README section),
+   `6c69fc8ab` (SYCL prompt example), `38229340d` (S/M follow-up), and
+   `f58161f53` (docs audit for `38229340d`). The original pass base was
+   `b3ed093d9`.
 4. Source the oneAPI environment before running or rebuilding:
    `source /opt/intel/oneapi/setvars.sh`.
 5. Rebuild if needed with
-   `cmake --build build-sycl -j2 --target llama-bench` (use `-j4` only
-   when memory is quiet; keep one model process at a time).
-6. The current `build-sycl` (linked from the `38229340d` working tree before
-   the commit) has:
+   `cmake --build build-sycl --target llama-cli llama-bench llama-completion`
+   (the hybrid build was done with `-j 12`; keep one model process at a time).
+6. The current uncommitted hybrid `build-sycl` has:
    - `libggml-sycl.so.1.0.0`:
-     `f5d5c41473e8a4985869acc05639cd6df9833c74ea035c432bad790c32937909`
+     `afc4ab74ea6b6359fa70d5d62cc845d2f2dc504d36d50b2d7089dc439a2a002f`
    - `llama-bench`:
      `dda9c676a39a3aed9d2725b24aae01ebde6eecce718f4ab23531d92047b19a8c`
+     (`libllama-bench-impl.so`:
+     `2dcaf59a8edf538a98bf5a280e94976e18cc51375807c8aef847895d9975470b`)
    - `libllama.so.1.0.0`:
-     `2dda748c9bedd129d5fa95b012cb1b149a0f6843e5c6784a29bc117a9a258b6d`
+     `0edb006b487db31c766316a4f51c6eb979bb1892a2806f8c59b32257602d39a4`
+   - `llama-completion`:
+     `4b2f9bc3f2f6d83ded348b7237bd10e5f59ee66ef95c3c4468346d2b50118d7b`
+     (`libllama-completion-impl.so`:
+     `e0135db17b260a2fdc53dc0750e0b41a8cf273095b3aa4fde2c2c33518f8124f`)
+   The pre-hybrid `38229340d` hashes were `libggml-sycl.so.1.0.0`
+   `f5d5c41473e8a4985869acc05639cd6df9833c74ea035c432bad790c32937909` and
+   `libllama.so.1.0.0`
+   `2dda748c9bedd129d5fa95b012cb1b149a0f6843e5c6784a29bc117a9a258b6d`.
    `~/.cache/llama-bins/tinygroup` is the older `eede54100`-era snapshot
    (`libggml-sycl.so.1.0.0`
    `c7766ef6781e3a8c79e3bcdbf56c807555899a61ed6ed8e3d8c8d144cf05a7f6`,
@@ -56,8 +69,9 @@ pushed.
 
 - Repo: `/home/yanis/git-repos/llama.cpp`, branch `chasing-gigaflops`.
 - Original base before the first pass: `b3ed093d9` (`docs : fix Inkling SYCL audit wording`).
-- Current HEAD: `38229340d` (`sycl : streamline fill, tiny MoE, and attention for Inkling 2`).
-- Recent commits: `38229340d` S/M follow-up pass, `6c69fc8ab` docs update
+- Current HEAD: `f58161f53` (`docs : audit Inkling SYCL notes for 38229340d`); the
+  hybrid pass is uncommitted on top of it.
+- Recent commits: `f58161f53` docs audit for `38229340d`, `38229340d` S/M follow-up pass, `6c69fc8ab` docs update
   (third audit + SYCL prompt example), `ad01329df` second docs audit + Build
   (SYCL) section, `3482f8f54` first docs audit, `43cb3300c` docs/benchmark
   refresh, `eede54100` optimization pass (code + checkpoint docs), `4d8c9b781`
@@ -89,6 +103,16 @@ pushed.
   `softmax.cpp`, and `src/llama-stream.cpp`; docs in the same commit:
   `README.md`, `inkling2-sycl.md`, `inkling2-streaming.md`,
   `inkling2-sycl-session.md`.
+- Uncommitted hybrid pass code: `include/llama.h`, `common/common.h`,
+  `common/common.cpp`, `common/arg.cpp`, `tools/llama-bench/llama-bench.cpp`,
+  `ggml/src/ggml-sycl/ggml-sycl.cpp`, `src/llama-cparams.h`,
+  `src/llama-graph.h`, `src/llama-graph.cpp`, `src/llama-context.h`,
+  `src/llama-context.cpp`, `src/llama-impl.h`, `src/llama-impl.cpp`,
+  `src/llama-stream.cpp`, `src/llama-model.cpp`, `src/llama-kv-cache.*`,
+  `src/llama-kv-cache-iswa.*`, `src/llama-memory-recurrent.*`,
+  `src/llama-memory-hybrid.*`, `src/llama-memory-hybrid-iswa.*`; docs in the
+  same working tree: `README.md`, `docs/development/inkling2-streaming.md`,
+  `inkling2-sycl-session.md`, and this file.
 - No push for this pass.
 - Build: `build-sycl`, oneDNN 2026.1, SYCL compiler 2026.2, Release.
   Build macros in the benchmark log:
@@ -103,9 +127,9 @@ pushed.
   26.07 B params, IQ1_S, 24 physical layers, loop over 6..17 x3, 128 experts,
   top-8.
 - Ring: 3 slots, depth 2, 1221.70 MiB `SYCL0_shared`, direct fill.
-- Benchmark binary build stamp: the current build reports
-  `6c69fc8ab (12798)` because it was linked from the `38229340d` working tree
-  before the commit; the code is the committed `38229340d` tree. The old
+- Benchmark binary build stamp: the current dirty hybrid build reports
+  `f58161f53 (12800)`; the `38229340d` working-tree build reported
+  `6c69fc8ab (12798)` because it was linked before that commit. The old
   `eede54100` relinked build reported `eede54100 (12794)`, and the `tinygroup`
   snapshot reports `b3ed093d9 (12793)`.
 
@@ -205,6 +229,57 @@ Validation: one-chunk PPL `3.4464 +/- 0.61640`; `SOFT_MAX` `214/214`;
 Rejected/left out: dense weight F16 cache trial (1400 MiB budget) measured
 `54.52` vs `56.92` t/s and was reverted; compact gate_up F16 was assessed as
 worse net traffic without an F16 GEMM destination and left unchanged.
+
+## Hybrid GPU prefill / CPU decode pass (uncommitted after `f58161f53`)
+
+- `include/llama.h`, `src/llama-cparams.h`, `common/arg.cpp`,
+  `common/common.cpp`, `tools/llama-bench`: add `hybrid_decode_cpu` and
+  `--hybrid-decode-cpu` / `--no-hybrid-decode-cpu`
+  (`LLAMA_ARG_HYBRID_DECODE_CPU`). Common tools enable stream weights and
+  disable op offload when the flag is set; `llama-bench` takes
+  `--hybrid-decode-cpu <0|1>` and requires `--stream-weights 1`.
+- `src/llama-graph.h`, `src/llama-graph.cpp`: add `prefill` to
+  `llm_graph_params` / `llm_graph_context`; graph reuse checks it; stream
+  ring use requires `prefill && n_tokens > 1`.
+- `src/llama-context.cpp`: force every decode graph node and leaf to the CPU
+  backend; suppress `norm` / `l_last` device forcing on decode; synchronize
+  and drain stream prefetch at phase switches; probe the prefill graph with at
+  least 2 tokens in `resolve_fused_ops`; reserve prefill (`prefill = 1`) and
+  token-generation (`prefill = 0`) schedules explicitly.
+- `ggml/src/ggml-sycl/ggml-sycl.cpp`: `SYCL0_shared` uses a buffer interface
+  with `is_host = true`; CPU backend accepts the shared USM buffer. Added
+  `llama_backend_dev_shared_buft()` in `src/llama-impl.*` and reused it in
+  `src/llama-stream.cpp`.
+- `src/llama-kv-cache.*`, `src/llama-memory-recurrent.*`,
+  `src/llama-memory-hybrid*`, `src/llama-model.cpp`: optional shared cache
+  allocation; Inkling allocates attention KV and recurrent short-conv state in
+  `SYCL0_shared` when hybrid is enabled.
+- Context validation requires host weights, a CPU-writable GPU buffer, and
+  host-accessible context memory; otherwise hybrid is disabled with a warning.
+  It forces KV offload on when enabling hybrid. The `no_alloc` fit simulation
+  still logs the disabling warning; the real context enables hybrid.
+- Build: first `-j 12` build failed because `llama-context.cpp` needed
+  `ggml-impl.h` for `ggml_cgraph`; fixed and rebuilt `llama-cli`/`llama-bench`
+  successfully (and `llama-completion` was already present).
+
+Measured on the working tree (`-fa off`, `-t 10`):
+
+| test | result |
+|---|---:|
+| pp512, hybrid, `-r 1` | `46.23 t/s` |
+| tg128, hybrid, `-r 1`, n_ctx=128 | `3.68 t/s` |
+| one-chunk PPL (`ppl.txt`, `-c 256 --chunks 1`) | `3.4515 +/- 0.61841` |
+| completion (`llama-completion --no-conversation`, manual template) | `The capital of France is Paris.` |
+| shared context, `-c 512` | `1321.36 MiB` (`1221.70` ring + `96.00` KV + `3.66` RS) |
+| pp24, hybrid, `-r 1` | `0.35 t/s` (~70 s wall) |
+
+Completion run: `The capital of France is Paris. ...`; total `81.7 s`,
+prompt eval `64.5 s / 24 tokens` (`0.37 t/s`), decode `14.0 s / 23 tokens`
+(`1.65 t/s`). The prompt-eval wait prints nothing and looks hung; high CPU
+with low disk means CPU decode, not ring prefill. `-fa on`/`-fa auto`,
+quantized KV, multi-turn decode -> prefill, and a full backend test run were
+not done. The pinned ring remains allocated during CPU decode and lowers
+`tg128` below the CPU-only warm-cache range on this 7.5 GiB host.
 
 ## Routing-skew discovery
 
@@ -440,6 +515,29 @@ build-sycl/bin/llama-completion --no-conversation \
   --prompt "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the capital of France?<|end_message|><|message_model|><|content_text|>"
 ```
 
+Hybrid checks (all `-fa off`, one process at a time):
+
+```sh
+build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
+  -p 512 -n 0 -ngl 99 --stream-weights 1 --hybrid-decode-cpu 1 \
+  -t 10 -r 1 -fa off
+build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
+  -p 0 -n 128 -ngl 99 --stream-weights 1 --hybrid-decode-cpu 1 \
+  -t 10 -r 1 -fa off
+build-sycl/bin/llama-perplexity -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
+  -f /tmp/opencode/ppl.txt -c 256 --chunks 1 -ngl 99 --stream-weights \
+  --hybrid-decode-cpu -fa off -t 10
+build-sycl/bin/llama-completion --no-conversation \
+  -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf -c 512 -ngl 99 \
+  --stream-weights --hybrid-decode-cpu -t 10 -n 24 --temp 0 -fa off \
+  --no-warmup \
+  --prompt "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the capital of France?<|end_message|><|message_model|><|content_text|>"
+```
+
+Hybrid logs from the validation runs are in `/tmp/opencode/hybrid_*.log`
+(`hybrid_pp512.log`, `hybrid_pp24.log`, `hybrid_tg128.log`, `hybrid_ppl.log`,
+`hybrid_completion3.log`).
+
 Runtime precautions:
 
 - Run only one model process at a time; concurrent/heavy runs have OOMed on
@@ -454,12 +552,15 @@ Runtime precautions:
 
 ## Next steps after restart
 
-1. Validation is complete: completion answered `The capital of France is Paris.`
-   (`tinygroup_completion.log`), `SOFT_MAX` tests are `214/214`, the p32 down
-   check has `rms_rel=4.6e-7`, the follow-up README refresh reran
-   pp128-2048 plus `-ub 2048` with both FA modes at `eede54100`
-   (logs `readme_*.log`), and `38229340d` measured one-chunk PPL
-   `3.4464 +/- 0.61640` plus `-r 3 -fa off` pp512/pp1024 `46.67`/`58.38` t/s.
+1. Validation is complete for the committed passes: completion answered
+   `The capital of France is Paris.` (`tinygroup_completion.log`), `SOFT_MAX`
+   tests are `214/214`, the p32 down check has `rms_rel=4.6e-7`, the
+   follow-up README refresh reran pp128-2048 plus `-ub 2048` with both FA
+   modes at `eede54100` (logs `readme_*.log`), and `38229340d` measured
+   one-chunk PPL `3.4464 +/- 0.61640` plus `-r 3 -fa off` pp512/pp1024
+   `46.67`/`58.38` t/s. The uncommitted hybrid pass passed pp512 `46.23`,
+   tg128 `3.68`, one-chunk PPL `3.4515 +/- 0.61841`, and the completion check
+   with the manual Inkling template prompt.
 2. README and the kernel notes carry the `eede54100` `-r 3` tables; they were
    committed as `43cb3300c`, audited in `3482f8f54` and `ad01329df`, updated
    in `6c69fc8ab`, and given a `38229340d` pp512/pp1024 follow-up note.
@@ -473,5 +574,20 @@ Runtime precautions:
    - `-fa on` generic TILE path; oneDNN SDPA rejects sinks and per-head masks;
    - remaining dense K-slice/control/attention/compact-buffer items.
 4. If a future experiment regresses, revert only that experiment; use
-   `38229340d` (current code and docs) as the committed baseline rather than
-   applying the historical `checkpoint_uncommitted.patch`.
+   `f58161f53` (current committed head) as the committed baseline rather than
+   applying the historical `checkpoint_uncommitted.patch`. The hybrid pass is
+   currently uncommitted on top of it.
+5. Hybrid pass next targets:
+   - test `-fa on`/`-fa auto`, quantized KV, and multi-turn decode -> prefill
+     transitions;
+   - recover CPU decode speed by shrinking or releasing the pinned ring during
+     decode (`LLAMA_STREAM_CACHE_DEPTH=1`, smaller `LLAMA_STREAM_CACHE_MIB`, or
+     a free/recreate path);
+   - decide how to classify multi-sequence decode batches (currently
+     `n_tokens > 1` is prefill);
+   - consider caching the graph topology across phase switches if the rebuild
+     becomes measurable;
+   - fix the noisy fit `no_alloc` warning if desired;
+   - the existing next optimization targets after `38229340d` remain open:
+     big down experts, big/mid gate_up, compact buffers, device-side MMID,
+     `-fa on`, dense K-slice/control/attention.

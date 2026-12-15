@@ -381,6 +381,7 @@ struct cmd_params {
     std::vector<bool>                no_op_offload;
     std::vector<bool>                no_host;
     std::vector<bool>                stream_weights;
+    std::vector<bool>                hybrid_decode_cpu;
     std::vector<bool>                repack;
     std::vector<size_t>              fit_params_target;
     std::vector<uint32_t>            fit_params_min_ctx;
@@ -428,6 +429,7 @@ static const cmd_params cmd_params_defaults = {
     /* no_op_offload        */ { true },
     /* no_host              */ { true },
     /* stream_weights       */ { true },
+    /* hybrid_decode_cpu    */ { false },
     /* repack               */ { llama_model_default_params().use_extra_bufts },
     /* fit_params_target    */ { 0 },
     /* fit_params_min_ctx   */ { 0 },
@@ -505,6 +507,7 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("  -nopo, --no-op-offload <0|1>                      (default: %s)\n", join(cmd_params_defaults.no_op_offload, ",").c_str());
     printf("  --no-host <0|1>                                   (default: %s)\n", join(cmd_params_defaults.no_host, ",").c_str());
     printf("  --stream-weights <0|1>                            (default: %s)\n", join(cmd_params_defaults.stream_weights, ",").c_str());
+    printf("  --hybrid-decode-cpu <0|1>                         (default: %s)\n", join(cmd_params_defaults.hybrid_decode_cpu, ",").c_str());
     printf("  --repack <0|1>                                    (default: %s)\n", join(cmd_params_defaults.repack, ",").c_str());
     printf("\n");
     printf(
@@ -948,6 +951,13 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                 }
                 auto p = string_split<bool>(argv[i], split_delim);
                 params.stream_weights.insert(params.stream_weights.end(), p.begin(), p.end());
+            } else if (arg == "--hybrid-decode-cpu") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                auto p = string_split<bool>(argv[i], split_delim);
+                params.hybrid_decode_cpu.insert(params.hybrid_decode_cpu.end(), p.begin(), p.end());
             } else if (arg == "--repack") {
                 if (++i >= argc) {
                     invalid_param = true;
@@ -1225,6 +1235,9 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
     if (params.stream_weights.empty()) {
         params.stream_weights = cmd_params_defaults.stream_weights;
     }
+    if (params.hybrid_decode_cpu.empty()) {
+        params.hybrid_decode_cpu = cmd_params_defaults.hybrid_decode_cpu;
+    }
     if (params.repack.empty()) {
         params.repack = cmd_params_defaults.repack;
     }
@@ -1278,6 +1291,7 @@ struct cmd_params_instance {
     bool               no_op_offload;
     bool               no_host;
     bool               stream_weights;
+    bool               hybrid_decode_cpu;
     bool               repack;
     size_t             fit_target;
     uint32_t           fit_min_ctx;
@@ -1358,6 +1372,7 @@ struct cmd_params_instance {
         cparams.flash_attn_type = flash_attn;
         cparams.embeddings      = embeddings;
         cparams.op_offload      = !no_op_offload;
+        cparams.hybrid_decode_cpu = hybrid_decode_cpu;
         cparams.swa_full        = false;
         // the pp/tg tests produce one output per sequence; do not reserve logits for the whole ubatch
         cparams.n_outputs_max   = 8;
@@ -1385,6 +1400,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
     for (const auto & ot : params.tensor_buft_overrides)
     for (const auto & noh : params.no_host)
     for (const auto & sw : params.stream_weights)
+    for (const auto & hdc : params.hybrid_decode_cpu)
     for (const auto & rpk : params.repack)
     for (const auto & embd : params.embeddings)
     for (const auto & nopo : params.no_op_offload)
@@ -1431,6 +1447,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .no_op_offload         = */ nopo,
                 /* .no_host               = */ noh,
                 /* .stream_weights        = */ sw,
+                /* .hybrid_decode_cpu     = */ hdc,
                 /* .repack                = */ rpk,
                 /* .fit_target            = */ fpt,
                 /* .fit_min_ctx           = */ fpc,
@@ -1470,6 +1487,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .no_op_offload         = */ nopo,
                 /* .no_host               = */ noh,
                 /* .stream_weights        = */ sw,
+                /* .hybrid_decode_cpu     = */ hdc,
                 /* .repack                = */ rpk,
                 /* .fit_target            = */ fpt,
                 /* .fit_min_ctx           = */ fpc,
@@ -1509,6 +1527,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .no_op_offload         = */ nopo,
                 /* .no_host               = */ noh,
                 /* .stream_weights        = */ sw,
+                /* .hybrid_decode_cpu     = */ hdc,
                 /* .repack                = */ rpk,
                 /* .fit_target            = */ fpt,
                 /* .fit_min_ctx           = */ fpc,

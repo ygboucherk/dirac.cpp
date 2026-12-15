@@ -1,6 +1,7 @@
 #include "llama-context.h"
 
 #include "ggml.h"
+#include "ggml-impl.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
@@ -364,8 +365,9 @@ llama_context::llama_context(
         }
     }
 
-    cparams.op_offload     = params.op_offload;
-    cparams.kv_unified     = params.kv_unified;
+    cparams.op_offload         = params.op_offload;
+    cparams.kv_unified         = params.kv_unified;
+    cparams.hybrid_decode_cpu  = params.hybrid_decode_cpu;
 
     // resolved after flash attention, see resolve_fused_ops()
     {
@@ -525,6 +527,33 @@ llama_context::llama_context(
         }
     }
 
+    // hybrid decode needs host weights and a CPU-writable device cache
+    if (cparams.hybrid_decode_cpu) {
+        bool has_shared = false;
+        for (const auto & dev : model.devices) {
+            if (llama_backend_dev_shared_buft(dev.dev) != nullptr) {
+                has_shared = true;
+                break;
+            }
+        }
+        bool weights_host = !model.no_alloc() && !hparams.vocab_only;
+        if (weights_host) {
+            for (const auto & [buft, size] : model.memory_breakdown()) {
+                if (size > 0 && !ggml_backend_buft_is_host(buft)) {
+                    weights_host = false;
+                    break;
+                }
+            }
+        }
+        if (!has_shared || !weights_host) {
+            LLAMA_LOG_WARN("%s: hybrid decode CPU needs host weights and a CPU-writable GPU cache buffer, disabling\n", __func__);
+            cparams.hybrid_decode_cpu = false;
+        } else if (!cparams.offload_kqv) {
+            LLAMA_LOG_INFO("%s: hybrid decode CPU enables the shared KV/recurrent cache\n", __func__);
+            cparams.offload_kqv = true;
+        }
+    }
+
     // init the memory module
     if (!hparams.vocab_only) {
         llama_memory_params params_mem = {
@@ -537,6 +566,15 @@ llama_context::llama_context(
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
+        if (cparams.hybrid_decode_cpu && memory) {
+            for (const auto & [buft, size] : memory->memory_breakdown()) {
+                if (size > 0 && !ggml_backend_buft_is_host(buft)) {
+                    LLAMA_LOG_WARN("%s: hybrid decode CPU cache is not host accessible, disabling\n", __func__);
+                    cparams.hybrid_decode_cpu = false;
+                    break;
+                }
+            }
+        }
     }
 
     // init backends
@@ -687,9 +725,14 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
             return;
         }
 
-        const uint32_t n_tokens_probe = probe.n_tokens_per_seq*n_seqs;
+        uint32_t n_tokens_probe = probe.n_tokens_per_seq*n_seqs;
+        const int prefill_probe = cparams.hybrid_decode_cpu ? 1 : -1;
+        if (cparams.hybrid_decode_cpu) {
+            // probe the GPU prefill graph, where the stream ring is active
+            n_tokens_probe = std::max<uint32_t>(2, n_tokens_probe);
+        }
 
-        auto * gf = graph_reserve(n_tokens_probe, n_seqs, n_tokens_probe, mctx, true);
+        auto * gf = graph_reserve(n_tokens_probe, n_seqs, n_tokens_probe, mctx, true, nullptr, prefill_probe);
         if (!gf) {
             throw std::runtime_error(std::string("failed to reserve graph for ") + probe.name + " check");
         }
@@ -872,7 +915,7 @@ void llama_context::sched_reserve() {
     // reserve pp (prompt processing) graph first so that buffers are only allocated once
     {
         auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(),
-                model.no_alloc(), model.no_alloc() ? backend_buf_exp_size.data() : nullptr);
+                model.no_alloc(), model.no_alloc() ? backend_buf_exp_size.data() : nullptr, 1);
         if (!gf) {
             if (cparams.pipeline_parallel) {
                 LLAMA_LOG_WARN("%s: compute buffer allocation failed, retrying without pipeline parallelism\n", __func__);
@@ -882,7 +925,7 @@ void llama_context::sched_reserve() {
                     /*.parallel   =*/ false,
                     /*.op_offload =*/ cparams.op_offload,
                 });
-                gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
+                gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), false, nullptr, 1);
             }
             if (!gf) {
                 throw std::runtime_error("failed to allocate compute pp buffers");
@@ -903,7 +946,7 @@ void llama_context::sched_reserve() {
         n_splits_tg = n_splits_pp;
         n_nodes_tg  = n_nodes_pp;
     } else {
-        auto * gf = graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), model.no_alloc());
+        auto * gf = graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), model.no_alloc(), nullptr, 0);
         if (!gf) {
             throw std::runtime_error("failed to allocate compute tg buffers");
         }
@@ -925,10 +968,10 @@ void llama_context::sched_reserve() {
                 // [TAG_RESERVE_DIAG_DECAY]
                 // the `inp_diag_decay` tensor size scales with `n_seq_tokens^2` which
                 // makes `n_seqs == 1` use more memory for the compute graph compared to `n_seqs > 1`
-                gf = graph_reserve(n_tokens, 1,      n_outputs_pp, mctx.get(), model.no_alloc());
+                gf = graph_reserve(n_tokens, 1,      n_outputs_pp, mctx.get(), model.no_alloc(), nullptr, 1);
                 break;
             default:
-                gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), model.no_alloc());
+                gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), model.no_alloc(), nullptr, 1);
         };
 
         if (!gf) {
@@ -1099,7 +1142,7 @@ bool llama_context::memory_update(bool optimize) {
 
         const uint32_t n_outputs_max = std::min(n_tokens, cparams.n_outputs_max);
 
-        auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_max, mctx.get());
+        auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_max, mctx.get(), false, nullptr, 1);
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to reserve graph after the memory update\n", __func__);
         }
@@ -1834,7 +1877,16 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
-llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+llm_graph_result * llama_context::process_ubatch(
+        const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret, bool prefill) {
+    if (cparams.hybrid_decode_cpu && phase_last != -1 && phase_last != (int) prefill) {
+        synchronize();
+        if (stream_cache) {
+            stream_cache->reset_prefetch();
+        }
+    }
+    phase_last = prefill;
+
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -1846,7 +1898,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
-    const auto gparams = graph_params(res, ubatch, mctx, gtype);
+    const auto gparams = graph_params(res, ubatch, mctx, gtype, prefill);
 
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
@@ -1876,6 +1928,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
             ret = GGML_STATUS_FAILED;
             return nullptr;
+        }
+
+        if (cparams.hybrid_decode_cpu && !prefill) {
+            graph_force_cpu(gf);
         }
 
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
@@ -1989,7 +2045,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     cparams.causal_attn = false;
 
     ggml_status status;
-    const auto * res = process_ubatch(ubatch, LLM_GRAPH_TYPE_ENCODER, nullptr, status);
+    const auto * res = process_ubatch(ubatch, LLM_GRAPH_TYPE_ENCODER, nullptr, status, n_tokens > 1);
 
     cparams.causal_attn = causal_attn_org;
 
@@ -2238,6 +2294,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     const uint32_t n_tokens_all  = balloc->get_n_tokens();
     const uint32_t n_outputs_all = balloc->get_n_outputs();
+    const bool prefill = n_tokens_all > 1;
 
     if (output_all) {
         // require that all tokens are output
@@ -2388,7 +2445,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         ggml_status status;
 
-        const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+        const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status, prefill);
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
@@ -3022,9 +3079,11 @@ static void ubatch_prepare_reserve(
 }
 
 ggml_cgraph * llama_context::graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes, int prefill) {
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
     GGML_ASSERT(n_outputs >= 1);
+
+    const bool is_prefill = prefill < 0 ? n_tokens > 1 : prefill != 0;
 
     if (n_tokens % n_seqs != 0) {
         n_tokens = ((n_tokens + (n_seqs - 1)) / n_seqs) * n_seqs; // round to next multiple of n_seqs
@@ -3052,11 +3111,15 @@ ggml_cgraph * llama_context::graph_reserve(
 
     auto * res = gf_res_reserve.get();
 
-    const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
+    const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type), is_prefill);
 
     res->reset();
 
     auto * gf = model.build_graph(gparams);
+
+    if (gf && cparams.hybrid_decode_cpu && !is_prefill) {
+        graph_force_cpu(gf);
+    }
 
     // check the graph before scheduling: cross-backend copies break the producer chain that the check follows
     // a graph that uses the ring is also checked, so the bank views are mapped back to their host weights
@@ -3089,16 +3152,30 @@ ggml_cgraph * llama_context::graph_reserve(
     return gf;
 }
 
+void llama_context::graph_force_cpu(ggml_cgraph * gf) const {
+    if (backend_cpu == nullptr || gf == nullptr) {
+        return;
+    }
+    for (int i = 0; i < gf->n_leafs; ++i) {
+        ggml_backend_sched_set_tensor_backend(sched.get(), gf->leafs[i], backend_cpu);
+    }
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        ggml_backend_sched_set_tensor_backend(sched.get(), gf->nodes[i], backend_cpu);
+    }
+}
+
 llm_graph_params llama_context::graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
-                          llm_graph_type   gtype) const {
+                          llm_graph_type   gtype,
+                                     bool   prefill) const {
     return {
         /*.model       =*/ &model,
         /*.cparams     =*/ cparams,
         /*.ubatch      =*/ ubatch,
         /*.gtype       =*/ gtype,
+        /*.prefill     =*/ prefill,
         /*.sched       =*/ sched.get(),
         /*.backend_cpu =*/ backend_cpu,
         /*.cvec        =*/ cvec.get(),
@@ -3112,7 +3189,7 @@ llm_graph_params llama_context::graph_params(
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
-        /*.cb          =*/ graph_get_cb(),
+        /*.cb          =*/ graph_get_cb(prefill),
         /*.res         =*/ res,
     };
 }
@@ -3241,8 +3318,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     return true;
 }
 
-llm_graph_cb llama_context::graph_get_cb() const {
-    return [&](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
+llm_graph_cb llama_context::graph_get_cb(bool prefill) const {
+    return [&, prefill](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
         if (il >= 0) {
             ggml_format_name(cur, "%s-%d", name, il);
         } else {
@@ -3253,7 +3330,8 @@ llm_graph_cb llama_context::graph_get_cb() const {
         // - force the last op of the layer on the specified backend to avoid running it on the backend of the next layer due to scheduling
         // FIXME: fix in ggml_backend_sched
         const bool full_offload = model.n_gpu_layers() > model.hparams.n_layer_all;
-        if (ubatch.n_tokens < 32 || full_offload) {
+        const bool decode_cpu = cparams.hybrid_decode_cpu && !prefill;
+        if (!decode_cpu && (ubatch.n_tokens < 32 || full_offload)) {
             if (il != -1 && (strcmp(name, "norm") == 0 || strcmp(name, "l_last") == 0)) {
                 const auto & dev_layer = model.dev_layer(il);
                 for (const auto & backend : backends) {
@@ -4319,7 +4397,7 @@ void llama_context::opt_epoch_iter(
 
             auto * res = get_gf_res_prev();
 
-            const auto gparams = graph_params(res, ubatch, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type));
+            const auto gparams = graph_params(res, ubatch, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type), ubatch.n_tokens > 1);
 
             // the optimizer graph is allocated outside sched, so the next decode must rebuild
             gf_res_prev_active = nullptr;
@@ -4450,6 +4528,7 @@ llama_context_params llama_context_default_params() {
         /*.op_offload                  =*/ false,
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
+        /*.hybrid_decode_cpu           =*/ false,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,

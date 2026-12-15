@@ -886,5 +886,9 @@ The current defaults differ from this historical measurement:
   library/K-slice route with the width gate default 256 rows.
 - FA row lists are gathered; use `-fa off` for prefill speed and `-fa on`
   only when memory is tight (the FA path is slower here; see README).
+- `--hybrid-decode-cpu` puts the attention KV and recurrent caches in
+  `SYCL0_shared` and runs prefill on the GPU ring and decode on the CPU with
+  the same cache buffers; see `inkling2-streaming.md` for the measurements and
+  caveats.
 
 See `inkling2-streaming.md` for the current controls.

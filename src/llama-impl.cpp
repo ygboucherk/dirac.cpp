@@ -39,6 +39,19 @@ void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_
     llama_prefetch(std::move(mr));
 }
 
+ggml_backend_buffer_type_t llama_backend_dev_shared_buft(ggml_backend_dev_t dev) {
+    if (dev == nullptr) {
+        return nullptr;
+    }
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    if (reg == nullptr) {
+        return nullptr;
+    }
+    using shared_buft_t = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t);
+    auto fn = (shared_buft_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_sycl_shared_buffer_type");
+    return fn != nullptr ? fn(dev) : nullptr;
+}
+
 time_meas::time_meas(int64_t & t_acc, bool disable) : t_start_us(disable ? -1 : ggml_time_us()), t_acc(t_acc) {}
 
 time_meas::~time_meas() {

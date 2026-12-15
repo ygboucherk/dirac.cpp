@@ -1709,6 +1709,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     norm_rms_eps     (hparams.f_norm_rms_eps),
     n_tokens         (ubatch.n_tokens),
     n_outputs        (params.n_outputs),
+    prefill          (params.prefill),
     n_ctx_orig       (cparams.n_ctx_orig_yarn),
     pooling_type     (cparams.pooling_type),
     rope_type        (hparams.rope_type),
@@ -1815,7 +1816,7 @@ ggml_tensor * llm_graph_context::build_stream_weight(
     backend = nullptr;
     use     = -1;
     // the ring is a prefill optimization: decode reads the host weights
-    if (stream_cache == nullptr || n_tokens <= 1) {
+    if (stream_cache == nullptr || !prefill || n_tokens <= 1) {
         return w;
     }
     ggml_tensor * w_mm = stream_cache->begin_use(res->get_stream_use(), w, use);
