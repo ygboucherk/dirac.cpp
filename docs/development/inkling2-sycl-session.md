@@ -1013,12 +1013,11 @@ Implemented in `569bcbee4`:
   `llm_graph_params` / `llm_graph_context` (named `prefill` in the initial
   commit); graph reuse checks it; the stream
   ring is skipped when `!prefill` (phase is `n_tokens > n_seqs_unq`).
-- `src/llama-context.h` / `src/llama-context.cpp`: `graph_force_cpu()` assigns
-  every decode graph node and leaf to the CPU backend; `graph_get_cb` stops
-  forcing `norm` / `l_last` onto the model device on decode; phase switch
-  synchronizes and drains stream prefetch; `resolve_fused_ops` probes the
-  prefill phase with at least 2 tokens when hybrid is enabled; `sched_reserve`
-  reserves prefill (`prefill = 1`) and token-generation (`prefill = 0`)
+- `src/llama-context.h` / `src/llama-context.cpp`: `graph_force_cpu()` (later
+  unified as `apply_phase_backend()`) assigns every decode graph node and leaf
+  to the CPU backend; phase switch synchronizes and drains stream prefetch;
+  `resolve_fused_ops` probes the prefill phase with at least 2 tokens when
+  hybrid is enabled; `sched_reserve` reserves prefill and token-generation
   schedules.
 - `src/llama-impl.h` / `src/llama-impl.cpp`: `llama_backend_dev_shared_buft()`
   resolves the SYCL shared buffer; `src/llama-stream.cpp` reuses it.

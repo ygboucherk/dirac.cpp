@@ -261,11 +261,11 @@ worse net traffic without an F16 GEMM destination and left unchanged.
   `llm_graph_params` / `llm_graph_context` (named `prefill` in the initial
   commit); graph reuse checks it; stream ring use requires prefill (more than
   one token per unique sequence).
-- `src/llama-context.cpp`: force every decode graph node and leaf to the CPU
-  backend; suppress `norm` / `l_last` device forcing on decode; synchronize
-  and drain stream prefetch at phase switches; probe the prefill graph with at
-  least 2 tokens in `resolve_fused_ops`; reserve prefill (`prefill = 1`) and
-  token-generation (`prefill = 0`) schedules explicitly.
+- `src/llama-context.cpp`: apply the phase backend policy (`apply_phase_backend`)
+  to force decode graphs to the CPU backend; synchronize and drain stream
+  prefetch at phase switches; probe the prefill graph with at least 2 tokens in
+  `resolve_fused_ops`; reserve prefill and token-generation schedules with
+  explicit `llm_graph_phase` values.
 - `ggml/src/ggml-sycl/ggml-sycl.cpp`: `SYCL0_shared` uses a buffer interface
   with `is_host = true`; CPU backend accepts the shared USM buffer. Added
   `llama_backend_dev_shared_buft()` in `src/llama-impl.*` and reused it in

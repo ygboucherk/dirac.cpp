@@ -284,8 +284,8 @@ public:
     ggml_cgraph * graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr, std::optional<llm_graph_phase> opt_phase = std::nullopt);
 
-    // force every tensor of the graph onto the CPU backend
-    void graph_force_cpu(ggml_cgraph * gf) const;
+    // apply the backend policy for the graph phase
+    void apply_phase_backend(ggml_cgraph * gf, llm_graph_phase phase) const;
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
@@ -306,7 +306,7 @@ private:
             llm_graph_result * res,
                   const llm_graph_params & gparams) const;
 
-    llm_graph_cb graph_get_cb(llm_graph_phase phase) const;
+    llm_graph_cb graph_get_cb() const;
 
     // parameters defining the backend scheduler instance
     struct sched_params {

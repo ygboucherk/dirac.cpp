@@ -3156,8 +3156,8 @@ ggml_cgraph * llama_context::graph_reserve(
     return gf;
 }
 
-void llama_context::graph_force_cpu(ggml_cgraph * gf) const {
-    if (backend_cpu == nullptr || gf == nullptr) {
+void llama_context::apply_phase_backend(ggml_cgraph * gf, llm_graph_phase phase) const {
+    if (!cparams.hybrid_decode_cpu || phase != LLM_GRAPH_PHASE_DECODE || backend_cpu == nullptr || gf == nullptr) {
         return;
     }
     for (int i = 0; i < gf->n_leafs; ++i) {
@@ -3174,9 +3174,7 @@ ggml_cgraph * llama_context::build_graph(
 
     ggml_cgraph * gf = model.build_graph(gparams);
 
-    if (gf && cparams.hybrid_decode_cpu && gparams.phase == LLM_GRAPH_PHASE_DECODE) {
-        graph_force_cpu(gf);
-    }
+    apply_phase_backend(gf, gparams.phase);
 
     return gf;
 }
@@ -3206,7 +3204,7 @@ llm_graph_params llama_context::graph_params(
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
-        /*.cb          =*/ graph_get_cb(phase),
+        /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
     };
 }
@@ -3335,8 +3333,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     return true;
 }
 
-llm_graph_cb llama_context::graph_get_cb(llm_graph_phase phase) const {
-    return [&, phase](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
+llm_graph_cb llama_context::graph_get_cb() const {
+    return [&](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
         if (il >= 0) {
             ggml_format_name(cur, "%s-%d", name, il);
         } else {
@@ -3347,8 +3345,7 @@ llm_graph_cb llama_context::graph_get_cb(llm_graph_phase phase) const {
         // - force the last op of the layer on the specified backend to avoid running it on the backend of the next layer due to scheduling
         // FIXME: fix in ggml_backend_sched
         const bool full_offload = model.n_gpu_layers() > model.hparams.n_layer_all;
-        const bool decode_cpu = cparams.hybrid_decode_cpu && phase == LLM_GRAPH_PHASE_DECODE;
-        if (!decode_cpu && (ubatch.n_tokens < 32 || full_offload)) {
+        if (ubatch.n_tokens < 32 || full_offload) {
             if (il != -1 && (strcmp(name, "norm") == 0 || strcmp(name, "l_last") == 0)) {
                 const auto & dev_layer = model.dev_layer(il);
                 for (const auto & backend : backends) {

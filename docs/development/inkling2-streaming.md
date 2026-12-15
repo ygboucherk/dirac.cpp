@@ -126,10 +126,10 @@ The attention KV cache and recurrent short-conv state are allocated in the
 CPU-writable device buffer (`SYCL0_shared` on SYCL) when hybrid mode is
 enabled. The SYCL shared buffer type is now marked host-accessible so the CPU
 backend accepts it; both backends use the same buffer in place. The graph
-carries an explicit `llm_graph_phase` through `llm_graph_params.phase`. Decode
-graphs are forced to the CPU backend, and the `graph_get_cb` forcing of
-`norm` / `l_last` onto the model layer device is suppressed on decode. The
-context synchronizes at the prefill/decode transition and joins stream
+carries an explicit `llm_graph_phase` through `llm_graph_params.phase`. The
+phase backend policy (`apply_phase_backend`) forces every tensor of a decode
+graph to the CPU backend, overriding the generic `graph_get_cb` placement.
+The context synchronizes at the prefill/decode transition and joins stream
 prefetch before switching.
 
 The option requires streamed host weights and disabled op offload:
