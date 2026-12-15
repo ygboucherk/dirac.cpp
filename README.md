@@ -230,7 +230,14 @@ memory pressure down (use `-j4` only when the machine is otherwise quiet).
 runtime default `GGML_SYCL_ENABLE_GRAPH=0`. The benchmark log reports
 `GGML_SYCL_DNNL: yes`, `GGML_SYCL_F16: yes`, `GGML_SYCL_SUPPORT_XMX: yes`, and
 `GGML_SYCL_SUPPORT_LEVEL_ZERO_API: no` on this host (the Level Zero loader or
-development headers are not installed, so the runtime uses the SYCL API).
+development headers were not found at configure time, so the runtime uses the
+SYCL API).
+
+Run a prompt:
+
+```sh
+build-sycl/bin/llama-cli -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf -p "What is the capital of France?" --jinja --stream-weights -t 10 -ngl 99 -c 1024 -st
+```
 
 Run the SYCL prefill benchmark:
 

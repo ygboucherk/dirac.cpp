@@ -23,7 +23,8 @@ attention/glue/tiny-MoE pass (`eede54100`) adds plain `SOFT_MAX -> MUL_MAT`
 F16, F16 relative-bias masks, RELBIAS `KV_TILE=16` with mask skipping and
 vector stores, vec4 wide-row softmax sizing, one-shot MMID routed-row
 pre-gather, fused tiny/mid expert routes, and the grouped tiny-expert launch.
-The benchmark/docs refresh is `43cb3300c`; the docs audit pass is `3482f8f54`.
+The benchmark/docs refresh is `43cb3300c`; the docs audit pass is `3482f8f54`;
+the second audit plus the measured Build (SYCL) README section is `ad01329df`.
 
 ## Start state
 
@@ -41,7 +42,8 @@ The benchmark/docs refresh is `43cb3300c`; the docs audit pass is `3482f8f54`.
   with docs follow-ups `d88491746` and `fd2adb6e9`; the attention/glue pass
   is `794a8fdd8`, with docs `be38497b7` and benchmark refresh docs `4d8c9b781`;
   the attention/glue/tiny-MoE pass is `eede54100`, with benchmark refresh
-  docs `43cb3300c` and docs audit `3482f8f54`.
+  docs `43cb3300c`, docs audit `3482f8f54`, and second audit plus SYCL build
+  section `ad01329df`.
 - Build `build-sycl`, oneDNN 2026.1, `GGML_SYCL_F16=ON`, `GGML_SYCL_DNNL=on`;
   at `794a8fdd8` the benchmark binary reported build stamp `be38497b7 (12791)`;
   after the `eede54100` rebuild it reports `eede54100 (12794)`.
