@@ -239,7 +239,7 @@ cmake -B build-sycl \
     -DGGML_SYCL_GRAPH=ON \
     -DGGML_SYCL_HOST_MEM_FALLBACK=ON \
     -DGGML_SYCL_SUPPORT_XMX=ON
-cmake --build build-sycl --target llama-cli llama-bench llama-completion -j 2
+cmake --build build-sycl --target llama-cli llama-bench llama-completion llama-server -j 2
 ```
 
 `-DGGML_SYCL_F16=ON` is the measured path; the default is FP32. oneDNN is
