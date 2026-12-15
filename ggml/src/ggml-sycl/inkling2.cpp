@@ -707,7 +707,7 @@ static void inkling2_relbias_kernel(sycl::queue * q, const float * tab_ptr, cons
                                     T_dst * dst_ptr, int n_kv, int n_rows, int n_tok, int n_head, int n_rel,
                                     int64_t tab_s1, int64_t cur_s1, int64_t cur_s2, int64_t pos_s1,
                                     int64_t sink_s1, int64_t sink_s2, int64_t mask_s1) {
-    constexpr int KV_TILE = 4;
+    constexpr int KV_TILE = 16;
     const int n_kv_tiles = (n_kv + KV_TILE - 1) / KV_TILE;
     q->parallel_for(sycl::range<3>(n_kv_tiles, n_tok, n_head), [=](sycl::item<3> item) {
         const int kv0 = item[0] * KV_TILE;
@@ -716,60 +716,80 @@ static void inkling2_relbias_kernel(sycl::queue * q, const float * tab_ptr, cons
 
         const float * col = cur_ptr + (int64_t) h*cur_s1 + (int64_t) t*cur_s2;
         const int     nv  = std::min(KV_TILE, n_kv - kv0);
-        const float * rows[KV_TILE];
+
+        float mask_v[KV_TILE];
+        bool all_drop = has_mask;
+        if constexpr (has_mask) {
 #pragma unroll
-        for (int k = 0; k < KV_TILE; ++k) {
-            const int kv = std::min(kv0 + k, n_kv - 1);
-            const int d  = std::min(std::max(pos_ptr[t*pos_s1 + kv], 0), n_rows - 1);
-            rows[k] = tab_ptr + (int64_t) d*tab_s1;
+            for (int k = 0; k < KV_TILE; ++k) {
+                const float mv = k < nv ? static_cast<float>(mask_ptr[t*mask_s1 + kv0 + k]) : 0.0f;
+                mask_v[k] = mv;
+                if (k < nv && !(sycl::isinf(mv) && mv < 0.0f)) {
+                    all_drop = false;
+                }
+            }
         }
 
-        float          b[KV_TILE];
-        sycl::float4   b4[KV_TILE];
-#pragma unroll
-        for (int k = 0; k < KV_TILE; ++k) {
-            b[k]  = 0.0f;
-            b4[k] = sycl::float4(0.0f);
-        }
-        int r = 0;
-        for (; r + 4 <= n_rel; r += 4) {
-            const sycl::float4 cv = *reinterpret_cast<const sycl::float4 *>(col + r);
+        float b[KV_TILE];
+        if (all_drop) {
 #pragma unroll
             for (int k = 0; k < KV_TILE; ++k) {
-                const sycl::float4 rv = *reinterpret_cast<const sycl::float4 *>(rows[k] + r);
-                b4[k] = b4[k] + rv * cv;
+                b[k] = mask_v[k];
             }
-        }
-#pragma unroll
-        for (int k = 0; k < KV_TILE; ++k) {
-            b[k] = b4[k].x() + b4[k].y() + b4[k].z() + b4[k].w();
-        }
-        for (; r < n_rel; ++r) {
-            const float cv = col[r];
+        } else {
+            const float * rows[KV_TILE];
 #pragma unroll
             for (int k = 0; k < KV_TILE; ++k) {
-                b[k] += rows[k][r] * cv;
+                const int kv = std::min(kv0 + k, n_kv - 1);
+                const int d  = std::min(std::max(pos_ptr[t*pos_s1 + kv], 0), n_rows - 1);
+                rows[k] = tab_ptr + (int64_t) d*tab_s1;
             }
-        }
-        float sink_v = 0.0f;
-        if constexpr (has_sink) {
-            sink_v = sink_ptr[(int64_t) h*sink_s1 + (int64_t) t*sink_s2];
-        }
+
+            sycl::float4 b4[KV_TILE];
 #pragma unroll
-        for (int k = 0; k < KV_TILE; ++k) {
-            if (k < nv) {
-                if constexpr (has_sink) {
-                    b[k] -= sink_v;
+            for (int k = 0; k < KV_TILE; ++k) {
+                b[k]  = 0.0f;
+                b4[k] = sycl::float4(0.0f);
+            }
+            int r = 0;
+            for (; r + 4 <= n_rel; r += 4) {
+                const sycl::float4 cv = *reinterpret_cast<const sycl::float4 *>(col + r);
+#pragma unroll
+                for (int k = 0; k < KV_TILE; ++k) {
+                    const sycl::float4 rv = *reinterpret_cast<const sycl::float4 *>(rows[k] + r);
+                    b4[k] = b4[k] + rv * cv;
                 }
-                if constexpr (has_mask) {
-                    b[k] += static_cast<float>(mask_ptr[t*mask_s1 + kv0 + k]);
+            }
+#pragma unroll
+            for (int k = 0; k < KV_TILE; ++k) {
+                b[k] = b4[k].x() + b4[k].y() + b4[k].z() + b4[k].w();
+            }
+            for (; r < n_rel; ++r) {
+                const float cv = col[r];
+#pragma unroll
+                for (int k = 0; k < KV_TILE; ++k) {
+                    b[k] += rows[k][r] * cv;
+                }
+            }
+            float sink_v = 0.0f;
+            if constexpr (has_sink) {
+                sink_v = sink_ptr[(int64_t) h*sink_s1 + (int64_t) t*sink_s2];
+            }
+#pragma unroll
+            for (int k = 0; k < KV_TILE; ++k) {
+                if (k < nv) {
+                    if constexpr (has_sink) {
+                        b[k] -= sink_v;
+                    }
+                    if constexpr (has_mask) {
+                        b[k] += mask_v[k];
+                    }
                 }
             }
         }
         T_dst * out = dst_ptr + ((int64_t) h*n_tok + t)*n_kv + kv0;
-        if (std::is_same_v<T_dst, float> && nv == KV_TILE &&
-            (((uintptr_t) out) % (KV_TILE * sizeof(T_dst))) == 0) {
-            alignas(16) T_dst o[KV_TILE];
+        if (nv == KV_TILE && (((uintptr_t) out) % (KV_TILE * sizeof(T_dst))) == 0) {
+            alignas(KV_TILE * sizeof(T_dst)) T_dst o[KV_TILE];
 #pragma unroll
             for (int k = 0; k < KV_TILE; ++k) {
                 o[k] = static_cast<T_dst>(b[k]);

@@ -151,4 +151,12 @@ bool ggml_sycl_grouped_dequant_gemm_device(ggml_type src0_type, bool reordered, 
                                            int64_t n_ids, int64_t n_tokens, int64_t M, int64_t K, ggml_sycl_pool & pool,
                                            dpct::queue_ptr stream);
 
+// Host-preassembled grouped tiles: all selected experts run in one SIMT launch. src1_rows is
+// the expert-major gathered buffer (f16 when src1_type is F16, q8_0 blocks otherwise), rows
+// addressed by their expert-major index in tiles. Returns false on unsupported types/shapes.
+bool ggml_sycl_fused_dequant_gemm_tiny_grouped(ggml_type src0_type, bool src0_reordered,
+    const void * src0_base, size_t expert_stride, const void * src1_rows, ggml_type src1_type,
+    int32_t src1_prec, float * dst, int64_t M, int64_t K,
+    const ggml_sycl_grouped_gemm_tile * tiles, int64_t n_tiles, ggml_sycl_pool & pool, dpct::queue_ptr stream);
+
 #endif // GGML_SYCL_FUSED_GEMM_HPP

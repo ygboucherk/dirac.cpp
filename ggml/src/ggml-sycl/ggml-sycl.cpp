@@ -6295,6 +6295,15 @@ void mmid_host_run::prepare() {
         wait_schedule();
         mmid_counting_sort_rows(ids, ids_host, n_ids, n_as, n_routed_rows,
                                 expert_row_counts, expert_row_offsets, routed_row_src, has_skipped);
+        ctx.mmid.tiny_tile_schedule.clear();
+        ctx.mmid.tiny_tile_schedule.reserve(n_as);
+        for (int64_t i02 = 0; i02 < n_as; ++i02) {
+            const int64_t num_rows = expert_row_counts[i02];
+            if (num_rows > 0 && num_rows <= 16) {
+                ctx.mmid.tiny_tile_schedule.push_back({ (int32_t) i02, (int32_t) expert_row_offsets[i02],
+                                                        (int32_t) (expert_row_offsets[i02] + num_rows) });
+            }
+        }
     }
 
     n_valid_rows = (int64_t) routed_row_src.size();
@@ -6427,12 +6436,8 @@ void mmid_host_run::run_per_expert() {
     const size_t gather_nb11 = src1_f16_active ? gather_row_size : nb11;
     const size_t gather_nb12 = src1_f16_active ? (size_t) ne11 * gather_row_size : nb12;
     const char * gather_src = src1_original;
-    int64_t max_expert_rows = 0;
-    for (int64_t i02 = 0; i02 < n_as; i02++) {
-        max_expert_rows = std::max(max_expert_rows, expert_row_counts[i02]);
-    }
-    if (max_expert_rows > 0) {
-        src1_expert.alloc(ctx.pool(), gather_row_size*(size_t) max_expert_rows);
+    if (n_valid_rows > 0) {
+        src1_expert.alloc(ctx.pool(), gather_row_size*(size_t) n_valid_rows);
     }
     ggml_sycl_pool_alloc<sycl::half> src1_f16_alloc(ctx.pool());
     if (src1_f16_active) {
@@ -6446,10 +6451,50 @@ void mmid_host_run::run_per_expert() {
     const size_t src1_chunks8 = (gather_row_size + 7) / 8;
     const size_t copy_threads = std::min<size_t>(max_work_group_size,
         std::max<size_t>(WARP_SIZE, ((src1_chunks8 + WARP_SIZE - 1) / WARP_SIZE) * WARP_SIZE));
+    if (n_valid_rows > 0) {
+        sycl::range<3> block_dims(1, 1, copy_threads);
+        sycl::range<3> grid_dims(1, 1, (size_t) n_valid_rows);
+        char * src1_expert_ptr = src1_expert.get();
+        const mmid_row_mapping * dev_row_mapping_ptr = dev_row_mapping.get();
+        const char * src1_ptr = gather_src;
+        const int64_t ne11_l = ne11;
+        const size_t  src1_row_size_l = gather_row_size;
+        const size_t  nb11_l = gather_nb11;
+        const size_t  nb12_l = gather_nb12;
+        stream->submit([&](sycl::handler & cgh) {
+            cgh.parallel_for(
+                sycl::nd_range<3>(grid_dims * block_dims, block_dims),
+                [=](sycl::nd_item<3> item_ct1) {
+                    k_copy_src1_to_contiguous(src1_ptr, src1_expert_ptr, dev_row_mapping_ptr,
+                        ne11_l, src1_row_size_l, nb11_l, nb12_l, item_ct1);
+                });
+        });
+    }
+    // Tiny experts (1-16 rows) run in one grouped SIMT launch instead of one underfilled
+    // per-expert launch each; mid and big experts keep the per-expert route.
+    bool tiny_grouped = false;
+    if (n_valid_rows > 0) {
+        const ggml_type src1_gathered_type = src1_f16_active ? GGML_TYPE_F16 : src1->type;
+        const bool tiny_route_ok = !g_fg_simt_off &&
+            ((src1_gathered_type == GGML_TYPE_F16 &&
+              (src0->type == GGML_TYPE_IQ1_S || src0->type == GGML_TYPE_IQ2_XXS ||
+               src0->type == GGML_TYPE_IQ2_XS || src0->type == GGML_TYPE_IQ2_S)) ||
+             (src1_gathered_type == GGML_TYPE_Q8_0 &&
+              (src0->type == GGML_TYPE_Q2_0 || src0->type == GGML_TYPE_NVFP4)));
+        const auto & tiny_tiles = ctx.mmid.tiny_tile_schedule;
+        if (tiny_route_ok && tiny_tiles.size() >= 2) {
+            const bool src0_reordered = src0->extra &&
+                ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder;
+            tiny_grouped = ggml_sycl_fused_dequant_gemm_tiny_grouped(
+                src0->type, src0_reordered, src0_original, nb02, src1_expert.get(), src1_gathered_type,
+                ggml_sycl_src1_prec(dst), (float *) dst_contiguous_base, ne0, ne10, tiny_tiles.data(),
+                (int64_t) tiny_tiles.size(), ctx.pool(), stream);
+        }
+    }
     for (int64_t i02 = 0; i02 < n_as; i02++) {
         const int64_t num_src1_rows = expert_row_counts[i02];
 
-        if (num_src1_rows == 0) {
+        if (num_src1_rows == 0 || (tiny_grouped && num_src1_rows <= 16)) {
             continue;
         }
 
@@ -6459,26 +6504,7 @@ void mmid_host_run::run_per_expert() {
 
         GGML_ASSERT(nb1 == sizeof(float)*ne0);
         const size_t nb11_cont = gather_row_size;
-        {
-            sycl::range<3> block_dims(1, 1, copy_threads);
-            sycl::range<3> grid_dims(1, 1, num_src1_rows);
-            char * src1_expert_ptr = src1_expert.get();
-            const mmid_row_mapping * dev_row_mapping_ptr = dev_row_mapping.get() + expert_row_offset;
-            const char * src1_ptr = gather_src;
-            const int64_t ne11_l = ne11;
-            const size_t  src1_row_size_l = gather_row_size;
-            const size_t  nb11_l = gather_nb11;
-            const size_t  nb12_l = gather_nb12;
-            stream->submit([&](sycl::handler & cgh) {
-                cgh.parallel_for(
-                    sycl::nd_range<3>(grid_dims * block_dims, block_dims),
-                    [=](sycl::nd_item<3> item_ct1) {
-                        k_copy_src1_to_contiguous(src1_ptr, src1_expert_ptr, dev_row_mapping_ptr,
-                            ne11_l, src1_row_size_l, nb11_l, nb12_l, item_ct1);
-                    });
-            });
-        }
-        src1_row.data = src1_expert.get();
+        src1_row.data = src1_expert.get() + expert_row_offset*gather_row_size;
         src1_row.ne[1] = num_src1_rows;
         if (src1_f16_active) {
             src1_row.type  = GGML_TYPE_F16;
@@ -7574,6 +7600,54 @@ static bool ggml_sycl_try_soft_max_add_mul_mat_fused(ggml_backend_sycl_context &
     return true;
 }
 
+// SOFT_MAX feeding the batched KQV matmul: write the probabilities as F16 once
+// instead of materialising F32 and converting them in the matmul.
+static bool ggml_sycl_try_soft_max_mul_mat_fused(ggml_backend_sycl_context & ctx,
+                                                 const ggml_cgraph * cgraph, int i) {
+    if (i + 1 >= cgraph->n_nodes) {
+        return false;
+    }
+    ggml_tensor * sm = cgraph->nodes[i];
+    ggml_tensor * mm = cgraph->nodes[i + 1];
+    if (sm->op != GGML_OP_SOFT_MAX || mm->op != GGML_OP_MUL_MAT || mm->src[1] != sm) {
+        return false;
+    }
+    if ((sm->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, i) != 1) {
+        return false;
+    }
+    const ggml_tensor * a = sm->src[0];
+    const ggml_tensor * w = mm->src[0];
+    if (!a || !w || a->type != GGML_TYPE_F32 || sm->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 ||
+        !ggml_are_same_shape(a, sm) || !ggml_is_contiguous(a) || !ggml_is_contiguous(sm) ||
+        a->nb[0] != sizeof(float) || sm->nb[0] != sizeof(float)) {
+        return false;
+    }
+    if (w->type != GGML_TYPE_F16 || ggml_backend_buffer_is_sycl_split(w->buffer) ||
+        ggml_is_transposed(w) || ggml_is_transposed(sm) || !ggml_is_contiguous(mm) ||
+        sm->ne[1] <= 1 || sm->ne[2] * sm->ne[3] <= 1) {
+        return false;
+    }
+    const size_t n_el = (size_t) ggml_nelements(sm);
+    ggml_sycl_pool_alloc<sycl::half> sm_f16(ctx.pool(), n_el);
+    sycl::half * f16 = sm_f16.get();
+    if (f16 == nullptr) {
+        return false;
+    }
+    if (!ggml_sycl_op_soft_max_to_f16(ctx, sm, f16)) {
+        return false;
+    }
+    ggml_tensor src1_f16 = *sm;
+    src1_f16.type  = GGML_TYPE_F16;
+    src1_f16.data  = f16;
+    src1_f16.view_src = nullptr;
+    src1_f16.nb[0] = sizeof(sycl::half);
+    src1_f16.nb[1] = sm->ne[0] * src1_f16.nb[0];
+    src1_f16.nb[2] = sm->ne[1] * src1_f16.nb[1];
+    src1_f16.nb[3] = sm->ne[2] * src1_f16.nb[2];
+    ggml_sycl_mul_mat_batched_sycl(ctx, w, &src1_f16, mm);
+    return true;
+}
+
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
     sycl_ctx->mmid.begin_split(cgraph->uid);
     sycl_ctx->f16_cache.clear();
@@ -7632,6 +7706,11 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 i += gdn_nodes_to_skip;
                 continue;
             }
+        }
+        if (node->op == GGML_OP_SOFT_MAX &&
+            ggml_sycl_try_soft_max_mul_mat_fused(*sycl_ctx, cgraph, i)) {
+            i++;
+            continue;
         }
         if (node->op == GGML_OP_ADD &&
             ggml_sycl_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_SOFT_MAX }, {}) &&

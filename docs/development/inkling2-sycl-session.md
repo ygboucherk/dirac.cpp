@@ -868,6 +868,55 @@ Tried and reverted:
   down tile stays 128x32. The gate_up K-slice and down f32 accuracy cost stay
   as before.
 
+## Working-tree optimization pass (2026-12-15, uncommitted)
+
+After `b3ed093d9`, an uncommitted pass kept: plain `SOFT_MAX -> MUL_MAT`
+F16 fusion for the Inkling `-fa off` overlap (RELBIAS consumes the `ADD`, so
+the old `ADD + SOFT_MAX` hook never fired); F16 relative-bias masks for
+`-fa off`; vectorized F16 mask loads and stores; RELBIAS `KV_TILE=16` with
+all-dropped mask tiles skipped and vector output stores; `vec4`-based softmax
+block sizing for wide rows; one routed-row pre-gather per host MMID instead
+of one gather launch per expert; and routing-skew handling in the fused SIMT
+down/gate_up paths. The routing skew is large: roughly 80-105 tiny experts
+(1-16 rows), 10-80 mid experts (17-128 rows), and 10-17 big experts
+(129-1024 rows) per layer. Fused down now accepts `N > 0`; tiny gate_up
+(`N <= 16`, IQ1_S/IQ2_*) is fused by default with f32 accumulation; tiny
+tiles use 128 threads; max fused N stays 128.
+
+Current checkpoint binary (`build stamp b3ed093d9`, working tree) measured
+`-fa off -r 3`: pp512 `41.21 +/- 0.80` t/s, pp1024 `53.03 +/- 0.19` t/s;
+one-chunk PPL `3.4652` (prior `3.4561`, CPU `3.4505`); `SOFT_MAX` backend
+tests `214/214`. Reverted: SITU/CTRL_TAIL native-exp/tanh fast math (PPL
+`3.4827`), exact MIX state buckets (neutral), fused max-N 256/1024
+(`53.91`/`49.53` vs `54.32` t/s), and the direct down epilogue experiment
+(never active under the routing skew). Full details, log paths, snapshots,
+and next steps are in `docs/development/inkling2-sycl-handoff.md`.
+
+## Tiny-expert grouped launch (2026-12-15, uncommitted continuation)
+
+The host per-expert loop was still issuing one fused launch per tiny expert
+(roughly 80-105 experts with 1-16 rows per layer, each launch underfilling
+the 80 EUs). Kept: `mmid_host_run::prepare` builds a persistent
+`ctx.mmid.tiny_tile_schedule` once per ids schedule; one
+`ggml_sycl_fused_dequant_gemm_tiny_grouped` launch runs all tiny experts with
+`BN=16`, `WG=128`, f32 accumulation. Gate_up packs from gathered F16 rows and
+down from gathered Q8_0 rows. `fg_simt_tile` stages B from all threads when
+`ROWS == WG` (the BN=16/WG=128 shape has no spare threads). The host tile list
+must live in the persistent MMID schedule because the tile-list host-to-device
+copy is asynchronous.
+
+Current binary (`~/.cache/llama-bins/tinygroup`, `libggml-sycl` hash
+`c7766ef6781e3a8c79e3bcdbf56c807555899a61ed6ed8e3d8c8d144cf05a7f6`) measured
+`-r 3 -fa off`: pp512 `46.50 +/- 0.23` t/s, pp1024 `57.68 +/- 0.18` t/s;
+`-fa on` `-r 3`: pp512 `39.75 +/- 0.52`, pp1024 `46.91 +/- 0.28` t/s.
+One-chunk PPL `3.4664 +/- 0.62357`; completion answered
+`The capital of France is Paris.`; `GGML_SYCL_FG_SIMT_CHECK=1` p32 down check
+`rms_rel=4.6e-7`. Alternating `-r 1` pp1024 pair against the previous
+checkpoint: `56.89`/`57.00` vs `54.52`/`54.38` t/s (+4.5%). Reverted neutral
+experiments: grouping mid down experts (17-128 rows) and skipping packed-B
+zero padding. Full details and logs are in
+`docs/development/inkling2-sycl-handoff.md`.
+
 ## Remaining work
 
 | item | potential | effort |

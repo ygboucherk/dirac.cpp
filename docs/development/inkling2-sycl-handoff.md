@@ -1,0 +1,368 @@
+# Inkling 2 SYCL handoff and checkpoint (2026-12-15)
+
+This is the exhaustive handoff for the uncommitted working-tree optimization
+pass after `b3ed093d9`. It records the exact tree state, kept and reverted
+changes, measurements, logs, snapshots, build commands, and next steps. The
+session history is in `docs/development/inkling2-sycl-session.md`; the kernel
+notes are in `docs/development/inkling2-sycl.md`; the kernel notes and README
+still describe committed head `794a8fdd8` and are updated after committing.
+Nothing has been pushed.
+
+## Restart checklist
+
+1. `cd /home/yanis/git-repos/llama.cpp`
+2. Read this file and `docs/development/inkling2-sycl-session.md` sections
+   `Working-tree optimization pass (2026-12-15, uncommitted)` and
+   `Tiny-expert grouped launch (2026-12-15, uncommitted continuation)`.
+3. Check `git status --short` and `git diff --check`. At checkpoint time:
+   eight code files and `inkling2-sycl-session.md` were modified, and this
+   handoff file was untracked. Base HEAD was `b3ed093d9`.
+4. Source the oneAPI environment before running or rebuilding:
+   `source /opt/intel/oneapi/setvars.sh`.
+5. Rebuild if needed with
+   `cmake --build build-sycl -j2 --target llama-bench` (use `-j4` only
+   when memory is quiet; keep one model process at a time).
+6. Current build and `~/.cache/llama-bins/tinygroup` should have the same
+   hashes (checked after the tiny-expert grouping pass):
+   - `libggml-sycl.so.1.0.0`:
+     `c7766ef6781e3a8c79e3bcdbf56c807555899a61ed6ed8e3d8c8d144cf05a7f6`
+   - `llama-bench`:
+     `dda9c676a39a3aed9d2725b24aae01ebde6eecce718f4ab23531d92047b19a8c`
+   The earlier `~/.cache/llama-bins/checkpoint` snapshot has
+   `libggml-sycl.so.1.0.0` hash
+   `570a979c550325dc67784b12d1b7bca0b1f04f16de044b841ce9746c87263dc6`.
+7. If the tree is lost, `~/.cache/llama-bins/checkpoint_uncommitted.patch`
+   contains the code diff and the untracked handoff file. It is a backup,
+   not a commit. Do not apply it on top of an already-dirty tree.
+8. Do not apply `~/.cache/llama-bins/pre_direct.patch`; it is a stale
+   pre-direct-epilogue experiment snapshot and was left in the cache only
+   for history.
+
+## Repository and build state
+
+- Repo: `/home/yanis/git-repos/llama.cpp`, branch `chasing-gigaflops`.
+- Base/HEAD: `b3ed093d9` (`docs : fix Inkling SYCL audit wording`).
+- Recent commits: `4d8c9b781` README head refresh, `be38497b7` attention/glue
+  docs, `794a8fdd8` attention/glue code, `fd2adb6e9` docs audit follow-up.
+- Uncommitted code files:
+  - `ggml/src/ggml-sycl/ggml-sycl.cpp` (+106 / -27 lines in diff)
+  - `ggml/src/ggml-sycl/fused-gemm.cpp` (+156 / -11)
+  - `ggml/src/ggml-sycl/fused-gemm.hpp` (+8)
+  - `ggml/src/ggml-sycl/common.hpp` (+1)
+  - `ggml/src/ggml-sycl/inkling2.cpp` (+58 / -38)
+  - `ggml/src/ggml-sycl/softmax.cpp` (+55 / -16)
+  - `ggml/src/ggml-sycl/softmax.hpp` (+1)
+  - `src/llama-graph.cpp` (+1 / -3)
+- Uncommitted docs:
+  - `docs/development/inkling2-sycl-session.md` (+49)
+  - `docs/development/inkling2-sycl-handoff.md` (new, untracked)
+- No push for this pass.
+- Build: `build-sycl`, oneDNN 2026.1, SYCL compiler 2026.2, Release.
+  Build macros in the benchmark log:
+  `GGML_SYCL_DNNL: yes`, `GGML_SYCL_F16: yes`,
+  `GGML_SYCL_SUPPORT_XMX: yes` (runtime has no XMX combos),
+  `GGML_SYCL_GRAPH: yes` but `GGML_SYCL_ENABLE_GRAPH: 0` at runtime,
+  `GGML_SYCL_SUPPORT_LEVEL_ZERO_API: no`, `GGML_SYCL_SUPPORT_VMM: yes`.
+- Device: Intel Iris Xe Graphics, 80 EU, max work-group 512, sub-group 32,
+  7051M global, driver `1.15.38646+4`; host i5-1235U, 7.5 GiB RAM, 12 MiB
+  shared L3, no XMX.
+- Model: `/home/yanis/models/Inkling-2-Mini-UD-IQ1_S.gguf`, 7.22 GiB,
+  26.07 B params, IQ1_S, 24 physical layers, loop over 6..17 x3, 128 experts,
+  top-8.
+- Ring: 3 slots, depth 2, 1221.70 MiB `SYCL0_shared`, direct fill.
+- Benchmark binary build stamp: `b3ed093d9 (12793)`. The build stamp is the
+  HEAD commit, not the dirty working tree; the hashes above identify the dirty
+  source build.
+
+## Kept working-tree changes
+
+1. Plain `SOFT_MAX -> MUL_MAT` F16 fusion for the Inkling manual attention
+   KQV path.
+   - `ggml_sycl_try_soft_max_mul_mat_fused` in `ggml-sycl.cpp` catches a
+     `SOFT_MAX` node immediately followed by `MUL_MAT`, checks single use and
+     the batched KQV layout, writes F16 probabilities into a pool buffer, and
+     calls `ggml_sycl_mul_mat_batched_sycl` with an F16 src1 view.
+   - `ggml_sycl_op_soft_max_to_f16` in `softmax.cpp` and its declaration in
+     `softmax.hpp` bypass the F32 softmax output for this path; the existing
+     `ggml_sycl_op_soft_max_add_to_f16` shares the validation helper.
+   - Why: Inkling folds the relative bias into `kq_mask` before
+     `build_attn_mha`, and the RELBIAS fusion consumes the `ADD`; the old
+     `ADD + SOFT_MAX` fusion never fired for Inkling `-fa off`.
+2. F16 relative-bias/mask tensor for `-fa off`.
+   - `src/llama-graph.cpp` always casts `kq_mask` to F16 after the combined
+     relative-bias add, not only under `cparams.flash_attn`.
+   - RELBIAS already supports an F16 destination; softmax already supports an
+     F16 mask. This halves mask traffic for `-fa off` and removes the F32
+     mask path.
+   - `softmax.cpp` vector-loads F16 masks (`mask_vec4_f16`) and vector-stores
+     F16 outputs when aligned.
+3. Inkling RELBIAS kernel in `inkling2.cpp`.
+   - `KV_TILE` raised from 4 to 16.
+   - Mask values are loaded once into `mask_v[KV_TILE]`; tiles where every
+     valid column has a negative-infinite mask skip row/table loads and the
+     dot entirely and emit the mask value.
+   - Output uses a vector store for aligned full tiles for both F16 and F32
+     destinations.
+4. Wide-row softmax block sizing in `softmax.cpp`.
+   - When `vec4` is usable and `ncols > max_block_size`, `nth` is sized from
+     `ncols / 4` instead of `ncols`; `ncols=1024` now launches 256 active
+     `vec4` threads instead of 512 threads with half idle.
+5. Host MMID activation pre-gather in `ggml-sycl.cpp`
+   (`mmid_host_run::run_per_expert`).
+   - `src1_expert` is sized for all `n_valid_rows`; one gather kernel copies
+     all routed rows into the expert-major contiguous buffer, and the expert
+     loop slices it at `expert_row_offset * gather_row_size`.
+   - Removes one gather launch per active expert (hundreds to thousands of
+     launches per pass) while preserving the F16 activation cache for gate_up
+     and the compact output path.
+6. Expert-routing-skew handling in `fused-gemm.cpp`.
+   - `fg_simt_shape_ok` now accepts `N > 0` instead of `N > 16`.
+   - Down Q2_0/NVFP4 with Q8_0 activation uses fused f32-accumulating SIMT
+     for `N` 1..128 instead of falling back to a full F16 weight temp plus
+     oneDNN for `N <= 16`.
+   - Small gate_up experts (`N <= 16`, IQ1_S/IQ2_XXS/IQ2_XS/IQ2_S, F16 src1)
+     use the fused f32 route by default.
+   - `fg_fused_run_simt` uses `acc_f32 = src1_type == GGML_TYPE_Q8_0 || tiny`
+     where `tiny = N <= 16`. Tiny tiles launch 128 threads (64 rows) instead
+     of 256 threads (128 rows); `N > 16` keeps 256 threads and max fused-N is
+     still 128.
+7. Grouped tiny-expert SIMT launch (`fused-gemm.cpp`, `ggml-sycl.cpp`).
+   - `mmid_host_run::prepare` builds `ctx.mmid.tiny_tile_schedule` once per
+     ids schedule: every expert with 1-16 routed rows gets one tile. The list
+     lives in the persistent MMID schedule because `queue::memcpy` of the tile
+     list from host memory is asynchronous; a local vector was freed too early
+     and produced garbage outputs.
+   - `ggml_sycl_fused_dequant_gemm_tiny_grouped` runs all tiny experts in one
+     `fg_simt_launch` with `BN=16`, `WG=128`, f32 accumulation, instead of one
+     underfilled launch per expert. Gate_up packs from the gathered F16 rows
+     (`fg_simt_pack_b_tiny_f16`); down packs from the gathered Q8_0 rows
+     (`fg_simt_pack_b_tiny_q8_0`). Tiny experts are skipped in the host
+     per-expert loop only when the grouped launch succeeds.
+   - `fg_simt_tile` now stages B from all threads when `ROWS == WG` (the
+     BN=16/WG=128 shape has no spare threads for B staging). Other shapes
+     keep the original split staging.
+   - Checked on p32 with `GGML_SYCL_FG_SIMT_CHECK=1`: down `rms_rel`
+     `4.6e-7`; PPL unchanged (`3.4664`).
+
+## Routing-skew discovery
+
+A temporary debug log from the host MMID prepare step showed strong skew in
+`expert_row_counts` on every layer. Typical numbers per layer at pp1024:
+
+- small experts with 1-16 rows: 80-105 experts, 56-354 rows total;
+- mid experts with 17-128 rows: 8-82 experts, 327-4431 rows total;
+- big experts with >128 rows: 8-18 experts, 3425-7783 rows total;
+- min 1-2 rows, max 466-1024 rows.
+
+This means the old width gate (`N > 16` for the fused down route) excluded
+nearly all tiny experts, and the max-N 128 gate excluded the big experts that
+hold most rows. Tiny experts previously fell back to a full F16 weight temp
+plus oneDNN for a handful of rows; tiny down and tiny gate_up are now fused.
+The log is `~/.cache/llama-bins/logs/dist_dbg.log` and the debug run log is
+`direct_dbg.log`; the debug print was removed from the checkpoint code.
+
+## Measurements
+
+Current binary (`~/.cache/llama-bins/tinygroup`), same host and ring,
+`-fa off` (logs `logs/tinygroup_bench_r3.log`,
+`logs/tinygroup_ppl.log`):
+
+| test | result |
+|---|---:|
+| pp512, `-r 3` | `46.50 +/- 0.23` t/s |
+| pp1024, `-r 3` | `57.68 +/- 0.18` t/s |
+| pp512, `-r 3`, `-fa on` | `39.75 +/- 0.52` t/s |
+| pp1024, `-r 3`, `-fa on` | `46.91 +/- 0.28` t/s |
+| one-chunk PPL (`ppl.txt`, `-c 256 --chunks 1`) | `3.4664 +/- 0.62357` |
+| completion check (`tinygroup_completion.log`) | `The capital of France is Paris.` |
+| `test-backend-ops test -o SOFT_MAX` | `214/214`, SYCL0 OK |
+
+The tiny-expert grouped launch adds +4.5% against the previous checkpoint in
+an alternating `-r 1` pp1024 pair: `56.89`/`57.00` t/s vs
+`54.52`/`54.38` t/s (`logs/ab_tinygroup.txt`). Against the committed README
+head at `794a8fdd8` (`-r 3 -fa off` `39.1`/`49.5`, `-fa on` `34.6`/`42.5`),
+the current `-r 3` table is about +18.9% / +16.5% at pp512/pp1024 with
+`-fa off` and +14.9% / +10.4% with `-fa on`. For completeness, the previous
+checkpoint binary (`~/.cache/llama-bins/checkpoint`) measured pp512 `41.21 +/- 0.80`,
+pp1024 `53.03 +/- 0.19` (`-fa off -r 3`), PPL `3.4652`, and `SOFT_MAX`
+`214/214` (`logs/checkpoint_bench_r3.log`).
+
+Useful earlier A/B in the same session before routing-skew fixes:
+`row2` snapshot pp1024 `-r 1` `50.14` t/s against `quickwins` snapshot
+`52.03` t/s (`ab_row2.log`, `ab_quickwins.log`). `-r 1` drifts 1-2 t/s
+between sessions and single runs can drift more; compare alternating pairs
+and report `-r 3`.
+
+Intermediate measurements kept in the logs:
+
+- `row2_pp1024_r3.log`: row 2 alone before later quick wins, `49.25 +/- 0.71`
+  t/s (no clear win at that point, kept for traffic/architecture correctness).
+- `row2b_pp1024_r1.log`: after F16 softmax store/mask vectorization, `49.68`.
+- `row14_pp1024_r1.log`: `49.97`; `row16_pp1024_r1.log`: `50.60`;
+  `row13_pp1024_r1.log`: `51.36`; `row13b_pp1024_r1.log`: `51.97`;
+  `row13c_pp1024_r1.log`: `52.27` (RELBIAS tile/skip progression).
+- `downsmall_pp1024_r1.log`: `53.83` (allow fused down N 1-16).
+- `gateupsmall_pp1024_r1.log`: `54.32` (fuse tiny gate_up f32).
+- `tinywg128_pp1024_r1.log`: `54.77` (128-thread tile for tiny).
+- `row2` / `quickwins` snapshots and their logs are in the cache for paired
+  A/B; logs are noisy, so re-run alternating pairs for decisions.
+
+## Tried, reverted, or left out
+
+- Native-exp/tanh fast math in SITU and CTRL_TAIL (`row15`): paired quick check
+  was `52.25` vs `51.87`, but one-chunk PPL rose to `3.4827`; reverted to
+  full-precision `sycl::tanh`/`sycl::exp`. Logs: `row15_pp1024_r1.log`,
+  `ppl_candidate.log`.
+- Exact MIX state-count template buckets 1..8: `52.11` vs `52.25` t/s,
+  neutral and added many template instances; reverted (`row9_pp1024_r1.log`).
+- Down fused max-N 256: `53.91` vs `54.32` t/s; max-N 1024: `49.53` t/s.
+  Reverted; max-N stays 128 (`downbig_pp1024_r1.log`).
+- Tiny tile with 64 threads: `54.26` t/s; 128 threads `54.77` t/s; using 128
+  threads for all N `53.43` t/s. Only tiny `N <= 16` keeps 128 threads.
+- Grouped mid-expert launch (17-128 rows, BN=32/WG=256 tiles) for down: paired
+  pp1024 `-r 1` `57.48`/`57.93` vs tiny-only `57.38`/`57.91` t/s, neutral;
+  reverted (`logs/ab_midgroup.txt`, `logs/midgroup_check.log`).
+- Skip zero-padding packed-B stores and loads in the tiny grouped path: paired
+  pp1024 `-r 3` `57.50`/`57.35` vs tiny-only `57.47`/`57.56` t/s, neutral;
+  reverted (`logs/ab_bpad_r3.txt`).
+- Direct down epilogue prototype (weighted accumulate into the final output
+  from the fused tile, skipping the compact down buffer and epilogue):
+  implemented and compiled, but never active because it required every active
+  expert to have 17-128 rows. The routing skew has tiny and big experts in
+  every layer. The prototype was removed from the checkpoint tree; a future
+  hybrid would need to handle tiny and big experts separately.
+- Dense K-slice (`ggml_sycl_dequantize_row_k_slice`) currently supports only
+  IQ1_S/IQ2_XXS/IQ2_XS/IQ2_S, not the dense Q8_0/K-quant/IQ3 types; not
+  attempted.
+- GQA batched-call reduction, control norm+matmul fusion, FA oneDNN/SDPA
+  rework, device-side MMID/MMQ-with-ids, compact gate_up SITU fusion, and
+  compact down epilogue hybrid remain open.
+
+## Audit item status
+
+From the audit table given to the user:
+
+| item | status in this checkpoint |
+|---:|---|
+| 1 host gate_up MMID per-expert loop | not attempted; XL, next big item |
+| 2 plain SOFT_MAX -> KQV F16 | kept and active for Inkling `-fa off` |
+| 3 F16 RELBIAS mask | kept; mask is F16 for `-fa off`; not fused into softmax |
+| 4 gate_up F16 temp | tiny experts now fused f32; big/mid still oneDNN K-slice |
+| 5 down SIMT re-decode | not attempted; max fused-N stays 128 |
+| 6 down compact buffer/epilogue | direct prototype removed; compact buffer still used |
+| 7 gate_up compact -> SITU | not attempted |
+| 8 `-fa on` SDPA/TILE path | not attempted |
+| 9 MIX exact state buckets | tried, neutral, reverted |
+| 10 dense K-slice/tuning | not attempted (K-slice types unsupported) |
+| 11 GQA batched calls | not attempted |
+| 12 control norm+matmul | not attempted |
+| 13 RELBIAS tiling/mask skip | kept: KV_TILE 16, all-dropped skip, vector store |
+| 14 softmax width block size | kept: `ncols/4` sizing for wide `vec4` rows |
+| 15 SITU/CTRL fast math | tried, reverted because PPL rose |
+| 16 per-expert gather launches | kept: one pre-gather per MMID |
+| 17 router weight norm | not attempted |
+
+Additional beyond-table fixes: tiny-N down/gate_up fused f32 route, 128-thread
+tiny tile, and one grouped launch for all tiny experts of an MMID, driven by
+the routing-skew finding.
+
+## Logs and artifacts
+
+Cache root: `~/.cache/llama-bins/`.
+
+- `tinygroup/`: full current `build-sycl/bin` copy; hashes match the current
+  build (`libggml-sycl.so.1.0.0`
+  `c7766ef6781e3a8c79e3bcdbf56c807555899a61ed6ed8e3d8c8d144cf05a7f6`,
+  `llama-bench`
+  `dda9c676a39a3aed9d2725b24aae01ebde6eecce718f4ab23531d92047b19a8c`).
+- `checkpoint/`: previous working-tree snapshot before tiny-expert grouping.
+- `row2/`: snapshot after only row 2 changes.
+- `quickwins/`: snapshot after rows 2, 3, 13, 14, 16 before routing-skew
+  changes and before fast-math revert.
+- `checkpoint_uncommitted.patch`: current `git diff` plus untracked handoff
+  file (regenerate after editing docs if needed).
+- `pre_direct.patch`: stale backup before the direct-epilogue experiment;
+  do not apply.
+- `logs/tinygroup_bench_r3.log`, `logs/tinygroup_bench_faon_r3.log`,
+  `logs/tinygroup_ppl.log`, `logs/tinygroup_completion.log`,
+  `logs/tinygroup_check_down.log`, `logs/ab_tinygroup.txt`: current evidence.
+- `logs/ab_midgroup.txt`, `logs/ab_bpad_r3.txt`, `logs/midgroup_check.log`,
+  `logs/bpad_check.log`: neutral experiments, reverted.
+- `logs/checkpoint_bench_r3.log`, `logs/checkpoint_ppl.log`,
+  `logs/checkpoint_softmax_tests.log`: previous checkpoint evidence.
+- `logs/quick_completion.log`: completion check during the earlier pass.
+- `logs/ab_row2.log`, `logs/ab_quickwins.log`: snapshot A/B evidence.
+- `logs/dist_dbg.log`, `logs/direct_dbg.log`: routing-skew debug evidence.
+- `logs/ppl_row2.log`, `logs/ppl_quickwins.log`,
+  `logs/ppl_check_quickwins.log`, `logs/ppl_candidate.log`: PPL evidence.
+- `logs/row2_pp1024_r3.log`, `row2b`, `row13`, `row13b`, `row13c`,
+  `row14`, `row15`, `row16`, `row9`, `downsmall`, `gateupsmall`,
+  `tinywg128`, `wg128all`, `downbig`, `direct_pp1024_r1.log`: experiment
+  screens.
+- `~/.cache/llama-bins/ppl.txt` (also `/tmp/opencode/ppl.txt`): 4 KB text
+  used for one-chunk PPL. `~/.cache/llama-bins/verify_prompt.txt` is the other
+  prompt helper. Both are copied into the cache.
+
+To run a snapshot binary, point `LD_LIBRARY_PATH` at the snapshot directory
+because the binary RUNPATH points at the active build directory:
+
+```sh
+source /opt/intel/oneapi/setvars.sh
+d=$HOME/.cache/llama-bins/quickwins
+LD_LIBRARY_PATH=$d:$LD_LIBRARY_PATH "$d/llama-bench" \
+  -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
+  -p 1024 -n 0 -ngl 99 -r 1 -fa off
+```
+
+## Reproduction commands
+
+```sh
+source /opt/intel/oneapi/setvars.sh
+cmake --build build-sycl -j2 --target llama-bench
+build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
+  -p 512,1024 -n 0 -ngl 99 -r 3 -fa off
+build-sycl/bin/llama-perplexity -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
+  -f /tmp/opencode/ppl.txt -c 256 --chunks 1 -ngl 99 -t 10 -fa off
+build-sycl/bin/test-backend-ops test -o SOFT_MAX
+```
+
+Completion check (use `--no-conversation` to avoid chat-template errors):
+
+```sh
+build-sycl/bin/llama-completion --no-conversation \
+  -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf -c 512 -ngl 99 -t 10 \
+  -n 24 --temp 0 \
+  --prompt "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the capital of France?<|end_message|><|message_model|><|content_text|>"
+```
+
+Runtime precautions:
+
+- Run only one model process at a time; concurrent/heavy runs have OOMed on
+  this 7.5 GiB host.
+- Check `cpu0` scaling max before trusting a slow run; a 400 MHz CPU0 cap
+  earlier produced 22-23.5 t/s. `intel_pstate` max_perf_pct 100 and
+  performance profile are expected.
+- GPU starts near 1.2 GHz / 12-13 W and settles near 1.0 GHz / 8 W at PL1;
+  longer pp2048 runs are the most sustained. Use `-r 3` and alternating pairs.
+- Do not run `git push` or open a PR. Commit only when the user explicitly asks;
+  nothing was pushed for this checkpoint.
+
+## Next steps after restart
+
+1. Final completion check on the tinygroup binary passed (`tinygroup_completion.log`);
+   `-fa on` `-r 3` pp512/pp1024 also passed (`39.75`/`46.91` t/s). pp2048 and
+   `-ub 2048` were not rerun on this binary yet.
+2. README currently still documents committed code `794a8fdd8`, not this
+   working tree. Update it only after deciding commit scope and updating the
+   kernel notes `docs/development/inkling2-sycl.md`.
+3. Decide whether to commit this pass or continue optimization. If continuing,
+   best next targets are:
+   - big down experts (>128 rows) still use oneDNN F16 temp;
+   - big gate_up experts still use oneDNN K-slice and compact gate_up/down
+     buffers are still F32 and unfused;
+   - host gate_up MMID / device-side MMID or MMQ-with-ids (XL);
+   - `-fa on` generic TILE path; oneDNN SDPA rejects sinks and per-head masks;
+   - remaining dense/control/GQA/softmax/dense-K-slice items from the audit.
+4. If a future experiment regresses, revert only that experiment and keep the
+   snapshot hashes/logs above. The current working tree can be restored from
+   `checkpoint_uncommitted.patch` plus the two docs if necessary.

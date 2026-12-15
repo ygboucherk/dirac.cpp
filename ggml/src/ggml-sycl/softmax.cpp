@@ -115,16 +115,35 @@ static void soft_max_f32(const float *         x,
     float max_val = sinks ? sk_val : -INFINITY;
     if (vec4) {
         const int n4 = ncols / 4;
+        const bool mask_vec4_f32 = mask && std::is_same_v<T, float> && (((uintptr_t) mask) % 16 == 0);
+        const bool mask_vec4_f16 = mask && std::is_same_v<T, sycl::half> && (((uintptr_t) mask) % 8 == 0);
 #pragma unroll
         for (int i = tid; i < n4; i += block_size) {
             const int col = 4*i;
             const sycl::float4 xv = *reinterpret_cast<const sycl::float4 *>(x + col);
             const sycl::float4 bv = bias ? *reinterpret_cast<const sycl::float4 *>(bias + col)
                                          : sycl::float4(0.0f);
-            for (int u = 0; u < 4; ++u) {
-                const float val = (xv[u] + bv[u])*p.scale + (mask ? slope*t2f32(mask[col + u]) : 0.0f);
-                vals[col + u] = val;
-                max_val       = sycl::max(max_val, val);
+            if (mask_vec4_f32) {
+                const sycl::float4 mv = *reinterpret_cast<const sycl::float4 *>(mask + col);
+                for (int u = 0; u < 4; ++u) {
+                    const float val = (xv[u] + bv[u])*p.scale + slope*mv[u];
+                    vals[col + u] = val;
+                    max_val       = sycl::max(max_val, val);
+                }
+            } else if (mask_vec4_f16) {
+                const sycl::vec<sycl::half, 4> mh = *reinterpret_cast<const sycl::vec<sycl::half, 4> *>(mask + col);
+                const sycl::float4 mv = mh.template convert<float, sycl::rounding_mode::automatic>();
+                for (int u = 0; u < 4; ++u) {
+                    const float val = (xv[u] + bv[u])*p.scale + slope*mv[u];
+                    vals[col + u] = val;
+                    max_val       = sycl::max(max_val, val);
+                }
+            } else {
+                for (int u = 0; u < 4; ++u) {
+                    const float val = (xv[u] + bv[u])*p.scale + (mask ? slope*t2f32(mask[col + u]) : 0.0f);
+                    vals[col + u] = val;
+                    max_val       = sycl::max(max_val, val);
+                }
             }
         }
     } else {
@@ -220,6 +239,10 @@ static void soft_max_f32(const float *         x,
             if constexpr (std::is_same_v<T_dst, float>) {
                 *reinterpret_cast<sycl::float4 *>(dst + col) = sycl::float4(
                     vals[col + 0]*inv_sum, vals[col + 1]*inv_sum, vals[col + 2]*inv_sum, vals[col + 3]*inv_sum);
+            } else if ((((uintptr_t) (dst + col)) % (4 * sizeof(T_dst))) == 0) {
+                *reinterpret_cast<sycl::vec<T_dst, 4> *>(dst + col) = sycl::vec<T_dst, 4>(
+                    static_cast<T_dst>(vals[col + 0] * inv_sum), static_cast<T_dst>(vals[col + 1] * inv_sum),
+                    static_cast<T_dst>(vals[col + 2] * inv_sum), static_cast<T_dst>(vals[col + 3] * inv_sum));
             } else {
 #pragma unroll
                 for (int u = 0; u < 4; ++u) {
@@ -341,7 +364,11 @@ static void soft_max_f32_sycl(const float *x, const T_mask *mask, const float *b
                       (uintptr_t) x % 16 == 0 && (uintptr_t) dst % 16 == 0 &&
                       (!bias || (uintptr_t) bias % 16 == 0);
 
-    while (nth < ncols_x && nth < max_block_size) nth *= 2;
+    if (vec4 && ncols_x > max_block_size) {
+        while (nth < ncols_x / 4 && nth < max_block_size) nth *= 2;
+    } else {
+        while (nth < ncols_x && nth < max_block_size) nth *= 2;
+    }
     if (nth>max_block_size) nth = max_block_size;
 
     const dpct::dim3 block_dims(nth, 1, 1);
@@ -511,6 +538,19 @@ static void ggml_sycl_op_soft_max_impl(ggml_backend_sycl_context & ctx, const gg
     ggml_sycl_op_soft_max_impl_typed<float>(ctx, dst, src0, bias, (float *) dst->data);
 }
 
+static bool soft_max_to_f16_shared_ok(const ggml_tensor * sm) {
+    const ggml_tensor * a = sm->src[0];
+    if (!a || sm->op != GGML_OP_SOFT_MAX || sm->type != GGML_TYPE_F32 || a->type != GGML_TYPE_F32 ||
+        !ggml_are_same_shape(a, sm) || !ggml_is_contiguous(a) || a->nb[0] != sizeof(float)) {
+        return false;
+    }
+    const int id = get_current_device_id();
+    const size_t smpbo = ggml_sycl_info().devices[id].smpbo;
+    const size_t nbytes_shared = ((size_t) GGML_PAD(a->ne[0], WARP_SIZE) +
+        (size_t) (ggml_sycl_info().max_work_group_sizes[id] / WARP_SIZE)) * sizeof(float);
+    return nbytes_shared <= smpbo;
+}
+
 bool ggml_sycl_op_soft_max_add_to_f16(ggml_backend_sycl_context & ctx, ggml_tensor * add, ggml_tensor * sm,
                                       sycl::half * dst_f16) {
     if (!ctx.stream()) {
@@ -518,21 +558,20 @@ bool ggml_sycl_op_soft_max_add_to_f16(ggml_backend_sycl_context & ctx, ggml_tens
     }
     const ggml_tensor * a = add->src[0];
     const ggml_tensor * b = add->src[1];
-    if (!a || !b || sm->src[0] != add || sm->op != GGML_OP_SOFT_MAX || sm->type != GGML_TYPE_F32 ||
-        a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 || !ggml_are_same_shape(a, sm) ||
-        !ggml_are_same_shape(b, sm) || !ggml_is_contiguous(a) || !ggml_is_contiguous(b) ||
-        a->nb[0] != sizeof(float) || b->nb[0] != sizeof(float)) {
-        return false;
-    }
-    const int id = get_current_device_id();
-    const size_t smpbo = ggml_sycl_info().devices[id].smpbo;
-    const int64_t ncols = a->ne[0];
-    const size_t nbytes_shared = ((size_t) GGML_PAD(ncols, WARP_SIZE) +
-        (size_t) (ggml_sycl_info().max_work_group_sizes[id] / WARP_SIZE)) * sizeof(float);
-    if (nbytes_shared > smpbo) {
+    if (!a || !b || sm->src[0] != add || !soft_max_to_f16_shared_ok(sm) ||
+        b->type != GGML_TYPE_F32 || !ggml_are_same_shape(b, sm) ||
+        !ggml_is_contiguous(b) || b->nb[0] != sizeof(float)) {
         return false;
     }
     ggml_sycl_op_soft_max_impl_typed<sycl::half>(ctx, sm, a, (const float *) b->data, dst_f16);
+    return true;
+}
+
+bool ggml_sycl_op_soft_max_to_f16(ggml_backend_sycl_context & ctx, ggml_tensor * sm, sycl::half * dst_f16) {
+    if (!ctx.stream() || !soft_max_to_f16_shared_ok(sm)) {
+        return false;
+    }
+    ggml_sycl_op_soft_max_impl_typed<sycl::half>(ctx, sm, sm->src[0], nullptr, dst_f16);
     return true;
 }
 
