@@ -962,11 +962,14 @@ K-split is now rejected; the remaining double-digit structural candidates are
 device-side MMID/MMQ-with-ids prefill (XL) and cross-queue overlap (blocked by
 the driver). The previous README head table at `722a43d4c` (before the
 `4969c2a5a` K-slice default and `794a8fdd8`; the K-slice pair adds +1.2-1.3%
-at pp512/pp1024) was 43.0 t/s at pp1024 (42.4 at `49549bdd2`); the current
-README table at `794a8fdd8` (`-r 3`) is `-fa off` pp512/1024/2048/`-ub 2048`
+at pp512/pp1024) was 43.0 t/s at pp1024 (42.4 at `49549bdd2`); the
+`794a8fdd8` table was `-fa off` pp512/1024/2048/`-ub 2048`
 `39.1`/`49.5`/`45.9`/`48.0` and `-fa on` `34.6`/`42.5`/`37.3`/`40.7` t/s.
-The `-r 1` reference after `794a8fdd8` is pp512/pp1024 `39.48`/`49.78` t/s
-`-fa off` and pp1024 `41.99` t/s `-fa on`. The post-head compact/caching folds are worth
+The README table at `eede54100` (`-r 3`) is `-fa off` pp128/256/512/1024/
+2048/`-ub 2048` `22.4`/`34.8`/`45.7`/`56.7`/`54.5`/`58.0` and `-fa on`
+`21.3`/`32.3`/`39.5`/`46.4`/`41.3`/`44.6` t/s. The `-r 1` reference after
+`794a8fdd8` is pp512/pp1024 `39.48`/`49.78` t/s `-fa off` and pp1024 `41.99`
+t/s `-fa on`. The post-head compact/caching folds are worth
 roughly 1-4% in same-session pairs (individual kept pairs: gate cache +2.1%,
 scale fold +1.0%, epilogue +0.65%; not additive). The 3 TFLOPS peak is not
 reachable without XMX or a better GEMM kernel.
@@ -980,9 +983,11 @@ reachable without XMX or a better GEMM kernel.
   `f339f9823` did not change the default path (`7a2fed4f3` gave one pp1024 at
   40.58 t/s). The K-slice is now default with F32/F16 src1
   (`GGML_SYCL_GATEUP_KSLICE=0` disables it); the README head table is
-  refreshed at `794a8fdd8` (`-r 3`, `-fa off` pp512/1024/2048/`-ub 2048`
-  `39.1`/`49.5`/`45.9`/`48.0`, `-fa on` `34.6`/`42.5`/`37.3`/`40.7` t/s), and
-  the K-slice pair adds +1.2-1.3% at pp512/pp1024. The `794a8fdd8` `-r 1`
+  refreshed at `eede54100` (`-r 3`, `-fa off` pp128/256/512/1024/2048/
+  `-ub 2048` `22.4`/`34.8`/`45.7`/`56.7`/`54.5`/`58.0`, `-fa on`
+  `21.3`/`32.3`/`39.5`/`46.4`/`41.3`/`44.6` t/s; the previous `794a8fdd8`
+  table was `39.1`/`49.5`/`45.9`/`48.0` and `34.6`/`42.5`/`37.3`/`40.7`),
+  and the K-slice pair adds +1.2-1.3% at pp512/pp1024. The `794a8fdd8` `-r 1`
   reference is pp512/pp1024 `39.48`/`49.78` t/s `-fa off` and pp1024 `41.99`
   t/s `-fa on`.
 - The post-head trial pass after `881f5e3eb` (gate_up F16 activation cache,

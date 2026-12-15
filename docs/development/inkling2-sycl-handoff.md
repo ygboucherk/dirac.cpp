@@ -5,8 +5,8 @@ pass after `b3ed093d9`. It records the exact tree state, kept and reverted
 changes, measurements, logs, snapshots, build commands, and next steps. The
 session history is in `docs/development/inkling2-sycl-session.md`; the kernel
 notes are in `docs/development/inkling2-sycl.md`; the kernel notes and README
-still describe committed head `794a8fdd8` and are updated after committing.
-Nothing has been pushed.
+were refreshed for `eede54100` in the follow-up docs change. Nothing has been
+pushed.
 
 ## Restart checklist
 
@@ -352,9 +352,9 @@ Runtime precautions:
 1. Final completion check on the tinygroup binary passed (`tinygroup_completion.log`);
    `-fa on` `-r 3` pp512/pp1024 also passed (`39.75`/`46.91` t/s). pp2048 and
    `-ub 2048` were not rerun on this binary yet.
-2. README currently still documents committed code `794a8fdd8`, not this
-   working tree. Update it only after deciding commit scope and updating the
-   kernel notes `docs/development/inkling2-sycl.md`.
+2. README and the kernel notes now carry the `eede54100` `-r 3` tables
+   (`logs/readme_off.log`, `readme_off_ub2048.log`, `readme_on.log`,
+   `readme_on_ub2048.log`); the docs change is uncommitted until asked.
 3. Decide whether to commit this pass or continue optimization. If continuing,
    best next targets are:
    - big down experts (>128 rows) still use oneDNN F16 temp;

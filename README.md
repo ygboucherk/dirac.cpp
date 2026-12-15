@@ -4,9 +4,9 @@
 
 Full model (`Inkling-2-Mini-UD-IQ1_S.gguf`, 7.22 GiB, 26.07 B), one
 whole-layer ring (dense + experts), depth 2 (3 slots, 1221.70 MiB
-`SYCL0_shared`), measured at code `794a8fdd8` (docs head at measurement `be38497b7`;
-the binary build stamp reports `be38497b7`) with the per-head flash-attention
-patch and the 8-row llama-bench output cap, direct fill:
+`SYCL0_shared`), measured at code `eede54100` (the binary build stamp reports
+`eede54100`) with the per-head flash-attention patch and the 8-row
+llama-bench output cap, direct fill:
 
 ```sh
 source /opt/intel/oneapi/setvars.sh
@@ -14,52 +14,53 @@ build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
   -p <N> -n 0 -ngl 99 -r 3 -fa off,on
 ```
 
-The default route is the fused down plus the library/K-slice gate_up. The host
-gate_up MMID uses the K-slice slab path by default when the width and type gates
-pass (`GGML_SYCL_GATEUP_KSLICE=0` disables it; unset or `=1` enables it); it
-supports F32 and F16 src1, so it engages with the F16 activation cache. The
-tables below are measured at code `794a8fdd8` (`-r 3`) and include the
-K-slice default (`4969c2a5a`), the attention/glue pass (`794a8fdd8`: wide-row
-shared-memory softmax, fused `ADD + SOFT_MAX -> KQV` F16, tiled Inkling glue,
-oneDNN exec caching), the post-head gate_up F16 activation cache, and the
-compact MMID output folds for the SITU and MoE epilogue consumers (`722a43d4c`,
-after `881f5e3eb`), which skip the 72 MiB scatter copies and the gate_up
-per-expert scale MUL where present. Rejected experiments
+The default route is the fused down, fused tiny gate_up (`N <= 16`, one
+grouped SIMT launch for all tiny experts), and the library/K-slice gate_up for
+wider experts. The host gate_up MMID uses the K-slice slab path by default when
+the width and type gates pass (`GGML_SYCL_GATEUP_KSLICE=0` disables it; unset or
+`=1` enables it); it supports F32 and F16 src1, so it engages with the F16
+activation cache. The tables below are measured at code `eede54100` (`-r 3`)
+and include the K-slice default (`4969c2a5a`), the attention/glue pass
+(`794a8fdd8`), the post-head gate_up F16 activation cache and compact MMID
+output folds (`722a43d4c`), and the `eede54100` pass: plain
+`SOFT_MAX -> MUL_MAT` F16 fusion for `-fa off`, F16 relative-bias masks,
+RELBIAS `KV_TILE=16` with mask-tile skipping and vector stores, vec4 wide-row
+softmax sizing, one routed-row pre-gather per MMID, fused tiny/mid expert
+routes, and the grouped BN=16 tiny-expert launch. Rejected experiments
 (64x64/128x64/64-row tiles, K-split partial-buffer tile, float B pack, partial
 half2, direct row-map dst writes, batched oneDNN, 128x64/256 fused tile,
-128x64 f32 down tile) are recorded in
-`docs/development/inkling2-sycl-session.md`.
+128x64 f32 down tile, fast SITU math, exact MIX buckets, fused max-N 256/1024,
+direct down epilogue, grouped mid experts, packed-B padding skip) are recorded
+in `docs/development/inkling2-sycl-session.md`.
 
 Flash attention off (`-fa off`):
 
 | test | t/s | non-reclaimable | total memory |
 |---|---:|---:|---:|
-| pp128 | 16.5 | 1333 MiB | 8726 MiB |
-| pp256 | 27.4 | 1382 MiB | 8775 MiB |
-| pp512 | 39.1 | 1568 MiB | 8961 MiB |
-| pp1024 | 49.5 | 2062 MiB | 9455 MiB |
-| pp2048 | 45.9 | 2598 MiB | 9991 MiB |
-| pp2048 -ub 2048 | 48.0 | 3586 MiB | 10979 MiB |
+| pp128 | 22.4 | 1333 MiB | 8726 MiB |
+| pp256 | 34.8 | 1382 MiB | 8775 MiB |
+| pp512 | 45.7 | 1568 MiB | 8961 MiB |
+| pp1024 | 56.7 | 2062 MiB | 9455 MiB |
+| pp2048 | 54.5 | 2598 MiB | 9991 MiB |
+| pp2048 -ub 2048 | 58.0 | 3586 MiB | 10979 MiB |
 
 Flash attention on (`-fa on`):
 
 | test | t/s | non-reclaimable | total memory |
 |---|---:|---:|---:|
-| pp128 | 15.8 | 1328 MiB | 8721 MiB |
-| pp256 | 25.3 | 1374 MiB | 8767 MiB |
-| pp512 | 34.6 | 1534 MiB | 8927 MiB |
-| pp1024 | 42.5 | 1925 MiB | 9318 MiB |
-| pp2048 | 37.3 | 2331 MiB | 9724 MiB |
-| pp2048 -ub 2048 | 40.7 | 3052 MiB | 10445 MiB |
+| pp128 | 21.3 | 1328 MiB | 8721 MiB |
+| pp256 | 32.3 | 1374 MiB | 8767 MiB |
+| pp512 | 39.5 | 1534 MiB | 8927 MiB |
+| pp1024 | 46.4 | 1925 MiB | 9318 MiB |
+| pp2048 | 41.3 | 2331 MiB | 9724 MiB |
+| pp2048 -ub 2048 | 44.6 | 3052 MiB | 10445 MiB |
 
-The attention/glue pass (`794a8fdd8`) raises `-fa off` pp512-1024 to
-39.1/49.5 t/s (and pp2048/`-ub 2048` to 45.9/48.0); the earlier post-head
-compact/caching pass (`722a43d4c`) was 38.1/43.0 against 37.4/42.4 at
-`49549bdd2` and 34.5/38.4 at `730ce1c9a`. The `-fa off` pp2048 row is 45.9
-t/s (35.5 at `722a43d4c`, 36.5 at `49549bdd2`, 36.2 in the `93865cad3`
-table); the `-fa on` pp2048 row is 37.3 (32.2 at `722a43d4c`, 31.5 at
-`49549bdd2`, 29.1 at `93865cad3`); and the `-fa off` pp2048 `-ub 2048` row is
-48.0 (32.0 at `722a43d4c`, 32.7 at `49549bdd2`, 36.3 at `93865cad3`). The
+The `eede54100` pass raises `-fa off` pp512-1024 to 45.7/56.7 t/s (and
+pp2048/`-ub 2048` to 54.5/58.0); the previous attention/glue pass (`794a8fdd8`)
+was 39.1/49.5 and 45.9/48.0, and the earlier post-head compact/caching pass
+(`722a43d4c`) was 38.1/43.0 against 37.4/42.4 at `49549bdd2` and 34.5/38.4 at
+`730ce1c9a`. The `-fa on` pp512/1024 rows are now 39.5/46.4 t/s (pp2048/
+`-ub 2048` 41.3/44.6), against 34.6/42.5 and 37.3/40.7 at `794a8fdd8`. The
 remaining spread is consistent with the session thermal/power state, not a
 footprint change: the iGPU starts near 1.2 GHz / 12-13 W and settles around
 1.0 GHz / 8 W once the package reaches PL1. A first run is a boost sample, a
@@ -70,10 +71,10 @@ sustained.
 its relative-position bias into a per-head F16 mask, which the SYCL TILE and
 VEC kernels now support. FA drops the materialized score matrix, so it saves
 memory, but on this iGPU the single-sequence prefill is slower than the oneDNN
-GEMM attention: -5% at pp128, -8% at pp256, -12% at pp512, -14% at pp1024,
--19% at pp2048, and -15% at pp2048 `-ub 2048`. Use `-fa off` for prefill speed
+GEMM attention: -5% at pp128, -7% at pp256, -13% at pp512, -18% at pp1024,
+-24% at pp2048, and -23% at pp2048 `-ub 2048`. Use `-fa off` for prefill speed
 and `-fa on` when memory is tight. The FA percentages compare on/off within
-this session; the `93865cad3` row comparison above is a different session.
+this session; earlier row comparisons above are different sessions.
 
 Measured on a Debian 13 laptop with an Intel Core i5-1235U (Iris Xe, 80 EU) and
 8 GB of DDR4, with `platform_profile=performance` (`powerprofilesctl get` =
@@ -83,16 +84,16 @@ the cap changes.
 
 The `pp2048 -ub 2048` row processes the prompt as one ubatch instead of two; it
 fits only with the output cap. On this build it is faster than the default
-with both FA off (48.0 vs 45.9 t/s) and FA on (40.7 vs 37.3 t/s); the larger
+with both FA off (58.0 vs 54.5 t/s) and FA on (44.6 vs 41.3 t/s); the larger
 compute buffer makes it the most memory-sensitive row.
 
 The ring is 1221.70 MiB in every run; the total grows with the compute
 buffers. Non-reclaimable is the ring plus the pinned host and device compute and
 context buffers, excluding the mmap model (`CPU_Mapped`). The host has 7.5 GiB
 of RAM, so the model stays mmap-backed and the runs remain sensitive to memory
-pressure. Repeat runs spread by up to about +/-0.6 t/s in this set; pp1024
-and pp2048 FA off are the noisiest.
-Across sessions the same pp512 FA off test has ranged 31.4-39.5 t/s, so
+pressure. Repeat runs spread by up to about +/-0.7 t/s in this set; pp512 and
+pp2048 FA off are the noisiest.
+Across sessions the same pp512 FA off test has ranged 31.4-45.7 t/s, so
 compare configurations back to back. The first rep of a run is a boost sample;
 airflow/fan and the package power limit set the sustained clock, so prefer
 `-r 3` and compare at the same thermal state.
@@ -116,9 +117,11 @@ reproducibility.
 The MoE down projection is the default SIMT fused route. It decodes the
 Q2_0/NVFP4 weight inside the 128x32 tile with an f32 accumulator and a Q8_0 B
 pack, so the down's F16 weight temp and dequant kernel are gone; it removes
-65 GB of the pass's F16 temp and is neutral in time. The gate/up experts
-(IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S) are the opt-in route
-(`GGML_SYCL_FG_SIMT=1`), with the half2 accumulator.
+65 GB of the pass's F16 temp and is neutral in time. Tiny gate/up experts
+(IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S with `N <= 16`) are also fused by default with
+f32 accumulation, and all tiny experts of an MMID run in one grouped BN=16
+SIMT launch. Wider gate/up experts stay on the library/K-slice route unless
+`GGML_SYCL_FG_SIMT=1`, which uses the half2 accumulator.
 `GGML_SYCL_FG_HALF_DECODE=1` selects the half2 A-decode arithmetic; it is off
 by default because it moves the PPL to 5.9432 against 5.8986 for f32.
 
@@ -127,10 +130,14 @@ MMID row copies, the softmax, the elementwise add/mul, the L2 clip, the
 concat and the unary-mul gate are vectorized. `794a8fdd8` adds tiled
 RELBIAS/CONV, fused conv state with a halo in-place alias path, MIX state
 buckets and warp reductions, SITU 2D indexing, a shared-memory compact MoE
-epilogue cache, and oneDNN exec caching. In one earlier session/build the
-opt-in gate_up `FG_SIMT` route was ahead of the library at pp512 (34.7 vs
-34.2) and the grouped pp256 was 28.3; the head table above is the default
-route (down fused, library/K-slice gate_up).
+epilogue cache, and oneDNN exec caching. `eede54100` adds fused
+`SOFT_MAX -> MUL_MAT` F16 for `-fa off`, F16 relative-bias masks, RELBIAS
+`KV_TILE=16` with mask-tile skipping and vector stores, vec4 wide-row softmax
+sizing, one routed-row pre-gather per MMID, fused tiny/mid expert routes, and
+the grouped tiny-expert launch. In one earlier session/build the opt-in
+gate_up `FG_SIMT` route was ahead of the library at pp512 (34.7 vs 34.2) and
+the grouped pp256 was 28.3; the head table above is the default route (fused
+down, grouped fused tiny gate_up, library/K-slice wide gate_up).
 The softmax float4 passes `test-backend-ops -o SOFT_MAX` (214/214) with the
 per-token sink fix; the CPU one-element sink branch was fixed so the backend
 test passes too. Wide rows now use shared-memory softmax values and the
@@ -172,7 +179,7 @@ pp512 33.80 vs 34.07, pp1024 37.06 vs 37.05). With the post-head gate_up F16
 activation cache (`722a43d4c`) it measured slower (42.41 vs 43.14 t/s), so it
 stays opt-in and off by default. The `-r 3` rows here are from an older session
 and lower than the current head table at pp1024 and pp2048 (35.66/31.03
-against 49.5/45.9); the session is slower, and an earlier full-table session
+against 56.7/54.5); the session is slower, and an earlier full-table session
 measured the default path at 36.32/30.85, also below the head table. The down
 projection is the default fused route now: the head table above includes it,
 it removes 65 GB of F16 temp, and it is neutral in time. The grouped variant

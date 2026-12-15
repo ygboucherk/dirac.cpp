@@ -189,11 +189,11 @@ The looped model uses `ggml_flash_attn_ext_rows`. The SYCL FA path gathers the
 K/V rows named by the row list into contiguous F16 buffers before the dense
 kernel. The per-head mask patch makes `-fa auto` enable FA for this model; the
 gather is correct, but FA is slower than the manual oneDNN attention path at
-pp1024: the current README head table at `794a8fdd8` has `49.5` vs `42.5` t/s
-(about -14%); the earlier `722a43d4c` table showed -12% (`43.0` vs `37.7`),
-and the `-r 1` reference after `794a8fdd8` is `49.78` vs `41.99` (about
--16%). Use `-fa off` for prefill speed and `-fa on` only when memory is
-tight.
+pp1024: the current README head table at `eede54100` has `56.7` vs `46.4` t/s
+(about -18%); the previous `794a8fdd8` table had `49.5` vs `42.5` (about
+-14%), the earlier `722a43d4c` table showed -12% (`43.0` vs `37.7`), and the
+`-r 1` reference after `794a8fdd8` is `49.78` vs `41.99` (about -16%). Use
+`-fa off` for prefill speed and `-fa on` only when memory is tight.
 
 ## Parallel prefetch
 
@@ -265,12 +265,13 @@ table was 36.0/40.7/33.8/30.8 off and 32.4/35.8/30.7/30.9 on. The `+3%` for
 GPU boost/PL1 state (near 1.2 GHz / 12-13 W at the start, ~1.0 GHz / 8 W
 sustained). An earlier `-r 3` run at `49549bdd2` gave 41.41 +/- 0.31 t/s at
 pp1024; the gate_up K-slice is now default with F16 src1 (see
-`inkling2-sycl-session.md`). After `794a8fdd8`, the `-r 3` README tables are
+`inkling2-sycl-session.md`). After `794a8fdd8`, the `-r 3` README tables were
 `-fa off` pp512/1024/2048/`-ub 2048` `39.1`/`49.5`/`45.9`/`48.0` t/s and
-`-fa on` `34.6`/`42.5`/`37.3`/`40.7` t/s; `-ub 2048` is now faster than the
-default with both FA modes (48.0 vs 45.9 off, 40.7 vs 37.3 on). The `-r 1`
-reference is pp512/pp1024 `39.48`/`49.78` t/s `-fa off` and pp1024 `41.99`
-t/s `-fa on`.
+`-fa on` `34.6`/`42.5`/`37.3`/`40.7` t/s. At `eede54100`, they are `-fa off`
+`45.7`/`56.7`/`54.5`/`58.0` t/s and `-fa on` `39.5`/`46.4`/`41.3`/`44.6` t/s;
+`-ub 2048` is faster than the default with both FA modes (58.0 vs 54.5 off,
+44.6 vs 41.3 on). The `-r 1` reference after `794a8fdd8` is pp512/pp1024
+`39.48`/`49.78` t/s `-fa off` and pp1024 `41.99` t/s `-fa on`.
 
 ## Output reserve (`n_outputs_max`)
 

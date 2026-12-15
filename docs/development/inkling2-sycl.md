@@ -126,8 +126,10 @@ of one half per column, which is worth about 1-3%.
 
 The MoE down (Q8_0 activation, Q2_0/NVFP4 weight) is the default fused route
 on a device without XMX (the SIMT fallback): no env, the Q8_0 B pack and the
-f32 accumulator. It removes the down's 65 GB
-F16 temp; the gate_up's 130 GB remains. The gate_up (F32/F16/BF16 activation)
+f32 accumulator. It removes the down's 65 GB F16 temp; the wide gate_up's
+130 GB remains. Tiny gate_up (IQ1_S/IQ2_XXS/IQ2_XS/IQ2_S with `N <= 16`) is
+also fused by default with f32 accumulation, and all tiny experts of an MMID
+run in one grouped BN=16 SIMT launch. Wider gate_up (F32/F16/BF16 activation)
 stays opt-in through `GGML_SYCL_FG_SIMT=1`, with the half2 accumulator. The
 down needs f32 accumulation: half2 over 16 K values derails the loop model's
 recurrent state (PPL 6562), while f32 gives PPL 5.8998 against 5.8943 eager.
@@ -158,8 +160,9 @@ tiled MMVQ path (N <= 32) at pp256. The grouped route alone is the best pp256
 (26.81);
 the combined config is 26.43 there and 33.09/35.96 at pp512/1024. Without the
 width gate the grouped route lost about 7% at pp1024 (34.83), which is why
-the gate exists. The grouped route stays behind its env; the MoE down is the
-only default fused route.
+the gate exists. The original grouped prototype stays behind its env; the
+default routes are now the fused down plus the grouped tiny-expert gate_up and
+down launch.
 
 The table predates the default down route; on the current build the base
 column already contains the fused down. The previous README head at `722a43d4c` (before
@@ -225,10 +228,13 @@ it. The concat dim1 copy is `float4`; the unary-mul gate is `float4`. The
 `ADD + SOFT_MAX` attention-bias and `MUL + L2_CLIP` chains are fused. The
 previous README head table at `722a43d4c` (pp1024 43.0 t/s; 42.4 at
 `49549bdd2`; earlier `e9d60ee9f` reference 40.7 t/s) predated the `4969c2a5a`
-K-slice default (+1.2-1.3% in pp512/pp1024 pairs); the README head table is
-now refreshed at `794a8fdd8` (`-r 3`, `-fa off` pp512/1024/2048/`-ub 2048`
-`39.1`/`49.5`/`45.9`/`48.0` t/s; `-fa on` `34.6`/`42.5`/`37.3`/`40.7` t/s).
-The `-r 1` reference is pp512/pp1024 `39.48`/`49.78` t/s `-fa off`, pp1024
+K-slice default (+1.2-1.3% in pp512/pp1024 pairs). The README head table is
+now refreshed at `eede54100` (`-r 3`, `-fa off` pp128/256/512/1024/2048/
+`-ub 2048` `22.4`/`34.8`/`45.7`/`56.7`/`54.5`/`58.0` t/s; `-fa on`
+`21.3`/`32.3`/`39.5`/`46.4`/`41.3`/`44.6` t/s). The previous `794a8fdd8`
+table was `-fa off` pp512/1024/2048/`-ub 2048` `39.1`/`49.5`/`45.9`/`48.0`
+t/s and `-fa on` `34.6`/`42.5`/`37.3`/`40.7` t/s. The `-r 1` reference
+after `794a8fdd8` is pp512/pp1024 `39.48`/`49.78` t/s `-fa off`, pp1024
 `41.99` `-fa on`.
 
 `794a8fdd8` also changes the Inkling glue: RELBIAS tiles four kv columns per
@@ -242,6 +248,18 @@ shared memory. `DnnlGemmWrapper` caches memory objects and passes exec args
 directly to `dnnl_primitive_execute`; the PD cache holds 512 entries. The
 128x64 f32 SIMT down tile with 32 N columns per thread measured `27.29` vs
 `39.58` t/s at pp512 and was reverted.
+
+`eede54100` adds plain `SOFT_MAX -> MUL_MAT` F16 fusion for `-fa off` (the
+RELBIAS path consumed the `ADD` that the old hook matched), F16 relative-bias
+masks, RELBIAS `KV_TILE=16` with all-dropped mask tiles skipped and vector
+stores, vec4 wide-row softmax sizing, one routed-row pre-gather per MMID,
+fused tiny/mid down and tiny gate_up routes with f32 accumulation and
+128-thread tiny tiles, and one grouped BN=16 SIMT launch for all tiny experts.
+Its `-r 3` table is in the README; one-chunk PPL is `3.4664` against `3.4652`
+at `794a8fdd8` (CPU `3.4505`), and the p32 down check has `rms_rel=4.6e-7`.
+Fast SITU math (`3.4827` PPL), exact MIX state buckets, fused max-N 256/1024,
+the direct down epilogue, grouped mid experts, and packed-B padding skip were
+neutral or regressed and were reverted.
 
 The fusion audit: the GLU is fused through `ggml_situ_split_q8_0` when the
 down weight is Q2_0 or NVFP4; all 48 layer executions of this model use those
@@ -407,12 +425,14 @@ Rejected experiments (do not retry; full measurements are in
   26.21/32.77/35.97; the A temp, Npad padding and pack/copy eat the GEMM win.
 - Grouped SIMT at N=64: about 1.8x behind the oneDNN F16 GEMM; the width gate
   stays at average 16.
-- Fused gate_up even with the new F16 activation cache: 42.41 vs 43.14 t/s,
-  so it stays `GGML_SYCL_FG_SIMT=1`. The 128x64/256-thread tile with 32 N
-  columns per thread (halves the per-expert weight decode) measured pp512
-  37.21 vs 37.07 t/s and pp1024 pairs averaging 42.53 vs 42.13 t/s; it keeps
-  the half2 accumulator accuracy cost and stays out. The K-slice F16 path
-  gives a similar or better win without that cost and is default.
+- Fused gate_up even with the new F16 activation cache was 42.41 vs 43.14 t/s
+  as a whole-width route, so wider gate_up stays `GGML_SYCL_FG_SIMT=1`; tiny
+  gate_up (`N <= 16`) is now fused by default with f32 accumulation. The
+  128x64/256-thread tile with 32 N columns per thread (halves the per-expert
+  weight decode) measured pp512 37.21 vs 37.07 t/s and pp1024 pairs averaging
+  42.53 vs 42.13 t/s; it keeps the half2 accumulator accuracy cost and stays
+  out. The K-slice F16 path gives a similar or better win without that cost
+  and is default.
 - Second queue / cross-queue overlap: the driver serializes submissions
   (probe 1.00x); a second-queue per-expert pipeline regressed. Fill-thread
   pinning and depth 3 were neutral; direct O_DIRECT into the shared bank fails
