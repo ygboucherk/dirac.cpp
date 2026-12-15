@@ -20,7 +20,8 @@ launch), fused gate_up for `N <= 16` on the IQ1_S/IQ2 expert types (also
 grouped the same way), and the library/K-slice gate_up for wider experts; big
 down experts above 128 rows use the library F16 route. The host gate_up MMID uses the K-slice slab path by
 default when the width and type gates pass (`GGML_SYCL_GATEUP_KSLICE=0`
-disables it; unset or `=1` enables it); it supports F32 and F16 src1, so it
+disables it; unset or `=1` enables it; `GGML_SYCL_GATEUP_KSLICE_MIN_N`
+defaults to 256 rows); it supports F32 and F16 src1, so it
 engages with the F16 activation cache. The tables below are measured at code
 `eede54100` (`-r 3`) and include the K-slice default (`4969c2a5a`), the attention/glue pass
 (`794a8fdd8`), the post-head gate_up F16 activation cache and compact MMID
@@ -69,11 +70,13 @@ footprint change: the iGPU starts near 1.2 GHz / 12-13 W and settles around
 `-r 3` run mixes boost and sustained, and the longer pp2048 rows are the most
 sustained.
 
-Uncommitted follow-up after `6c69fc8ab` (working tree; full table not rerun
-yet): `-r 3 -fa off` gives pp512 `46.67 +/- 0.13` and pp1024 `58.38 +/- 0.58`
-t/s, with one-chunk PPL `3.4464 +/- 0.61640`. The tables above remain the
-committed `eede54100` measurements; `-fa on`, pp128/256/2048, and the memory
-columns have not been rerun for the follow-up.
+Follow-up `38229340d` (full table not rerun yet): `-r 3 -fa off` gives pp512
+`46.67 +/- 0.13` and pp1024 `58.38 +/- 0.58` t/s, with one-chunk PPL
+`3.4464 +/- 0.61640`. The tables above remain the committed `eede54100`
+measurements; `-fa on`, pp128/256/2048, and the memory columns have not been
+rerun for the follow-up. This pass adds byte-balanced chunked ring fill, narrow
+tiny-expert tile buckets, gate_up K-slice default `> 256` rows, one 4D GQA
+matmul, shared RELBIAS table loads, and masked softmax-exp skipping.
 
 `-fa auto` is the default and now enables FA for this model. The model folds
 its relative-position bias into a per-head F16 mask, which the SYCL TILE and
@@ -131,7 +134,8 @@ temp, which does not hold under routing skew: big down experts above 128 rows
 still use the library F16 route. Tiny gate/up experts (IQ1_S, IQ2_XXS, IQ2_XS,
 IQ2_S with `N <= 16`) are also fused by default with f32 accumulation, and two
 or more tiny gate/up experts of an MMID run together in one grouped BN=16
-SIMT launch. Wider gate/up experts stay on the library/K-slice route unless
+SIMT launch; inside it each expert uses a 2/4/8/16-column bucket for its width.
+Wider gate/up experts stay on the library/K-slice route unless
 `GGML_SYCL_FG_SIMT=1`, which uses the half2 accumulator.
 `GGML_SYCL_FG_HALF_DECODE=1` selects the half2 A-decode arithmetic; it is off
 by default because it moves the PPL to 5.9432 against 5.8986 for f32.
@@ -145,7 +149,10 @@ epilogue cache, and oneDNN exec caching. `eede54100` adds fused
 `SOFT_MAX -> MUL_MAT` F16 for `-fa off`, F16 relative-bias masks, RELBIAS
 `KV_TILE=16` with mask-tile skipping and vector stores, vec4 wide-row softmax
 sizing, one routed-row pre-gather per MMID, fused tiny/mid expert routes, and
-the grouped tiny-expert launch. In one earlier session/build the opt-in
+the grouped tiny-expert launch. `38229340d` adds the byte-balanced chunked
+fill, narrow tiny-expert tile buckets, one 4D GQA matmul, shared RELBIAS table
+loads, masked softmax `-inf` exp skip, and the K-slice width default of 256
+rows. In one earlier session/build the opt-in
 gate_up `FG_SIMT` route was ahead of the library at pp512 (34.7 vs 34.2) and
 the grouped pp256 was 28.3; the head table above is the default route (fused
 down, grouped fused tiny gate_up, library/K-slice wide gate_up).

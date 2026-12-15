@@ -326,8 +326,9 @@ Tiny grouped experts use narrow column buckets (2/4/8/16) inside the BN=16
 kernel, so 1-4 row experts do not execute all 16 padded columns.
 Batched attention GQA uses one 4D broadcast oneDNN matmul instead of eight
 per-KV-head primitives. RELBIAS uses one warp per (token, kv tile) sharing the
-16 table rows across all heads. The softmax skips the native exp for entries
-masked to `-inf`.
+16 table rows across all heads when `n_rel % 4 == 0` (the old kernel remains
+for other `n_rel`). The softmax skips the native exp for entries masked to
+`-inf`.
 The MoE down projection is fused by default up to 128 rows: src1 is Q8_0 and
 the weight is Q2_0/NVFP4, so it uses the Q8_0 B pack and the f32 accumulator.
 It removes the down's F16 temp for those experts; big experts above 128 rows
@@ -341,8 +342,9 @@ and the grouped tiny launch; wider gate_up stays on oneDNN, and
 `GGML_SYCL_FG_SIMT=1` makes the wider route opt-in with half2. The gate_up
 K-slice slab path is default with F32
 or F16 src1 (unset or `GGML_SYCL_GATEUP_KSLICE=1` enables it,
-`GGML_SYCL_GATEUP_KSLICE=0` disables it), so it engages with the post-head F16
-activation cache below. The post-head audit pass also converts
+`GGML_SYCL_GATEUP_KSLICE=0` disables it) for experts wider than
+`GGML_SYCL_GATEUP_KSLICE_MIN_N` (default 256), so it engages with the post-head
+F16 activation cache below. The post-head audit pass also converts
 the F32 gate_up activation to F16 once per split (4.5 MiB / 4.7 MB for 1024
 tokens) and gathers F16 rows per expert.
 
@@ -878,9 +880,10 @@ The current defaults differ from this historical measurement:
 - Q2_0/NVFP4 fused-GEMM A-stages exist; Q8_0 B is dequantized to F32 before
   the grouped GEMM, gated on grouped support. On this Iris Xe (no XMX combo)
   the default down is the per-matmul fused SIMT route up to 128 rows (tiny
-  rows use the grouped BN=16 launch); big experts above 128 rows still fall
-  back to the library F16 route. Tiny gate_up is fused by default and grouped
-  across tiny experts; wider gate_up uses the library/K-slice route.
+  rows use the grouped BN=16 launch with narrow 2/4/8/16 column buckets); big
+  experts above 128 rows still fall back to the library F16 route. Tiny gate_up
+  is fused by default and grouped across tiny experts; wider gate_up uses the
+  library/K-slice route with the width gate default 256 rows.
 - FA row lists are gathered; use `-fa off` for prefill speed and `-fa on`
   only when memory is tight (the FA path is slower here; see README).
 

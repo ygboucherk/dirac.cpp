@@ -207,6 +207,14 @@ and fits L3, and the streaming object is the ~100 MB gathered `kq_b` output.
   split. About 7 GB/pass of gate_up scatter and 7 GB/pass of down scatter are
   removed, plus the gate_up scale MUL read/write when present; the compact
   75.5 MB (72 MiB) expert-major buffer is still written. Not re-tabulated.
+- `38229340d` adds byte-balanced chunked fill (no modeled GPU traffic change),
+  one 4D GQA matmul, masked softmax `-inf` exp skipping, and narrow tiny-expert
+  column buckets (less padded arithmetic). RELBIAS now shares its 16 table rows
+  across all heads per warp, reducing its L2 table reads, though the HBM table
+  traffic was already small. The gate_up K-slice width default is now 256 rows,
+  so experts with 17-256 rows materialize the full F16 temp instead of slabs;
+  the slab/L3 claim applies only above 256 rows. These changes are not
+  re-tabulated.
 
 ## Fusion audit
 

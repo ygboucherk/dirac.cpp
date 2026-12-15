@@ -169,8 +169,8 @@ grouped support. On an XMX device the down experts can use the grouped path; on
 the Iris Xe the XMX combos are 0x0. The MoE down is the fused per-matmul route
 by default for 1-128 rows on the no-XMX path (Q8_0 B pack, f32 accumulator);
 1-16 rows also run in the grouped BN=16 tiny-expert launch when there are at
-least two such experts, and big experts above 128 rows still fall back to the
-library F16 route. The Q2_0/NVFP4 gather
+least two such experts (using narrow 2/4/8/16 column buckets per expert width),
+and big experts above 128 rows still fall back to the library F16 route. The Q2_0/NVFP4 gather
 bits (15/16) stay off by default; the other gather bits only select the
 grouped/XMX path, and the Q2_0 grouped path is wrong on the loop model, so it
 declines. Tiny gate_up is fused by default; wider gate_up uses oneDNN/K-slice.
@@ -510,12 +510,13 @@ Consequences:
 - Enforce a full memory budget across the bank, KV cache, compute buffers,
   and the fill bounce buffers.
 - The direct fill uses one synchronous `pread` stream per fill thread; the drive
-  still has headroom, so a deeper queue (io_uring, or more fill threads) may
-  help.
+  still has headroom, so a deeper queue (io_uring) may help. Fill work is now
+  balanced by byte chunks across threads.
 - Improve the GPU expert GEMM: the default down is fused for 1-128 rows (two
-  or more tiny experts 1-16 share one grouped BN=16 launch); tiny gate_up is
-  fused and grouped the same way, while wider gate_up uses oneDNN with the default
-  K-slice (F32/F16 src1; `GGML_SYCL_GATEUP_KSLICE=0` disables it). Big down
+  or more tiny experts 1-16 share one grouped BN=16 launch with narrow column
+  buckets); tiny gate_up is fused and grouped the same way, while wider gate_up
+  uses oneDNN with the default K-slice for experts above 256 rows (F32/F16
+  src1; `GGML_SYCL_GATEUP_KSLICE=0` disables it). Big down
   experts (>128 rows) and wider gate_up are the remaining library fallbacks.
   The post-head pass removes the MMID dst scatter copies for the SITU and MoE
   epilogue consumers (and the gate_up per-expert scale MUL when present), and
@@ -523,11 +524,14 @@ Consequences:
   the plain `SOFT_MAX -> MUL_MAT` F16 path, F16 relative-bias masks, RELBIAS
   `KV_TILE=16` mask skipping/vector stores, vec4 wide-row softmax sizing, the
   one-shot routed-row pre-gather, and the grouped tiny-expert launch.
+  `38229340d` adds byte-balanced chunked fill, narrow tiny-expert column
+  buckets, one 4D broadcast GQA matmul, shared RELBIAS table loads, masked
+  softmax `-inf` exp skipping, and the K-slice width default of 256 rows.
   Remaining work is cache hints/fill pacing, dense tuning, attention/glue
   fusion, B-only prefetch and device-side MMID; K-split, 64-row/64x64/128x64
   tiles, float B pack, partial half2, direct dst writes, the 128x64/256 fused
-  tile, grouped mid experts and packed-B padding skip were rejected or
-  neutral (measurements in `inkling2-sycl-session.md`). Coalesced IQ dequant,
+  tile, grouped mid experts, packed-B padding skip, and the dense F16 weight
+  cache trial were rejected or neutral (measurements in `inkling2-sycl-session.md`). Coalesced IQ dequant,
   the PD cache and the gate_up activation cache are done.
 - Add a `test-backend-ops` case for non-contiguous q8_0 `MUL_MAT_ID` on Vulkan.
 

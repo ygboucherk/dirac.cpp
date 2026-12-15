@@ -24,7 +24,9 @@ F16, F16 relative-bias masks, RELBIAS `KV_TILE=16` with mask skipping and
 vector stores, vec4 wide-row softmax sizing, one-shot MMID routed-row
 pre-gather, fused tiny/mid expert routes, and the grouped tiny-expert launch.
 The benchmark/docs refresh is `43cb3300c`; the docs audit pass is `3482f8f54`;
-the second audit plus the measured Build (SYCL) README section is `ad01329df`.
+the second audit plus the measured Build (SYCL) README section is `ad01329df`;
+`6c69fc8ab` is the docs update with the SYCL prompt example and third audit;
+the S/M follow-up pass is `38229340d`.
 
 ## Start state
 
@@ -42,11 +44,14 @@ the second audit plus the measured Build (SYCL) README section is `ad01329df`.
   with docs follow-ups `d88491746` and `fd2adb6e9`; the attention/glue pass
   is `794a8fdd8`, with docs `be38497b7` and benchmark refresh docs `4d8c9b781`;
   the attention/glue/tiny-MoE pass is `eede54100`, with benchmark refresh
-  docs `43cb3300c`, docs audit `3482f8f54`, and second audit plus SYCL build
-  section `ad01329df`.
+  docs `43cb3300c`, docs audit `3482f8f54`, second audit plus SYCL build
+  section `ad01329df`, docs update `6c69fc8ab`, and S/M follow-up pass
+  `38229340d`.
 - Build `build-sycl`, oneDNN 2026.1, `GGML_SYCL_F16=ON`, `GGML_SYCL_DNNL=on`;
   at `794a8fdd8` the benchmark binary reported build stamp `be38497b7 (12791)`;
-  after the `eede54100` rebuild it reports `eede54100 (12794)`.
+  after the `eede54100` rebuild it reports `eede54100 (12794)`; the
+  `38229340d` working-tree build reports `6c69fc8ab (12798)` because the
+  binary was linked before the commit.
 
 ## The 350 GFLOPS audit
 
@@ -946,17 +951,17 @@ experiments: grouping mid down experts (17-128 rows) and skipping packed-B
 zero padding. Full details and logs are in
 `docs/development/inkling2-sycl-handoff.md`.
 
-## S/M follow-up pass (working tree after `6c69fc8ab`)
+## S/M follow-up pass (committed as `38229340d`)
 
-Kept in the working tree:
+Kept (committed as `38229340d`):
 - `src/llama-stream.cpp`: fill now chunks tensors into 4 MiB byte ranges and
   balances them by bytes across fill threads. The old tensor-count split gave
   worker 0 ~21.8 MiB and worker 1 ~221.3 MiB on a typical layer.
 - `fused-gemm.cpp`: the BN=16 tiny grouped launch dispatches to 2/4/8/16
   column buckets per expert width instead of computing all 16 padded columns.
 - `ggml-sycl.cpp`: gate_up K-slice width gate is now
-  `GGML_SYCL_GATEUP_KSLICE_MIN_N` with default 256 (previously >16); mid
-  experts below 256 rows use the single full F16 GEMM.
+  `GGML_SYCL_GATEUP_KSLICE_MIN_N` with default 256 (previously >16); experts
+  up to 256 rows use the single full F16 GEMM.
 - `gemm.hpp` / `ggml-sycl.cpp`: GQA QK and AV use one 4D broadcast oneDNN
   matmul (`gemm_gqa`) instead of eight per-KV-head primitives.
 - `inkling2.cpp`: RELBIAS uses one warp per (token, kv tile) with the 16 table
@@ -964,7 +969,8 @@ Kept in the working tree:
   `n_rel % 4 != 0`.
 - `softmax.cpp`: masked `-inf` entries skip the native exp call.
 
-Measured on the final working tree:
+Measured on the working tree before the commit (binary build stamp
+`6c69fc8ab (12798)`):
 - one-chunk PPL: `3.4464 +/- 0.61640` (prior `3.4664`, CPU `3.4505`).
 - `test-backend-ops test -o SOFT_MAX`: `214/214`.
 - `-r 3 -fa off`: pp512 `46.67 +/- 0.13`, pp1024 `58.38 +/- 0.58` t/s
@@ -974,7 +980,8 @@ Measured on the final working tree:
   ~`57.8-58.0` new t/s.
 
 Tried and not kept:
-- Dense weight F16 cache (`GGML_SYCL_DENSE_WCACHE_MIB=1400`): pp1024 `54.52`
+- Dense weight F16 cache trial (1400 MiB budget, trial env
+  `GGML_SYCL_DENSE_WCACHE_MIB`, removed with the revert): pp1024 `54.52`
   vs `56.92` t/s (-5.7%), reverted (memory pressure).
 - Compact gate_up F16 was assessed as net traffic worse without an F16 GEMM
   destination (F32 GEMM output + conversion adds a pass); left unchanged.
@@ -985,7 +992,7 @@ Tried and not kept:
 |---|---:|---|
 | Device-side MMID / MMQ-with-ids prefill | +5-10% | XL |
 | Out-of-order queue / second stream (blocked: the driver serializes submissions, probe 1.00x) | 0 | - |
-| Cache hints / fill pacing (`annotated_ptr`, `large_data`, fill threads) | +? | S-M |
+| Cache hints / fill pacing (`annotated_ptr`, `large_data`, fill threads) | +? | S-M (byte-balanced chunk fill done in `38229340d`) |
 | B-only prefetch / double buffer | +1-3% | M |
 | Gate/up pack dedup (8x) or the down GLU into the B pack | +1-2% | M |
 | Dense wide-N tile / oneDNN tuning | +2-4% | L |
@@ -1006,13 +1013,19 @@ Tried and not kept:
 | Partial half2 accumulation (widen every 4 or 8 K) for the fused tile | rejected: neutral (40.89 vs 40.78), accuracy risk | - |
 | Direct row-map dst writes from the fused tile | rejected: 40.94 vs 41.80 off (slower) | - |
 | Batched oneDNN | rejected: 9.37/11.94/12.46 vs 26.21/32.77/35.97 at pp256/512/1024 | - |
-| K-slice width gate (skip decode and N <= 16/32 prefill) | done; F16 src1 now supported and default | - |
+| K-slice width gate (skip decode and N <= 16/32 prefill) | done; F16 src1 now supported and default; default K-slice threshold is >256 rows in `38229340d` | - |
 | K-slice 4+5 superblock split (two GEMMs instead of three) | done; 41.72 vs 40.69 for 3-slice (`-r 1`, direct-dst build); default with F16 src1 (+1.2-1.3% pair) | - |
 | 128x64/256-thread fused tile (32 N cols per thread) | rejected: pp512 +0.4%, pp1024 +0.9%, keeps half2 accuracy cost | - |
 | 128x64 f32 SIMT down tile (32 N cols per thread) | rejected in `794a8fdd8`: 27.29 vs 39.58 t/s at pp512 (slower) | - |
 | Fix quantized src1 row offset in `ggml_sycl_op_mul_mat` (latent outside Inkling) | done (correctness) | - |
 | Q8_0 B pack: one work item per 32-value block (load block once) | done | - |
 | OneDNN PD/primitive cache | done | - |
+| Byte-balanced chunked stream fill | done in `38229340d` | - |
+| Tiny-expert narrow 2/4/8/16 column buckets | done in `38229340d` | - |
+| GQA QK/AV one 4D broadcast oneDNN matmul | done in `38229340d` | - |
+| RELBIAS head-shared table loads + masked softmax exp skip | done in `38229340d` | - |
+| Dense weight F16 cache trial | rejected: 54.52 vs 56.92 t/s, memory pressure; reverted | - |
+| Compact gate_up F16 | assessed: worse net traffic without F16 GEMM dst; not implemented | - |
 
 The audit leaves these scalar on purpose: the plain unary ops
 (sigmoid/log/clamp), `scale_f32`, and `k_sum_rows_f32`; `CTRL_NORM` is dead.
@@ -1043,13 +1056,16 @@ reachable without XMX or a better GEMM kernel.
   t/s); the previous `49549bdd2` table gave `42.4 +/- 0.34` t/s, and an
   earlier `-r 3` run at that code gave `41.41 +/- 0.31` t/s. Commits through
   `f339f9823` did not change the default path (`7a2fed4f3` gave one pp1024 at
-  40.58 t/s). The K-slice is now default with F32/F16 src1
-  (`GGML_SYCL_GATEUP_KSLICE=0` disables it); the README head table is
+  40.58 t/s). The K-slice is now default with F32/F16 src1 for experts above
+  `GGML_SYCL_GATEUP_KSLICE_MIN_N` (default 256 in `38229340d`;
+  `GGML_SYCL_GATEUP_KSLICE=0` disables it); the README head table is
   refreshed at `eede54100` (`-r 3`, `-fa off` pp128/256/512/1024/2048/
   `-ub 2048` `22.4`/`34.8`/`45.7`/`56.7`/`54.5`/`58.0`, `-fa on`
   `21.3`/`32.3`/`39.5`/`46.4`/`41.3`/`44.6` t/s; the previous `794a8fdd8`
   table was `39.1`/`49.5`/`45.9`/`48.0` and `34.6`/`42.5`/`37.3`/`40.7`),
-  and the K-slice pair adds +1.2-1.3% at pp512/pp1024. The `794a8fdd8` `-r 1`
+  and the K-slice pair adds +1.2-1.3% at pp512/pp1024. The follow-up
+  `38229340d` measured `-r 3 -fa off` pp512/pp1024 `46.67`/`58.38` t/s (full
+  table not rerun; README note added). The `794a8fdd8` `-r 1`
   reference is pp512/pp1024 `39.48`/`49.78` t/s `-fa off` and pp1024 `41.99`
   t/s `-fa on`.
 - The post-head trial pass after `881f5e3eb` (gate_up F16 activation cache,
@@ -1058,7 +1074,7 @@ reachable without XMX or a better GEMM kernel.
   README head run at that commit measured `42.96 +/- 0.17` t/s at pp1024 (`-r 3 -fa off`)
   and `38.08 +/- 0.17` t/s at pp512. An earlier cleaned-build run during host
   drift measured `41.74 +/- 0.12` t/s at pp1024.
-- Same pp512 FA off has ranged 31.4-39.5 t/s across sessions. The pp1024
+- Same pp512 FA off has ranged 31.4-46.7 t/s across sessions. The pp1024
   numbers drift by 1-2 t/s between sessions.
 - The GPU starts near 1.2 GHz / 12-13 W and settles around 1.0 GHz / 8 W at
   the package PL1. The first rep is a boost sample, the longer pp2048 rows
@@ -1075,11 +1091,11 @@ reachable without XMX or a better GEMM kernel.
   are from the multi-chunk `prompt2.txt` runs. The K-slice values are
   pre-cache one-chunk runs: baseline 6.7998/6.8094 against 6.7479/6.7524, with
   the direct check at ~7e-7 RMS relative error. The F16-src1 check is also
-  ~7.2-7.6e-7 RMS relative error; no fresh full-model PPL run was done for
-  the new default K-slice path. After `794a8fdd8`, one-chunk PPL on a 4 KB
+  ~7.2-7.6e-7 RMS relative error. After `794a8fdd8`, one-chunk PPL on a 4 KB
   text file (`-c 256 --chunks 1 -fa off`) was `3.4561` against CPU `3.4505`;
-  `test-backend-ops -o SOFT_MAX` is 214/214; no multi-chunk PPL rerun was
-  done. The controlled pair for the sink
+  `test-backend-ops -o SOFT_MAX` is 214/214; the `38229340d` working tree
+  measured one-chunk PPL `3.4464 +/- 0.61640` and `SOFT_MAX` `214/214`; no
+  multi-chunk PPL rerun was done. The controlled pair for the sink
   fix + float4 + folds is 5.8844 -> 5.8874 on `prompt2.txt` (`-c 256`); the
   sink fix is a small correction in practice. The differences are sum-order
   or dequant rounding, not kernel bugs. The half2 decode stays opt-in.

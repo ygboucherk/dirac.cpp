@@ -1,38 +1,48 @@
 # Inkling 2 SYCL handoff and checkpoint (2026-12-15)
 
-This is the checkpoint handoff for the optimization pass after `b3ed093d9`,
-committed as `eede54100` and followed by the benchmark/docs refresh
-`43cb3300c`, the docs audit `3482f8f54`, and the second audit plus SYCL build
-section `ad01329df`. It records the kept and reverted changes, measurements,
-logs, snapshots, build commands, and next steps. The session history is in
-`docs/development/inkling2-sycl-session.md`; the kernel notes are in
-`docs/development/inkling2-sycl.md`; the kernel notes and README carry the
-`eede54100` results. Nothing has been pushed.
+This is the checkpoint handoff for the optimization passes after `b3ed093d9`
+through `38229340d`: `eede54100` and its follow-up benchmark/docs refresh
+`43cb3300c`, docs audits `3482f8f54` and `ad01329df`, docs update `6c69fc8ab`,
+and the S/M follow-up pass `38229340d`. It records the kept and reverted changes,
+measurements, logs, snapshots, build commands, and next steps. The session
+history is in `docs/development/inkling2-sycl-session.md`; the kernel notes
+are in `docs/development/inkling2-sycl.md`; the kernel notes and README carry
+the `eede54100` results and the `38229340d` pp512/pp1024 note. Nothing has been
+pushed.
 
 ## Restart checklist
 
 1. `cd /home/yanis/git-repos/llama.cpp`
 2. Read this file and `docs/development/inkling2-sycl-session.md` sections
-   `Working-tree optimization pass (2026-12-15, committed as eede54100)` and
-   `Tiny-expert grouped launch (2026-12-15, committed as eede54100)`.
-3. Check `git status --short` and `git diff --check`. At the `ad01329df`
-   baseline the tree is clean; later docs audit edits may be uncommitted on
-   top of it. `eede54100` contains the code and checkpoint docs,
-   `43cb3300c` refreshes README and the active docs, `3482f8f54` is the first
-   docs audit pass, and `ad01329df` is the second audit plus the measured
-   Build (SYCL) README section. The pass base was `b3ed093d9`.
+   `Working-tree optimization pass (2026-12-15, committed as eede54100)`,
+   `Tiny-expert grouped launch (2026-12-15, committed as eede54100)`, and
+   `S/M follow-up pass (committed as 38229340d)`.
+3. Check `git status --short` and `git diff --check`. At `38229340d` the tree
+   is clean; later docs edits may be uncommitted on top of it. `eede54100`
+   contains the code and checkpoint docs, `43cb3300c` refreshes README and the
+   active docs, `3482f8f54` and `ad01329df` are docs audit passes (the latter
+   adds the measured Build (SYCL) README section), `6c69fc8ab` is the docs
+   update with the SYCL prompt example, and `38229340d` is the S/M follow-up
+   pass. The original pass base was `b3ed093d9`.
 4. Source the oneAPI environment before running or rebuilding:
    `source /opt/intel/oneapi/setvars.sh`.
 5. Rebuild if needed with
    `cmake --build build-sycl -j2 --target llama-bench` (use `-j4` only
    when memory is quiet; keep one model process at a time).
-6. The listed files in the current build and `~/.cache/llama-bins/tinygroup`
-   should have the same hashes (checked after the tiny-expert grouping pass):
+6. The current `build-sycl` (linked from the `38229340d` working tree before
+   the commit) has:
    - `libggml-sycl.so.1.0.0`:
-     `c7766ef6781e3a8c79e3bcdbf56c807555899a61ed6ed8e3d8c8d144cf05a7f6`
+     `f5d5c41473e8a4985869acc05639cd6df9833c74ea035c432bad790c32937909`
    - `llama-bench`:
      `dda9c676a39a3aed9d2725b24aae01ebde6eecce718f4ab23531d92047b19a8c`
-   The earlier `~/.cache/llama-bins/checkpoint` snapshot has
+   - `libllama.so.1.0.0`:
+     `2dda748c9bedd129d5fa95b012cb1b149a0f6843e5c6784a29bc117a9a258b6d`
+   `~/.cache/llama-bins/tinygroup` is the older `eede54100`-era snapshot
+   (`libggml-sycl.so.1.0.0`
+   `c7766ef6781e3a8c79e3bcdbf56c807555899a61ed6ed8e3d8c8d144cf05a7f6`,
+   `llama-bench`
+   `dda9c676a39a3aed9d2725b24aae01ebde6eecce718f4ab23531d92047b19a8c`);
+   the earlier `checkpoint/` snapshot has
    `libggml-sycl.so.1.0.0` hash
    `570a979c550325dc67784b12d1b7bca0b1f04f16de044b841ce9746c87263dc6`.
 7. `~/.cache/llama-bins/checkpoint_uncommitted.patch` is the historical diff
@@ -45,13 +55,14 @@ logs, snapshots, build commands, and next steps. The session history is in
 ## Repository and build state
 
 - Repo: `/home/yanis/git-repos/llama.cpp`, branch `chasing-gigaflops`.
-- Base before the pass: `b3ed093d9` (`docs : fix Inkling SYCL audit wording`).
-- Current HEAD: `ad01329df` (`docs : add SYCL build section and tighten Inkling notes`).
-- Recent commits: `ad01329df` second docs audit + Build (SYCL) section,
-  `3482f8f54` first docs audit, `43cb3300c` docs/benchmark refresh,
-  `eede54100` optimization pass (code + checkpoint docs), `4d8c9b781` README
-  head refresh, `be38497b7` attention/glue docs, `794a8fdd8` attention/glue
-  code, `fd2adb6e9` docs audit follow-up.
+- Original base before the first pass: `b3ed093d9` (`docs : fix Inkling SYCL audit wording`).
+- Current HEAD: `38229340d` (`sycl : streamline fill, tiny MoE, and attention for Inkling 2`).
+- Recent commits: `38229340d` S/M follow-up pass, `6c69fc8ab` docs update
+  (third audit + SYCL prompt example), `ad01329df` second docs audit + Build
+  (SYCL) section, `3482f8f54` first docs audit, `43cb3300c` docs/benchmark
+  refresh, `eede54100` optimization pass (code + checkpoint docs), `4d8c9b781`
+  README head refresh, `be38497b7` attention/glue docs, `794a8fdd8`
+  attention/glue code, `fd2adb6e9` docs audit follow-up.
 - Code files in `eede54100`:
   - `ggml/src/ggml-sycl/ggml-sycl.cpp` (+106 / -27 lines in diff)
   - `ggml/src/ggml-sycl/fused-gemm.cpp` (+156 / -11)
@@ -71,6 +82,13 @@ logs, snapshots, build commands, and next steps. The session history is in
 - Second docs audit in `ad01329df`: `README.md` (including the Build (SYCL)
   section), `inkling2-sycl.md`, `inkling2-streaming.md`,
   `inkling2-sycl-session.md`, and `inkling2-sycl-handoff.md`.
+- Third docs update in `6c69fc8ab`: `README.md` (SYCL prompt example) and the
+  active Inkling docs.
+- S/M follow-up code in `38229340d`: `ggml/src/ggml-sycl/common.hpp`,
+  `fused-gemm.cpp`, `gemm.hpp`, `ggml-sycl.cpp`, `inkling2.cpp`,
+  `softmax.cpp`, and `src/llama-stream.cpp`; docs in the same commit:
+  `README.md`, `inkling2-sycl.md`, `inkling2-streaming.md`,
+  `inkling2-sycl-session.md`.
 - No push for this pass.
 - Build: `build-sycl`, oneDNN 2026.1, SYCL compiler 2026.2, Release.
   Build macros in the benchmark log:
@@ -85,12 +103,13 @@ logs, snapshots, build commands, and next steps. The session history is in
   26.07 B params, IQ1_S, 24 physical layers, loop over 6..17 x3, 128 experts,
   top-8.
 - Ring: 3 slots, depth 2, 1221.70 MiB `SYCL0_shared`, direct fill.
-- Benchmark binary build stamp: the current relinked build reports
-  `eede54100 (12794)`. The `tinygroup` snapshot was copied before that final
-  build-stamp relink and reports `b3ed093d9 (12793)`, with the same
-  `libggml-sycl` and `llama-bench` hashes listed above.
+- Benchmark binary build stamp: the current build reports
+  `6c69fc8ab (12798)` because it was linked from the `38229340d` working tree
+  before the commit; the code is the committed `38229340d` tree. The old
+  `eede54100` relinked build reported `eede54100 (12794)`, and the `tinygroup`
+  snapshot reports `b3ed093d9 (12793)`.
 
-## Kept working-tree changes
+## Kept changes in `eede54100`
 
 1. Plain `SOFT_MAX -> MUL_MAT` F16 fusion for the Inkling manual attention
    KQV path.
@@ -161,6 +180,32 @@ logs, snapshots, build commands, and next steps. The session history is in
    - Checked on p32 with `GGML_SYCL_FG_SIMT_CHECK=1`: down `rms_rel`
      `4.6e-7`; PPL unchanged (`3.4664`).
 
+## S/M follow-up pass changes in `38229340d`
+
+- `src/llama-stream.cpp`: fill splits tensors into 4 MiB byte chunks and
+  assigns them by bytes across fill threads. The old tensor-count split gave
+  worker 0 ~21.8 MiB and worker 1 ~221.3 MiB on a typical Inkling layer.
+- `ggml-sycl/fused-gemm.cpp`: the tiny grouped BN=16 launch dispatches to
+  2/4/8/16-column buckets per expert width; the 16-column path keeps its
+  original half8 loads.
+- `ggml-sycl/ggml-sycl.cpp`: gate_up K-slice width gate is
+  `GGML_SYCL_GATEUP_KSLICE_MIN_N`; default is 256 rows (previously >16).
+- `ggml-sycl/gemm.hpp` + `common.hpp` + `ggml-sycl.cpp`: GQA QK/AV use one 4D
+  broadcast oneDNN matmul (`gemm_gqa`) instead of eight per-KV-head primitives.
+- `ggml-sycl/inkling2.cpp`: RELBIAS uses one warp per (token, kv tile), sharing
+  the 16 table rows in local memory across heads for `n_rel % 4 == 0`; the old
+  kernel is kept for other `n_rel`.
+- `ggml-sycl/softmax.cpp`: entries masked to `-inf` skip the native exp call.
+
+Validation: one-chunk PPL `3.4464 +/- 0.61640`; `SOFT_MAX` `214/214`;
+`-r 3 -fa off` pp512 `46.67 +/- 0.13`, pp1024 `58.38 +/- 0.58` t/s. Paired
+`-r 1` pp1024 checks against `baseline_sm` gave +1.9% to +5.1% across sessions
+(pooled ~55.9 old vs ~57.8-58.0 new t/s).
+
+Rejected/left out: dense weight F16 cache trial (1400 MiB budget) measured
+`54.52` vs `56.92` t/s and was reverted; compact gate_up F16 was assessed as
+worse net traffic without an F16 GEMM destination and left unchanged.
+
 ## Routing-skew discovery
 
 A temporary debug log from the host MMID prepare step showed strong skew in
@@ -210,6 +255,20 @@ Against the previous README head at `794a8fdd8` (`-r 3 -fa off`
 `53.03 +/- 0.19` (`-fa off -r 3`), PPL `3.4652`, and `SOFT_MAX` `214/214`
 (`logs/checkpoint_bench_r3.log`).
 
+Follow-up `38229340d` (built from the working tree before the commit, build
+stamp `6c69fc8ab (12798)`; terminal runs, no new log files saved):
+
+| test | result |
+|---|---:|
+| `-r 3 -fa off` pp512 | `46.67 +/- 0.13` t/s |
+| `-r 3 -fa off` pp1024 | `58.38 +/- 0.58` t/s |
+| one-chunk PPL (`ppl.txt`, `-c 256 --chunks 1`) | `3.4464 +/- 0.61640` |
+| `test-backend-ops test -o SOFT_MAX` | `214/214` |
+| paired `-r 1` pp1024 vs old head | `+1.9%` to `+5.1%` across sessions |
+
+The README full table remains the `eede54100` `-r 3` table; the follow-up
+note in README records only these new pp512/pp1024 values.
+
 Useful earlier A/B in the same session before routing-skew fixes:
 `row2` snapshot pp1024 `-r 1` `50.14` t/s against `quickwins` snapshot
 `52.03` t/s (`ab_row2.log`, `ab_quickwins.log`). `-r 1` drifts 1-2 t/s
@@ -257,9 +316,14 @@ Intermediate measurements kept in the logs:
 - Dense K-slice (`ggml_sycl_dequantize_row_k_slice`) currently supports only
   IQ1_S/IQ2_XXS/IQ2_XS/IQ2_S, not the dense Q8_0/K-quant/IQ3 types; not
   attempted.
-- GQA batched-call reduction, control norm+matmul fusion, FA oneDNN/SDPA
-  rework, device-side MMID/MMQ-with-ids, compact gate_up SITU fusion, and
-  compact down epilogue hybrid remain open.
+- Dense weight F16 cache trial in `38229340d`: 1400 MiB persistent cache
+  regressed pp1024 from `56.92` to `54.52` t/s (memory pressure); reverted.
+- Compact gate_up F16 was assessed in `38229340d`: without an F16 GEMM
+  destination the extra conversion pass makes traffic worse; left unchanged.
+- GQA batched-call reduction and masked softmax exp skip are now done in
+  `38229340d`; control norm+matmul fusion, FA oneDNN/SDPA rework,
+  device-side MMID/MMQ-with-ids, compact gate_up SITU fusion, and compact down
+  epilogue hybrid remain open.
 
 ## Audit item status
 
@@ -276,11 +340,11 @@ From the audit table given to the user:
 | 7 gate_up compact -> SITU | not attempted |
 | 8 `-fa on` SDPA/TILE path | not attempted |
 | 9 MIX exact state buckets | tried, neutral, reverted |
-| 10 dense K-slice/tuning | not attempted (K-slice types unsupported) |
-| 11 GQA batched calls | not attempted |
+| 10 dense K-slice/tuning | dense weight F16 cache trial rejected in `38229340d`; dense K-slice types still unsupported |
+| 11 GQA batched calls | kept in `38229340d`: one 4D broadcast oneDNN matmul for QK/AV |
 | 12 control norm+matmul | not attempted |
-| 13 RELBIAS tiling/mask skip | kept: KV_TILE 16, all-dropped skip, vector store |
-| 14 softmax width block size | kept: `ncols/4` sizing for wide `vec4` rows |
+| 13 RELBIAS tiling/mask skip | kept: KV_TILE 16, all-dropped skip, vector store, plus head-shared table loads in `38229340d` |
+| 14 softmax width block size | kept: `ncols/4` sizing for wide `vec4` rows, plus masked `-inf` exp skip in `38229340d` |
 | 15 SITU/CTRL fast math | tried, reverted because PPL rose |
 | 16 per-expert gather launches | kept: one pre-gather per MMID |
 | 17 router weight norm | not attempted |
@@ -289,12 +353,28 @@ Additional beyond-table fixes: tiny-N down/gate_up fused f32 route, 128-thread
 tiny tile, and one grouped launch for all tiny experts of an MMID, driven by
 the routing-skew finding.
 
+S/M follow-up audit items in `38229340d`:
+
+| S/M item | status in `38229340d` |
+|---|---|
+| byte-balanced chunked stream fill | kept |
+| narrow 2/4/8/16 tiny-expert column buckets | kept |
+| gate_up K-slice width gate | kept; default raised to >256 rows |
+| dense K-slice/tuning | dense weight cache trial rejected; dense K-slice still open |
+| GQA batched calls | kept; one 4D broadcast matmul for QK/AV |
+| compact gate_up F16 | assessed net traffic worse; left unchanged |
+| QK F32/softmax masked fast path | masked `-inf` exp skip kept; F16 QK not tried |
+| RELBIAS table reload / work-item tiling | kept; one warp per (token, kv tile), shared table loads |
+
 ## Logs and artifacts
 
 Cache root: `~/.cache/llama-bins/`.
 
-- `tinygroup/`: full current `build-sycl/bin` copy; hashes match the current
-  build (`libggml-sycl.so.1.0.0`
+- `baseline_sm/`: full `build-sycl/bin` snapshot of the old `6c69fc8ab` head,
+  used for the `38229340d` paired A/B runs (`libggml-sycl.so.1.0.0`
+  `c7766ef6781e3a8c79e3bcdbf56c807555899a61ed6ed8e3d8c8d144cf05a7f6`).
+- `tinygroup/`: full `eede54100`-era `build-sycl/bin` copy, historical evidence
+  (`libggml-sycl.so.1.0.0`
   `c7766ef6781e3a8c79e3bcdbf56c807555899a61ed6ed8e3d8c8d144cf05a7f6`,
   `llama-bench`
   `dda9c676a39a3aed9d2725b24aae01ebde6eecce718f4ab23531d92047b19a8c`).
@@ -308,7 +388,9 @@ Cache root: `~/.cache/llama-bins/`.
   do not apply.
 - `logs/tinygroup_bench_r3.log`, `logs/tinygroup_bench_faon_r3.log`,
   `logs/tinygroup_ppl.log`, `logs/tinygroup_completion.log`,
-  `logs/tinygroup_check_down.log`, `logs/ab_tinygroup.txt`: current evidence.
+  `logs/tinygroup_check_down.log`, `logs/ab_tinygroup.txt`: `eede54100`-era
+  evidence. The `38229340d` screening runs were terminal-only; no new log files
+  were saved.
 - `logs/ab_midgroup.txt`, `logs/ab_bpad_r3.txt`, `logs/midgroup_check.log`,
   `logs/bpad_check.log`: neutral experiments, reverted.
 - `logs/checkpoint_bench_r3.log`, `logs/checkpoint_ppl.log`,
@@ -374,19 +456,22 @@ Runtime precautions:
 
 1. Validation is complete: completion answered `The capital of France is Paris.`
    (`tinygroup_completion.log`), `SOFT_MAX` tests are `214/214`, the p32 down
-   check has `rms_rel=4.6e-7`, and the follow-up README refresh reran
-   pp128-2048 plus `-ub 2048` with both FA modes (logs `readme_*.log`).
+   check has `rms_rel=4.6e-7`, the follow-up README refresh reran
+   pp128-2048 plus `-ub 2048` with both FA modes at `eede54100`
+   (logs `readme_*.log`), and `38229340d` measured one-chunk PPL
+   `3.4464 +/- 0.61640` plus `-r 3 -fa off` pp512/pp1024 `46.67`/`58.38` t/s.
 2. README and the kernel notes carry the `eede54100` `-r 3` tables; they were
-   committed as `43cb3300c`, audited in `3482f8f54`, and given the Build
-   (SYCL) section and second audit in `ad01329df`.
-3. The optimization pass is committed as `eede54100`. If continuing, the best
-   next targets are:
+   committed as `43cb3300c`, audited in `3482f8f54` and `ad01329df`, updated
+   in `6c69fc8ab`, and given a `38229340d` pp512/pp1024 follow-up note.
+   The full table was not rerun for `38229340d`.
+3. The optimization pass is committed as `eede54100` and the S/M follow-up as
+   `38229340d`. If continuing, the best next targets are:
    - big down experts (>128 rows) still use oneDNN F16 temp;
-   - big gate_up experts still use oneDNN K-slice and compact gate_up/down
+   - big/mid gate_up experts use K-slice above 256 rows and compact gate_up/down
      buffers are still F32 and unfused;
    - host gate_up MMID / device-side MMID or MMQ-with-ids (XL);
    - `-fa on` generic TILE path; oneDNN SDPA rejects sinks and per-head masks;
-   - remaining dense/control/GQA/softmax/dense-K-slice items from the audit.
+   - remaining dense K-slice/control/attention/compact-buffer items.
 4. If a future experiment regresses, revert only that experiment; use
-   `eede54100` (code) and `ad01329df` (current docs) as the committed baseline
-   rather than applying the historical `checkpoint_uncommitted.patch`.
+   `38229340d` (current code and docs) as the committed baseline rather than
+   applying the historical `checkpoint_uncommitted.patch`.
