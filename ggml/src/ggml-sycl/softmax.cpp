@@ -184,7 +184,10 @@ static void soft_max_f32(const float *         x,
         for (int i = tid; i < n4; i += block_size) {
             const int col = 4*i;
             for (int u = 0; u < 4; ++u) {
-                const float val = sycl::native::exp(sycl::max(vals[col + u] - max_val, -80.0f));
+                const float v = vals[col + u];
+                const float val = v == -INFINITY
+                    ? 0.0f
+                    : sycl::native::exp(sycl::max(v - max_val, -80.0f));
                 tmp += val;
                 vals[col + u] = val;
             }
@@ -198,7 +201,10 @@ static void soft_max_f32(const float *         x,
             break;
         }
 
-        const float val = sycl::native::exp(sycl::max(vals[col] - max_val, -80.0f));
+        const float v = vals[col];
+        const float val = v == -INFINITY
+            ? 0.0f
+            : sycl::native::exp(sycl::max(v - max_val, -80.0f));
         tmp += val;
         vals[col] = val;
     }

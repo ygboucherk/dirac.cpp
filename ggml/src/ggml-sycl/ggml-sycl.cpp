@@ -3288,6 +3288,11 @@ static bool ggml_sycl_gateup_kslice_enabled() {
     static const bool enabled = ggml_sycl_get_env("GGML_SYCL_GATEUP_KSLICE", 1) != 0;
     return enabled;
 }
+
+static int64_t ggml_sycl_gateup_kslice_min_n() {
+    static const int64_t min_n = ggml_sycl_get_env("GGML_SYCL_GATEUP_KSLICE_MIN_N", 256);
+    return min_n;
+}
 #endif
 
 inline void ggml_sycl_op_mul_mat_sycl(
@@ -3406,7 +3411,8 @@ inline void ggml_sycl_op_mul_mat_sycl(
             ggml_sycl_gateup_kslice_enabled() && dst->op == GGML_OP_MUL_MAT_ID &&
             (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16) && !src0_reordered &&
             ggml_sycl_dequantize_row_k_slice_supported(src0->type) &&
-            ne10 >= 3 * QK_K && ne10 % (3 * QK_K) == 0 && src1_ncols > 16) {
+            ne10 >= 3 * QK_K && ne10 % (3 * QK_K) == 0 &&
+            src1_ncols > ggml_sycl_gateup_kslice_min_n()) {
             const bool split_45 = ne10 == 9 * QK_K;
             const int64_t max_slice_blocks = split_45 ? 5 : 3;
             ggml_sycl_pool_alloc<sycl::half> src0_slab(ctx.pool(), (size_t) row_diff * max_slice_blocks * QK_K);
@@ -3485,7 +3491,7 @@ inline void ggml_sycl_op_mul_mat_sycl(
                 to_fp16_sycl(src0_dd_i, src0_as_f16.get(), ne, stream);
             }
             const sycl::half *src0_ptr = src0->type == GGML_TYPE_F16
-                                             ? (const sycl::half *)src0_dd_i
+                                             ? (const sycl::half *) src0_dd_i
                                              : src0_as_f16.get();
 
 #if GGML_SYCL_DNNL
@@ -4408,16 +4414,24 @@ static void ggml_sycl_mul_mat_batched_sycl(ggml_backend_sycl_context & ctx, cons
                     } else {
                         int64_t num_mul_mats = batches0;
                         int64_t sub_batch = batches1 / num_mul_mats;
-                        // src1 is batched and bigger, shift and multiply with src0
-                        for (int64_t i1 = 0; i1 < num_mul_mats; i1++) {
-                            const sycl::half *src0_shifted = src0 + (sa2 * i1);
-                            const sycl::half *src1_shifted = src1 + (sb2 * i1 * sub_batch);
-                            float *dst_shifted = dst + (sd2 * i1 * sub_batch);
-                            DnnlGemmWrapper::gemm(ctx, a1, b1, a0, src0_shifted,
-                                    DnnlGemmWrapper::to_dt<sycl::half>(), sa0, sa1, sa2,
-                                    src1_shifted, DnnlGemmWrapper::to_dt<sycl::half>(), sb0,
-                                    sb1, sb2, dst_shifted, DnnlGemmWrapper::to_dt<float>(),
-                                    queue, 1, sub_batch);
+                        if (sub_batch > 1 && batches1 == num_mul_mats * sub_batch) {
+                            // GQA: broadcast each KV head across its Q heads in one primitive
+                            DnnlGemmWrapper::gemm_gqa(ctx, a1, b1, a0, src0,
+                                DnnlGemmWrapper::to_dt<sycl::half>(), sa0, sa1, sa2,
+                                src1, DnnlGemmWrapper::to_dt<sycl::half>(), sb0, sb1, sb2,
+                                dst, DnnlGemmWrapper::to_dt<float>(), queue, num_mul_mats, sub_batch);
+                        } else {
+                            // src1 is batched and bigger, shift and multiply with src0
+                            for (int64_t i1 = 0; i1 < num_mul_mats; i1++) {
+                                const sycl::half *src0_shifted = src0 + (sa2 * i1);
+                                const sycl::half *src1_shifted = src1 + (sb2 * i1 * sub_batch);
+                                float *dst_shifted = dst + (sd2 * i1 * sub_batch);
+                                DnnlGemmWrapper::gemm(ctx, a1, b1, a0, src0_shifted,
+                                        DnnlGemmWrapper::to_dt<sycl::half>(), sa0, sa1, sa2,
+                                        src1_shifted, DnnlGemmWrapper::to_dt<sycl::half>(), sb0,
+                                        sb1, sb2, dst_shifted, DnnlGemmWrapper::to_dt<float>(),
+                                        queue, 1, sub_batch);
+                            }
                         }
                     }
                 }

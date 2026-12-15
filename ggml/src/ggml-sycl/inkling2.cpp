@@ -702,6 +702,128 @@ static void inkling2_mix_kernel(sycl::queue * q, const float * p_ptr, const floa
 }
 
 template <typename T_mask, typename T_dst, bool has_mask, bool has_sink>
+static void inkling2_relbias_heads_kernel(sycl::queue * q, const float * tab_ptr, const float * cur_ptr,
+                                          const float * sink_ptr, const int32_t * pos_ptr, const T_mask * mask_ptr,
+                                          T_dst * dst_ptr, int n_kv, int n_rows, int n_tok, int n_head, int n_rel,
+                                          int64_t tab_s1, int64_t cur_s1, int64_t cur_s2, int64_t pos_s1,
+                                          int64_t sink_s1, int64_t sink_s2, int64_t mask_s1) {
+    constexpr int KV_TILE = 16;
+    constexpr int WG = 32;
+    const int n_kv_tiles = (n_kv + KV_TILE - 1) / KV_TILE;
+    const int n_rel4 = n_rel / 4;
+    const size_t n_wg = (size_t) n_tok * n_kv_tiles;
+    q->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<int, 1> offs_l(KV_TILE, cgh);
+        sycl::local_accessor<float, 1> mask_l(KV_TILE, cgh);
+        sycl::local_accessor<sycl::float4, 1> tab_l((size_t) KV_TILE * n_rel4, cgh);
+        cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>(n_wg * WG), sycl::range<1>(WG)),
+            [=](sycl::nd_item<1> item) {
+                const size_t g  = item.get_group(0);
+                const int    tid = item.get_local_id(0);
+                const int    t   = (int) (g / n_kv_tiles);
+                const int    ti  = (int) (g - (size_t) t * n_kv_tiles);
+                const int    kv0 = ti * KV_TILE;
+                const int    nv  = sycl::min(KV_TILE, n_kv - kv0);
+                if (tid < KV_TILE) {
+                    int   off = 0;
+                    float mv  = 0.0f;
+                    if (tid < nv) {
+                        off = sycl::min(sycl::max(pos_ptr[t * pos_s1 + kv0 + tid], 0), n_rows - 1);
+                        if constexpr (has_mask) {
+                            mv = static_cast<float>(mask_ptr[t * mask_s1 + kv0 + tid]);
+                        }
+                    }
+                    offs_l[tid] = off;
+                    mask_l[tid] = mv;
+                }
+                item.barrier(sycl::access::fence_space::local_space);
+                bool all_drop = has_mask;
+                if constexpr (has_mask) {
+                    for (int k = 0; k < KV_TILE; ++k) {
+                        if (k < nv) {
+                            const float mv = mask_l[k];
+                            if (!(sycl::isinf(mv) && mv < 0.0f)) {
+                                all_drop = false;
+                            }
+                        }
+                    }
+                }
+                if (!all_drop) {
+                    for (int idx = tid; idx < KV_TILE * n_rel4; idx += WG) {
+                        const int k = idx / n_rel4;
+                        const int r = idx - k * n_rel4;
+                        sycl::float4 rv(0.0f);
+                        if (k < nv) {
+                            rv = *reinterpret_cast<const sycl::float4 *>(
+                                tab_ptr + (int64_t) offs_l[k] * tab_s1 + 4 * r);
+                        }
+                        tab_l[idx] = rv;
+                    }
+                }
+                item.barrier(sycl::access::fence_space::local_space);
+                for (int h = tid; h < n_head; h += WG) {
+                    const float * col = cur_ptr + (int64_t) h * cur_s1 + (int64_t) t * cur_s2;
+                    float b[KV_TILE];
+                    if (all_drop) {
+                        for (int k = 0; k < KV_TILE; ++k) {
+                            b[k] = mask_l[k];
+                        }
+                    } else {
+                        sycl::float4 b4[KV_TILE];
+#pragma unroll
+                        for (int k = 0; k < KV_TILE; ++k) {
+                            b4[k] = sycl::float4(0.0f);
+                        }
+                        for (int r = 0; r < n_rel4; ++r) {
+                            const sycl::float4 cv = *reinterpret_cast<const sycl::float4 *>(col + 4 * r);
+#pragma unroll
+                            for (int k = 0; k < KV_TILE; ++k) {
+                                b4[k] = b4[k] + tab_l[k * n_rel4 + r] * cv;
+                            }
+                        }
+#pragma unroll
+                        for (int k = 0; k < KV_TILE; ++k) {
+                            b[k] = b4[k].x() + b4[k].y() + b4[k].z() + b4[k].w();
+                        }
+                        float sink_v = 0.0f;
+                        if constexpr (has_sink) {
+                            sink_v = sink_ptr[(int64_t) h * sink_s1 + (int64_t) t * sink_s2];
+                        }
+#pragma unroll
+                        for (int k = 0; k < KV_TILE; ++k) {
+                            if (k < nv) {
+                                if constexpr (has_sink) {
+                                    b[k] -= sink_v;
+                                }
+                                if constexpr (has_mask) {
+                                    b[k] += mask_l[k];
+                                }
+                            }
+                        }
+                    }
+                    T_dst * out = dst_ptr + ((int64_t) h * n_tok + t) * n_kv + kv0;
+                    if (nv == KV_TILE && (((uintptr_t) out) % (KV_TILE * sizeof(T_dst))) == 0) {
+                        alignas(KV_TILE * sizeof(T_dst)) T_dst o[KV_TILE];
+#pragma unroll
+                        for (int k = 0; k < KV_TILE; ++k) {
+                            o[k] = static_cast<T_dst>(b[k]);
+                        }
+                        *reinterpret_cast<sycl::vec<T_dst, KV_TILE> *>(out) =
+                            *reinterpret_cast<const sycl::vec<T_dst, KV_TILE> *>(o);
+                    } else {
+#pragma unroll
+                        for (int k = 0; k < KV_TILE; ++k) {
+                            if (k < nv) {
+                                out[k] = static_cast<T_dst>(b[k]);
+                            }
+                        }
+                    }
+                }
+            });
+    });
+}
+
+template <typename T_mask, typename T_dst, bool has_mask, bool has_sink>
 static void inkling2_relbias_kernel(sycl::queue * q, const float * tab_ptr, const float * cur_ptr,
                                     const float * sink_ptr, const int32_t * pos_ptr, const T_mask * mask_ptr,
                                     T_dst * dst_ptr, int n_kv, int n_rows, int n_tok, int n_head, int n_rel,
@@ -1194,8 +1316,17 @@ void ggml_sycl_inkling2_fused(ggml_backend_sycl_context & ctx, const ggml_sycl_i
             const void    * md = mask ? mask->data : nullptr;
 
 #define INKLING2_RELBIAS_LAUNCH(TM, TD, HM, HS) \
-            inkling2_relbias_kernel<TM, TD, HM, HS>(q, td, cd, sd, pd, (const TM *) md, (TD *) args.dst->data, \
-                n_kv, n_rows, n_tok, n_head, n_rel, tab_s1, cur_s1, cur_s2, pos_s1, sink_s1, sink_s2, mask_s1)
+            do { \
+                if (n_rel % 4 == 0) { \
+                    inkling2_relbias_heads_kernel<TM, TD, HM, HS>(q, td, cd, sd, pd, (const TM *) md, \
+                        (TD *) args.dst->data, n_kv, n_rows, n_tok, n_head, n_rel, tab_s1, cur_s1, cur_s2, \
+                        pos_s1, sink_s1, sink_s2, mask_s1); \
+                } else { \
+                    inkling2_relbias_kernel<TM, TD, HM, HS>(q, td, cd, sd, pd, (const TM *) md, \
+                        (TD *) args.dst->data, n_kv, n_rows, n_tok, n_head, n_rel, tab_s1, cur_s1, cur_s2, \
+                        pos_s1, sink_s1, sink_s2, mask_s1); \
+                } \
+            } while (0)
 
             // mask kind (none/float/half) x dst (float/half) x sink
             const int mask_kind = mask ? (mask->type == GGML_TYPE_F16 ? 2 : 1) : 0;

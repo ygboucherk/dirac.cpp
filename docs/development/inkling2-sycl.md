@@ -322,6 +322,12 @@ keeps its compact output for the fused MoE epilogue. The CUDA backend instead
 takes an MMQ/MMVQ kernel with the ids as an argument (one launch, ids compacted
 on the device); SYCL has no MMQ-with-ids prefill path.
 
+Tiny grouped experts use narrow column buckets (2/4/8/16) inside the BN=16
+kernel, so 1-4 row experts do not execute all 16 padded columns.
+Batched attention GQA uses one 4D broadcast oneDNN matmul instead of eight
+per-KV-head primitives. RELBIAS uses one warp per (token, kv tile) sharing the
+16 table rows across all heads. The softmax skips the native exp for entries
+masked to `-inf`.
 The MoE down projection is fused by default up to 128 rows: src1 is Q8_0 and
 the weight is Q2_0/NVFP4, so it uses the Q8_0 B pack and the f32 accumulator.
 It removes the down's F16 temp for those experts; big experts above 128 rows
@@ -375,7 +381,8 @@ F16 temp; this is default (unset or `GGML_SYCL_GATEUP_KSLICE=1` enables it,
 `GGML_SYCL_GATEUP_KSLICE=0` disables it). It applies
 to `MUL_MAT_ID` with F32 or F16 src1, non-reordered weights, and the gate_up
 types IQ1_S, IQ2_XXS, IQ2_XS and IQ2_S when K is a multiple of 3 superblocks
-(768 values) and the routed width is above 16. For the 9-superblock K=2304
+(768 values) and the routed width is above `GGML_SYCL_GATEUP_KSLICE_MIN_N`
+(default 256; smaller mid experts keep the single full GEMM). For the 9-superblock K=2304
 gate_up the follow-up uses a 4+5 superblock split (K=1024 + K=1280, two
 GEMMs); other multiples use 3-superblock slabs. A slab is 3.5 MiB (3
 superblocks) or up to 5.6 MiB (5 superblocks) for the 2304 x 2304 gate_up
@@ -408,7 +415,8 @@ errors were `7.57e-7` (IQ1_S), `7.56e-7` (IQ2_XXS), `7.28e-7` (IQ2_XS) and
 the accumulation order. The capital-of-France prompt answers
 `The capital of France is Paris.`. Commit `f339f9823`.
 
-The audit follow-up added the `src1_ncols > 16` width gate and the 4+5
+The audit follow-up added the `src1_ncols > 16` width gate (now default 256
+through `GGML_SYCL_GATEUP_KSLICE_MIN_N`) and the 4+5
 superblock split (K=1024 + 1280 when K is 9 superblocks); pre-cache check RMS
 relative errors stay around `7.2-7.6e-7`. The oneDNN matmul PD/primitive is now cached
 in the context, and the Q8_0 B pack loads each 32-value block once. The IQ/q4

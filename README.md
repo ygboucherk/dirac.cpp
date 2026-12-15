@@ -69,6 +69,12 @@ footprint change: the iGPU starts near 1.2 GHz / 12-13 W and settles around
 `-r 3` run mixes boost and sustained, and the longer pp2048 rows are the most
 sustained.
 
+Uncommitted follow-up after `6c69fc8ab` (working tree; full table not rerun
+yet): `-r 3 -fa off` gives pp512 `46.67 +/- 0.13` and pp1024 `58.38 +/- 0.58`
+t/s, with one-chunk PPL `3.4464 +/- 0.61640`. The tables above remain the
+committed `eede54100` measurements; `-fa on`, pp128/256/2048, and the memory
+columns have not been rerun for the follow-up.
+
 `-fa auto` is the default and now enables FA for this model. The model folds
 its relative-position bias into a per-head F16 mask, which the SYCL TILE and
 VEC kernels now support. FA drops the materialized score matrix, so it saves

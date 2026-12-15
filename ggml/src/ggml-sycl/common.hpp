@@ -709,13 +709,15 @@ struct ggml_backend_sycl_context {
         dnnl_dim_t stra0 = 0, stra1 = 0, stra2 = 0;
         dnnl_dim_t strb0 = 0, strb1 = 0, strb2 = 0;
         dnnl_dim_t ba = 0, bb = 0;
+        dnnl_dim_t gqa_kv = 0, gqa_rep = 0;
         bool accumulate = false;
         const void * eng = nullptr;
         bool operator==(const dnnl_matmul_key & o) const {
             return m == o.m && n == o.n && k == o.k && at == o.at && bt == o.bt && ct == o.ct &&
                    stra0 == o.stra0 && stra1 == o.stra1 && stra2 == o.stra2 &&
                    strb0 == o.strb0 && strb1 == o.strb1 && strb2 == o.strb2 &&
-                   ba == o.ba && bb == o.bb && accumulate == o.accumulate && eng == o.eng;
+                   ba == o.ba && bb == o.bb && gqa_kv == o.gqa_kv && gqa_rep == o.gqa_rep &&
+                   accumulate == o.accumulate && eng == o.eng;
         }
     };
     struct dnnl_matmul_entry {

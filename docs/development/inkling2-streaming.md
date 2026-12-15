@@ -140,6 +140,7 @@ GGML_SYCL_FG_SIMT_Q8=1       fused Q8_0-src1 matmuls outside the MoE down (down 
 GGML_SYCL_FG_SIMT_CHECK=1    compare the fused Q2_0 down with the eager path
 GGML_SYCL_FG_HALF_DECODE=1   half2 A decode in the fused tile (off by default, accuracy cost)
 GGML_SYCL_GATEUP_KSLICE=0    disable the default K-sliced gate_up dequant for F32/F16-src1 MMID (unset/1 enables)
+GGML_SYCL_GATEUP_KSLICE_MIN_N=<n>  only K-slice gate_up experts wider than n rows (default 256)
 GGML_SYCL_GATEUP_KSLICE_CHECK=1  compare the K-sliced gate_up with the full path
 -fa on                       force flash attention (row lists are gathered)
 ```
@@ -152,9 +153,10 @@ The gate_up K-slice is enabled by default (unset or `GGML_SYCL_GATEUP_KSLICE=1`
 enables it, `GGML_SYCL_GATEUP_KSLICE=0` disables it): for K=2304 it uses the
 4+5 superblock split (K=1024 + 1280),
 otherwise 3-superblock slabs, accumulated with oneDNN sum post-ops. The gate
-requires `src1_ncols > 16`, `ne10 >= 3*QK_K` and
-`ne10 % (3*QK_K) == 0`, on the gate_up types IQ1_S, IQ2_XXS, IQ2_XS and IQ2_S,
-with F32 or F16 src1; `GGML_SYCL_GATEUP_KSLICE_CHECK=1` compares the first
+requires `src1_ncols > GGML_SYCL_GATEUP_KSLICE_MIN_N` (default 256),
+`ne10 >= 3*QK_K` and `ne10 % (3*QK_K) == 0`, on the gate_up types IQ1_S,
+IQ2_XXS, IQ2_XS and IQ2_S, with F32 or F16 src1;
+`GGML_SYCL_GATEUP_KSLICE_CHECK=1` compares the first
 expert of each type with the full path. It engages with the post-head F16
 activation cache. See `inkling2-sycl-session.md`.
 
@@ -184,6 +186,8 @@ where `slot_bytes` is the largest layer's dense + expert bytes. At depth 2 that
 is 3 slots. The bank is `n_slots * slot_bytes`, so the meaningful knob is the
 depth; `LLAMA_STREAM_CACHE_MIB` and `LLAMA_PINNED_BUDGET_MIB` only cap the slot
 count. The cache logs the slot size, the slot count and the bank size.
+The fill splits tensor bytes into 4 MiB chunks and balances them by bytes across
+the fill threads, so the large expert tensors do not all land on one worker.
 
 ## Flash attention
 

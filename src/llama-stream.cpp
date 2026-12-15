@@ -463,31 +463,62 @@ struct llama_stream_cache::impl {
 
     // fill the whole slot: dense tensors and all experts of the layer
     void fill_layer(int32_t il, int32_t slot) {
+        struct task {
+            size_t ip;
+            size_t off;
+            size_t len;
+        };
         const layer & l = layers[il];
         const size_t n = l.w.size();
-        auto copy_range = [&](size_t ip0, size_t ip1) {
+        const size_t chunk_bytes = stream_io::bounce_min;
+        std::vector<task> tasks;
+        for (size_t ip = 0; ip < n; ++ip) {
+            const size_t len = ggml_nbytes(l.w[ip].src);
+            for (size_t off = 0; off < len; off += chunk_bytes) {
+                tasks.push_back({ ip, off, std::min(chunk_bytes, len - off) });
+            }
+        }
+        const size_t n_workers = std::min<size_t>(n_fill_threads, std::max<size_t>(tasks.size(), 1));
+        std::vector<std::vector<task>> plan(n_workers);
+        std::vector<size_t> load(n_workers, 0);
+        for (const task & t : tasks) {
+            size_t w = 0;
+            for (size_t i = 1; i < n_workers; ++i) {
+                if (load[i] < load[w]) {
+                    w = i;
+                }
+            }
+            plan[w].push_back(t);
+            load[w] += t.len;
+        }
+        auto copy_one = [&](const task & t, char * bounce, size_t bounce_size) {
+            ggml_tensor * dst = l.view[view_index(l, slot, t.ip)];
+            const weight & wt = l.w[t.ip];
+            char * dst_data = (char *) dst->data + t.off;
+            if (bounce != nullptr && wt.off != (size_t) -1) {
+                if (io.read(wt.off + t.off, dst_data, t.len, bounce, bounce_size) == t.len) {
+                    return;
+                }
+            }
+            memcpy(dst_data, (const char *) wt.src->data + t.off, t.len);
+        };
+        auto copy_plan = [&](size_t w) {
             size_t bounce_size = 0;
             char * bounce = io.alloc_bounce(&bounce_size);
-            for (size_t ip = ip0; ip < ip1; ++ip) {
-                copy_tensor(l, ip, slot, bounce, bounce_size);
+            for (const task & t : plan[w]) {
+                copy_one(t, bounce, bounce_size);
             }
             stream_io::free_bounce(bounce);
         };
-        const size_t n_workers = std::min<size_t>(n_fill_threads, n);
         if (n_workers <= 1) {
-            copy_range(0, n);
+            copy_plan(0);
         } else {
             std::vector<std::thread> workers;
             workers.reserve(n_workers - 1);
-            const size_t chunk = (n + n_workers - 1) / n_workers;
             for (size_t w = 1; w < n_workers; ++w) {
-                const size_t ip0 = std::min(n, w*chunk);
-                const size_t ip1 = std::min(n, (w+1)*chunk);
-                if (ip0 < ip1) {
-                    workers.emplace_back(copy_range, ip0, ip1);
-                }
+                workers.emplace_back(copy_plan, w);
             }
-            copy_range(0, std::min(n, chunk));
+            copy_plan(0);
             for (auto & t : workers) {
                 t.join();
             }

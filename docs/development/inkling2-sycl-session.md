@@ -946,6 +946,39 @@ experiments: grouping mid down experts (17-128 rows) and skipping packed-B
 zero padding. Full details and logs are in
 `docs/development/inkling2-sycl-handoff.md`.
 
+## S/M follow-up pass (working tree after `6c69fc8ab`)
+
+Kept in the working tree:
+- `src/llama-stream.cpp`: fill now chunks tensors into 4 MiB byte ranges and
+  balances them by bytes across fill threads. The old tensor-count split gave
+  worker 0 ~21.8 MiB and worker 1 ~221.3 MiB on a typical layer.
+- `fused-gemm.cpp`: the BN=16 tiny grouped launch dispatches to 2/4/8/16
+  column buckets per expert width instead of computing all 16 padded columns.
+- `ggml-sycl.cpp`: gate_up K-slice width gate is now
+  `GGML_SYCL_GATEUP_KSLICE_MIN_N` with default 256 (previously >16); mid
+  experts below 256 rows use the single full F16 GEMM.
+- `gemm.hpp` / `ggml-sycl.cpp`: GQA QK and AV use one 4D broadcast oneDNN
+  matmul (`gemm_gqa`) instead of eight per-KV-head primitives.
+- `inkling2.cpp`: RELBIAS uses one warp per (token, kv tile) with the 16 table
+  rows shared in local memory across all 24 heads; the old kernel remains for
+  `n_rel % 4 != 0`.
+- `softmax.cpp`: masked `-inf` entries skip the native exp call.
+
+Measured on the final working tree:
+- one-chunk PPL: `3.4464 +/- 0.61640` (prior `3.4664`, CPU `3.4505`).
+- `test-backend-ops test -o SOFT_MAX`: `214/214`.
+- `-r 3 -fa off`: pp512 `46.67 +/- 0.13`, pp1024 `58.38 +/- 0.58` t/s
+  (README `eede54100` table: `45.7`/`56.7`).
+- Alternating `-r 1` pp1024 pairs against `baseline_sm` (old head) ranged from
+  `+1.9%` to `+5.1%` across sessions; pooled runs were ~`55.9` old against
+  ~`57.8-58.0` new t/s.
+
+Tried and not kept:
+- Dense weight F16 cache (`GGML_SYCL_DENSE_WCACHE_MIB=1400`): pp1024 `54.52`
+  vs `56.92` t/s (-5.7%), reverted (memory pressure).
+- Compact gate_up F16 was assessed as net traffic worse without an F16 GEMM
+  destination (F32 GEMM output + conversion adds a pass); left unchanged.
+
 ## Remaining work
 
 | item | potential | effort |
