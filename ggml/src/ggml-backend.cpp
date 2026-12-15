@@ -1024,6 +1024,18 @@ ggml_backend_buffer_type_t ggml_backend_dev_host_buffer_type(ggml_backend_dev_t 
     return device->iface.get_host_buffer_type(device);
 }
 
+ggml_backend_buffer_type_t ggml_backend_dev_shared_buffer_type(ggml_backend_dev_t device) {
+    if (device == NULL) {
+        return NULL;
+    }
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(device);
+    if (reg == NULL) {
+        return NULL;
+    }
+    auto fn = (ggml_backend_dev_shared_buffer_type_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_shared_buffer_type");
+    return fn != NULL ? fn(device) : NULL;
+}
+
 ggml_backend_buffer_t ggml_backend_dev_buffer_from_host_ptr(ggml_backend_dev_t device, void * ptr, size_t size, size_t max_tensor_size) {
     GGML_ASSERT(device);
     return device->iface.buffer_from_host_ptr(device, ptr, size, max_tensor_size);

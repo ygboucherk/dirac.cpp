@@ -105,6 +105,64 @@ struct stream_io {
     }
 };
 
+struct stream_tickets {
+    static constexpr size_t max_uses_per_layer = 8; // headroom for graphs that revisit a layer
+
+    std::vector<ggml_tensor *> list; // host I32 [1], one per layer use
+    std::unordered_map<const ggml_tensor *, int32_t> use_of; // ticket -> use index
+    ggml_context_ptr ctx;
+    ggml_backend_buffer_ptr buf;
+    size_t buf_size = 0;
+
+    bool alloc(int32_t n_layer) {
+        // one ticket per layer use, with headroom for graphs that revisit a layer
+        // if a graph needs more, begin_use() keeps the host weight instead
+        const size_t max_tickets = max_uses_per_layer*((size_t) n_layer + 1);
+        const size_t align_host = ggml_backend_buft_get_alignment(ggml_backend_cpu_buffer_type());
+        buf_size = GGML_PAD(max_tickets*sizeof(int32_t), align_host);
+        buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), buf_size));
+        if (!buf) {
+            return false;
+        }
+        ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        ggml_init_params params_host = {
+            /*.mem_size   =*/ max_tickets*ggml_tensor_overhead(),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ctx.reset(ggml_init(params_host));
+        if (!ctx) {
+            return false;
+        }
+        list.reserve(max_tickets);
+        use_of.reserve(max_tickets);
+        for (size_t i = 0; i < max_tickets; ++i) {
+            ggml_tensor * t = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 1);
+            t->data = (char *) ggml_backend_buffer_get_base(buf.get()) + i*sizeof(int32_t);
+            t->buffer = buf.get();
+            *(int32_t *) t->data = 0;
+            ggml_format_name(t, "stream.ticket.%zu", i);
+            list.push_back(t);
+            use_of[t] = (int32_t) i;
+        }
+        return true;
+    }
+
+    size_t size() const {
+        return list.size();
+    }
+
+    ggml_tensor * at(int32_t u) const {
+        return list[u];
+    }
+
+    int32_t index_of(const ggml_tensor * t) const {
+        const auto it = use_of.find(t);
+        return it != use_of.end() ? it->second : -1;
+    }
+};
+
 }
 
 struct llama_stream_cache::impl {
@@ -122,7 +180,6 @@ struct llama_stream_cache::impl {
     int32_t n_slots = 1;
     int32_t n_layer = 0;
     int32_t n_fill_threads = 2; // threads that split one layer fill; env: LLAMA_STREAM_FILL_THREADS
-    static constexpr size_t max_uses_per_layer = 8; // headroom for looped graphs that revisit a layer
 
     // the mmap source goes through the page cache, which under memory pressure forces reclaim
     // and swap writes; reading the file directly avoids that. env: LLAMA_STREAM_O_DIRECT=0 disables
@@ -136,8 +193,7 @@ struct llama_stream_cache::impl {
 
     std::vector<layer> layers;
     std::unordered_map<const ggml_tensor *, std::pair<int32_t, int32_t>> tensor_of; // w -> {il, ip}
-    std::vector<ggml_tensor *> tickets; // host I32 [1], one per layer use
-    std::unordered_map<const ggml_tensor *, int32_t> ticket_use; // ticket -> use index
+    stream_tickets tickets;
 
     // the ring is keyed by graph use, not by block: a looped graph revisits blocks
     // the per-graph use list lives in llama_stream_use, owned by the graph result
@@ -145,9 +201,6 @@ struct llama_stream_cache::impl {
     std::vector<std::thread> pf_threads; // one prefetch thread per slot
 
     ggml_context_ptr ctx_bank;
-    ggml_context_ptr ctx_host;
-    ggml_backend_buffer_ptr buf_host;
-    size_t buf_host_size = 0;
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends,
             const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, int depth) :
@@ -201,7 +254,7 @@ struct llama_stream_cache::impl {
         backend = backends[idev];
         buft    = bufts[idev];
 
-        ggml_backend_buffer_type_t buft_bank = llama_backend_dev_shared_buft(ggml_backend_get_device(backend));
+        ggml_backend_buffer_type_t buft_bank = ggml_backend_dev_shared_buffer_type(ggml_backend_get_device(backend));
         if (buft_bank != nullptr) {
             buft = buft_bank;
         } else if (!ggml_backend_buft_is_host(buft)) {
@@ -370,38 +423,9 @@ struct llama_stream_cache::impl {
     }
 
     bool alloc_tickets() {
-        // one ticket per layer use, with headroom for graphs that revisit a layer
-        // if a graph needs more, begin_use() keeps the host weight instead
-        const size_t max_tickets = max_uses_per_layer*((size_t) n_layer + 1);
-        const size_t align_host = ggml_backend_buft_get_alignment(ggml_backend_cpu_buffer_type());
-        buf_host_size = GGML_PAD(max_tickets*sizeof(int32_t), align_host);
-        buf_host.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), buf_host_size));
-        if (!buf_host) {
+        if (!tickets.alloc(n_layer)) {
             LLAMA_LOG_WARN("%s: failed to allocate the stream tickets\n", __func__);
             return false;
-        }
-        ggml_backend_buffer_set_usage(buf_host.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-
-        ggml_init_params params_host = {
-            /*.mem_size   =*/ max_tickets*ggml_tensor_overhead(),
-            /*.mem_buffer =*/ nullptr,
-            /*.no_alloc   =*/ true,
-        };
-        ctx_host.reset(ggml_init(params_host));
-        if (!ctx_host) {
-            LLAMA_LOG_WARN("%s: failed to create the stream ticket context\n", __func__);
-            return false;
-        }
-        tickets.reserve(max_tickets);
-        ticket_use.reserve(max_tickets);
-        for (size_t i = 0; i < max_tickets; ++i) {
-            ggml_tensor * t = ggml_new_tensor_1d(ctx_host.get(), GGML_TYPE_I32, 1);
-            t->data = (char *) ggml_backend_buffer_get_base(buf_host.get()) + i*sizeof(int32_t);
-            t->buffer = buf_host.get();
-            *(int32_t *) t->data = 0;
-            ggml_format_name(t, "stream.ticket.%zu", i);
-            tickets.push_back(t);
-            ticket_use[t] = (int32_t) i;
         }
         return true;
     }
@@ -437,18 +461,6 @@ struct llama_stream_cache::impl {
             mr.push_back({ wt.src->data, ggml_nbytes(wt.src) });
         }
         llama_prefetch(std::move(mr));
-    }
-
-    void copy_tensor(const layer & l, size_t ip, int32_t slot, char * bounce, size_t bounce_size) const {
-        ggml_tensor * dst = l.view[view_index(l, slot, ip)];
-        const weight & wt = l.w[ip];
-        const size_t len = ggml_nbytes(wt.src);
-        if (bounce != nullptr && wt.off != (size_t) -1) {
-            if (io.read(wt.off, dst->data, len, bounce, bounce_size) == len) {
-                return;
-            }
-        }
-        memcpy(dst->data, wt.src->data, len);
     }
 
     // fill the whole slot: dense tensors and all experts of the layer
@@ -580,7 +592,7 @@ struct llama_stream_cache::impl {
             return;
         }
         GGML_ASSERT(u < (int32_t) use.layer.size());
-        ggml_tensor * ticket = tickets[u];
+        ggml_tensor * ticket = tickets.at(u);
         use.committed[u] = true;
         // the get_rows forces the scheduler to start a split and call the copy callback for the host ticket
         ggml_tensor * out = ggml_get_rows(g.ctx0, ticket, ticket);
@@ -613,12 +625,11 @@ struct llama_stream_cache::impl {
 
     // scheduler copy callback: fill the use's slot, then keep the lookahead window full
     bool copy(ggml_backend_t backend_, const ggml_tensor * src, ggml_tensor * dst, llama_stream_use & use) {
-        const auto it = ticket_use.find(src);
-        if (it == ticket_use.end()) {
+        const int32_t u = tickets.index_of(src);
+        if (u < 0) {
             return false;
         }
         GGML_ASSERT(backend_ == backend);
-        const int32_t u    = it->second;
         const int32_t slot = slot_of(u);
         GGML_ASSERT(u >= 0 && u < (int32_t) use.layer.size());
         GGML_ASSERT(use.committed[u]);
@@ -671,8 +682,8 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_stream_cache::memory_breakdow
     if (pimpl->enabled()) {
         res[ggml_backend_buffer_get_type(pimpl->buf.get())] += pimpl->buf_size;
     }
-    if (pimpl->buf_host) {
-        res[ggml_backend_buffer_get_type(pimpl->buf_host.get())] += pimpl->buf_host_size;
+    if (pimpl->tickets.buf) {
+        res[ggml_backend_buffer_get_type(pimpl->tickets.buf.get())] += pimpl->tickets.buf_size;
     }
     return res;
 }

@@ -9245,7 +9245,8 @@ static void *ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, cons
     if (strcmp(name, "ggml_backend_split_buffer_type") == 0) {
         return (void *)ggml_backend_sycl_split_buffer_type;
     }
-    if (strcmp(name, "ggml_backend_sycl_shared_buffer_type") == 0) {
+    if (strcmp(name, "ggml_backend_dev_shared_buffer_type") == 0 ||
+        strcmp(name, "ggml_backend_sycl_shared_buffer_type") == 0) {
         return (void *)ggml_backend_sycl_shared_buffer_type;
     }
 

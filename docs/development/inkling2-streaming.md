@@ -107,7 +107,7 @@ stay on the GPU with the rest of the layer. The SYCL backend implements SiTU and
 L2_CLIP for the same reason: without them the MoE activation and the clip chain
 forced a CPU segment and a copy of the gate/up tensors per layer.
 
-The ring is used when `n_tokens > 1`. Decode reads the host weights. The ring
+The ring is used for prefill ubatches (more than one token per unique sequence). Decode reads the host weights. The ring
 is filled by the layer's first streamed op and prefetched `depth` layers ahead.
 The ticket pool holds `8 * (n_layer + 1)` streamed layer uses; beyond that the
 cache keeps the host weights and logs a warning once per graph.
@@ -117,8 +117,8 @@ cache keeps the host weights and logs a warning once per graph.
 `--hybrid-decode-cpu` (also `llama_context_params.hybrid_decode_cpu` and
 `llama-bench --hybrid-decode-cpu <0|1>`) splits the phase work:
 
-- prefill (`n_tokens > 1`): the existing stream ring runs the layer weights
-  on the GPU;
+- prefill (more than one token per unique sequence, `n_tokens > n_seqs_unq`):
+  the existing stream ring runs the layer weights on the GPU;
 - decode: the ring is skipped, the whole graph is forced to the CPU backend,
   and the host weights are read directly.
 
@@ -126,17 +126,18 @@ The attention KV cache and recurrent short-conv state are allocated in the
 CPU-writable device buffer (`SYCL0_shared` on SYCL) when hybrid mode is
 enabled. The SYCL shared buffer type is now marked host-accessible so the CPU
 backend accepts it; both backends use the same buffer in place. The graph
-carries an explicit prefill phase through `llm_graph_params.prefill`. Decode
+carries an explicit `llm_graph_phase` through `llm_graph_params.phase`. Decode
 graphs are forced to the CPU backend, and the `graph_get_cb` forcing of
 `norm` / `l_last` onto the model layer device is suppressed on decode. The
 context synchronizes at the prefill/decode transition and joins stream
 prefetch before switching.
 
-The option requires streamed host weights and a backend with a CPU-writable
-device buffer; otherwise the context logs a warning and disables it. It
-enables KV offload if it was disabled. `llama-bench` takes
-`--hybrid-decode-cpu <0|1>`; it only activates with `--stream-weights 1`
-(otherwise the context logs the disabling warning). The initial fit
+The option requires streamed host weights and disabled op offload:
+`--no-stream-weights` or `--op-offload` conflicts are rejected at parse time
+by the common tools and by `llama-bench` (`--hybrid-decode-cpu <0|1>`). The
+context also checks for a backend with a CPU-writable device buffer and host
+weights; otherwise it logs a warning and disables it. It enables KV offload
+if it was disabled. The initial fit
 simulation uses a `no_alloc` model and may print
 `hybrid decode CPU needs host weights and a CPU-writable GPU cache buffer,
 disabling`; that probe is not the real context and the real context follows
@@ -144,8 +145,9 @@ the normal validation. `sched_reserve()` reserves the prefill graph with
 `prefill = 1` and the token-generation graph with `prefill = 0`, so both GPU
 and CPU compute buffers are sized up front. Crossing a phase still rebuilds
 the graph topology; repeated tokens within a phase reuse the active graph.
-The phase test is `n_tokens > 1`, so a multi-token decode batch (parallel
-sequences or speculative decoding) is classified as prefill. Shared ring slots
+The phase test is `n_tokens > n_seqs_unq`: a ubatch with one token per unique
+sequence is decode, so parallel multi-sequence decode stays on the CPU path.
+Shared ring slots
 stay in raw layout: `ggml_backend_sycl_buffer_init_tensor` skips persistent
 reorder extras for shared buffers (`3ab9625fa`), since ring slots are refilled
 and reused. Short prefills (`n_tokens <= 8`), including the server 2-token
@@ -184,8 +186,8 @@ Usage notes:
 - `-fa on`/`-fa auto` and quantized KV cache types have not been tested with
   the hybrid path;
 - multi-turn decode -> prefill transitions have not been tested yet;
-- multi-sequence decode batches with `n_tokens > 1` are currently classified
-  as prefill by the phase test.
+- multi-sequence decode uses the decode phase, but no server or parallel-client
+  regression test covers it yet.
 
 The bank is a CPU-writable buffer:
 
@@ -536,7 +538,8 @@ build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
 ```
 
 `--stream-weights` is a load-time mode and is enabled by default. The ring is
-used when `n_tokens > 1`; decode reads the host weights. `llama-bench` takes
+used for prefill ubatches (more than one token per unique sequence); decode
+reads the host weights. `llama-bench` takes
 `<0|1>`; `llama-cli` and `llama-server` use the bare flag. Use
 `--no-stream-weights` in the common tools or `--stream-weights 0` in
 `llama-bench` to load the weights normally.

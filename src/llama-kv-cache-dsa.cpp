@@ -53,7 +53,7 @@ llama_kv_cache_dsa::llama_kv_cache_dsa(
     kv_lid = std::make_unique<llama_kv_cache>(
             model, no_alloc, hparams_lid, type_k, type_v,
             v_trans, offload, unified, kv_size, n_seq_max,
-            n_swa, swa_type, nullptr, filter_lid, nullptr, nullptr, "", true);
+            n_swa, swa_type, nullptr, filter_lid, nullptr, nullptr, llama_kv_cache_opts { "", true });
 }
 
 void llama_kv_cache_dsa::clear(bool data) {

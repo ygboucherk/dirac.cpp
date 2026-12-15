@@ -1006,11 +1006,13 @@ Implemented in `569bcbee4`:
 - `include/llama.h` / `src/llama-cparams.h`: `llama_context_params.hybrid_decode_cpu`;
   `common/arg.cpp` adds `--hybrid-decode-cpu` / `--no-hybrid-decode-cpu`
   (`LLAMA_ARG_HYBRID_DECODE_CPU`), and common tools enable stream weights and
-  disable op offload when it is set; `tools/llama-bench` adds
+  disable op offload when it is set (later cleanup validates the final config
+  and rejects conflicting flags at parse time); `tools/llama-bench` adds
   `--hybrid-decode-cpu <0|1>`.
-- `src/llama-graph.h` / `src/llama-graph.cpp`: explicit `prefill` phase on
-  `llm_graph_params` / `llm_graph_context`; graph reuse checks it; the stream
-  ring is skipped when `!prefill` or `n_tokens <= 1`.
+- `src/llama-graph.h` / `src/llama-graph.cpp`: explicit `llm_graph_phase` on
+  `llm_graph_params` / `llm_graph_context` (named `prefill` in the initial
+  commit); graph reuse checks it; the stream
+  ring is skipped when `!prefill` (phase is `n_tokens > n_seqs_unq`).
 - `src/llama-context.h` / `src/llama-context.cpp`: `graph_force_cpu()` assigns
   every decode graph node and leaf to the CPU backend; `graph_get_cb` stops
   forcing `norm` / `l_last` onto the model device on decode; phase switch
@@ -1071,8 +1073,9 @@ Observed caveats:
   `3ab9625fa` also stops short prefills (including the server 2-token probe)
   from corrupting the ring layout. `llama-completion --no-conversation` with
   the full template prompt works too.
-- The decode/encode phase test is `n_tokens > 1`, so parallel multi-sequence
-  decode or speculative multi-token decode is classified as prefill.
+- The phase test is `n_tokens > n_seqs_unq`: parallel multi-sequence decode
+  with one token per sequence maps to CPU decode; no server or parallel-client
+  regression test covers it yet.
 - No `-n` limit on `llama-cli` can make the model appear to wander forever;
   use an explicit `-n` for tests.
 - The fit simulation at context creation uses `no_alloc` and logs

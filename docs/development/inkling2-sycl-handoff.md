@@ -252,13 +252,15 @@ worse net traffic without an F16 GEMM destination and left unchanged.
 - `include/llama.h`, `src/llama-cparams.h`, `common/arg.cpp`,
   `common/common.cpp`, `tools/llama-bench`: add `hybrid_decode_cpu` and
   `--hybrid-decode-cpu` / `--no-hybrid-decode-cpu`
-  (`LLAMA_ARG_HYBRID_DECODE_CPU`). Common tools enable stream weights and
-  disable op offload when the flag is set; `llama-bench` takes
-  `--hybrid-decode-cpu <0|1>`; it only activates with `--stream-weights 1`
-  (otherwise the context logs the disabling warning).
-- `src/llama-graph.h`, `src/llama-graph.cpp`: add `prefill` to
-  `llm_graph_params` / `llm_graph_context`; graph reuse checks it; stream
-  ring use requires `prefill && n_tokens > 1`.
+  (`LLAMA_ARG_HYBRID_DECODE_CPU`). Common tools and `llama-bench` require
+  stream weights and disabled op offload when hybrid is enabled; conflicting
+  flags are rejected at parse time (`llama-bench` takes
+  `--hybrid-decode-cpu <0|1>`). The initial commit auto-set those flags in the
+  option callback; the later CLI cleanup removed that side effect.
+- `src/llama-graph.h`, `src/llama-graph.cpp`: add `llm_graph_phase` to
+  `llm_graph_params` / `llm_graph_context` (named `prefill` in the initial
+  commit); graph reuse checks it; stream ring use requires prefill (more than
+  one token per unique sequence).
 - `src/llama-context.cpp`: force every decode graph node and leaf to the CPU
   backend; suppress `norm` / `l_last` device forcing on decode; synchronize
   and drain stream prefetch at phase switches; probe the prefill graph with at
@@ -654,8 +656,8 @@ Runtime precautions:
    - recover CPU decode speed by shrinking or releasing the pinned ring during
      decode (`LLAMA_STREAM_CACHE_DEPTH=1`, smaller `LLAMA_STREAM_CACHE_MIB`, or
      a free/recreate path);
-   - decide how to classify multi-sequence decode batches (currently
-     `n_tokens > 1` is prefill);
+   - test multi-sequence decode with the server or a parallel client; it now
+     maps to the decode phase (`n_tokens > n_seqs_unq` is prefill);
    - consider caching the graph topology across phase switches if the rebuild
      becomes measurable;
    - fix the noisy fit `no_alloc` warning if desired;

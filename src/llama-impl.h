@@ -1,7 +1,6 @@
 #pragma once
 
 #include "ggml.h" // for ggml_log_level
-#include "ggml-backend.h"
 
 #include <string>
 #include <type_traits>
@@ -77,9 +76,6 @@ static inline ggml_tensor * llama_mul_mat_hadamard(
 
 // Prefetch the host pages needed to gather these rows.
 void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_t n_rows);
-
-// CPU-writable device cache buffer, or nullptr if the device has none.
-ggml_backend_buffer_type_t llama_backend_dev_shared_buft(ggml_backend_dev_t dev);
 
 struct time_meas {
     time_meas(int64_t & t_acc, bool disable = false);

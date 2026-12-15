@@ -30,7 +30,7 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
                             /* layer filters */
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
-                     bool   shared) :
+    const llama_memory_opts & opts) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache_iswa(
         model,
@@ -50,7 +50,7 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
             : filter_attn,
         nullptr,
         nullptr,
-        shared
+        opts
     )),
     mem_recr(new llama_memory_recurrent(
         model,
@@ -64,7 +64,7 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
         filter_recr == nullptr ?
             [&](int32_t il) { return hparams.is_recr(il); }
             : filter_recr,
-        shared
+        opts
     )) {}
 
 llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {

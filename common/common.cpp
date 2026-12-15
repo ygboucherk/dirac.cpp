@@ -388,6 +388,10 @@ void common_init() {
     llama_log_set(common_log_default_callback, NULL);
 }
 
+bool common_params_hybrid_decode_valid(bool hybrid_decode_cpu, bool stream_weights, bool no_op_offload) {
+    return !hybrid_decode_cpu || (stream_weights && no_op_offload);
+}
+
 void common_params_print_info(const common_params & params, bool print_devices) {
 #ifdef NDEBUG
     const char * build_type = "";

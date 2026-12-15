@@ -27,9 +27,9 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     const layer_filter_cb & filter,
     const  layer_reuse_cb & reuse,
     const  layer_share_cb & share,
-                     bool   shared) :
+    const llama_memory_opts & opts) :
     llama_kv_cache_iswa(model, no_alloc, model.hparams, type_k, type_v, v_trans, offload, swa_full, unified,
-            kv_size, n_seq_max, n_ubatch, mem_other, filter, reuse, share, shared) {
+            kv_size, n_seq_max, n_ubatch, mem_other, filter, reuse, share, opts) {
 }
 
 llama_kv_cache_iswa::llama_kv_cache_iswa(
@@ -49,7 +49,7 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     const layer_filter_cb & filter,
     const  layer_reuse_cb & reuse,
     const  layer_share_cb & share,
-                     bool   shared) : unified(unified) {
+    const llama_memory_opts & opts) : unified(unified) {
 
     // chain filters
     const layer_filter_cb filter_base = [&](int32_t il) {
@@ -94,17 +94,20 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
         mem_other_swa = static_cast<llama_kv_cache_iswa *>(mem_other)->get_swa();
     }
 
+    llama_kv_cache_opts kv_opts;
+    kv_opts.shared = opts.shared;
+
     kv_base = std::make_unique<llama_kv_cache>(
             model, no_alloc, hparams, type_k, type_v,
             v_trans, offload, unified, size_base, n_seq_max,
-            0, LLAMA_SWA_TYPE_NONE, mem_other_base, filter_base, reuse, share, "", false, shared);
+            0, LLAMA_SWA_TYPE_NONE, mem_other_base, filter_base, reuse, share, kv_opts);
 
     LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells\n", __func__, size_swa);
 
     kv_swa = std::make_unique<llama_kv_cache>(
             model, no_alloc, hparams, type_k, type_v,
             v_trans, offload, unified, size_swa, n_seq_max,
-            hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share, "", false, shared);
+            hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share, kv_opts);
 }
 
 void llama_kv_cache_iswa::clear(bool data) {

@@ -250,6 +250,41 @@ static void test(void) {
         assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), grammar_eos_params, LLAMA_EXAMPLE_COMMON));
     }
 
+    // hybrid decode needs stream weights and disabled op offload, regardless of argument order
+    {
+        common_params hybrid_params;
+        argv = {"binary_name", "-m", "model_file.gguf", "--hybrid-decode-cpu"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), hybrid_params, LLAMA_EXAMPLE_COMMON));
+        assert(hybrid_params.hybrid_decode_cpu);
+        assert(hybrid_params.stream_weights);
+        assert(hybrid_params.no_op_offload);
+
+        const std::vector<std::vector<std::string>> bad_hybrid = {
+            {"--hybrid-decode-cpu", "--no-stream-weights"},
+            {"--no-stream-weights", "--hybrid-decode-cpu"},
+            {"--hybrid-decode-cpu", "--op-offload"},
+            {"--op-offload", "--hybrid-decode-cpu"},
+        };
+        for (const auto & args : bad_hybrid) {
+            common_params bad_params;
+            argv = {"binary_name", "-m", "model_file.gguf"};
+            argv.insert(argv.end(), args.begin(), args.end());
+            assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), bad_params, LLAMA_EXAMPLE_COMMON));
+        }
+
+        for (const std::vector<std::string> & args : {
+                 std::vector<std::string>{"--stream-weights", "--op-offload"},
+                 std::vector<std::string>{"--op-offload", "--stream-weights"},
+             }) {
+            common_params stream_params;
+            argv = {"binary_name", "-m", "model_file.gguf"};
+            argv.insert(argv.end(), args.begin(), args.end());
+            assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), stream_params, LLAMA_EXAMPLE_COMMON));
+            assert(stream_params.stream_weights);
+            assert(!stream_params.no_op_offload);
+        }
+    }
+
     printf("test-arg-parser: test valid usage\n\n");
 
     argv = {"binary_name", "-m", "model_file.gguf"};

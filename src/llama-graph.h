@@ -49,6 +49,11 @@ enum llm_graph_type {
     LLM_GRAPH_TYPE_DECODER_MTP,
 };
 
+enum llm_graph_phase {
+    LLM_GRAPH_PHASE_DECODE,
+    LLM_GRAPH_PHASE_PREFILL,
+};
+
 enum llm_fused_op {
     LLM_FUSED_OP_FLASH_ATTN,
     LLM_FUSED_OP_FLASH_ATTN_KV_ROWS,
@@ -854,7 +859,7 @@ struct llm_graph_params {
 
     llm_graph_type gtype;
 
-    bool prefill = true; // prompt processing phase vs token decode phase
+    llm_graph_phase phase = LLM_GRAPH_PHASE_PREFILL;
 
     ggml_backend_sched_t sched;
     ggml_backend_t backend_cpu;
@@ -968,7 +973,7 @@ struct llm_graph_params {
             h_nextn_src   == other.h_nextn_src   &&
             model == other.model &&
             gtype == other.gtype &&
-            prefill == other.prefill &&
+            phase == other.phase &&
             cvec  == other.cvec  &&
             loras == other.loras &&
             cross == other.cross;
@@ -1129,7 +1134,7 @@ struct llm_graph_context {
 
     const int64_t n_tokens;
     const int64_t n_outputs;
-    const bool    prefill;
+    const llm_graph_phase phase;
     const int32_t n_ctx_orig; // yarn
 
     const enum llama_pooling_type pooling_type;

@@ -27,7 +27,7 @@ llama_memory_recurrent::llama_memory_recurrent(
                  uint32_t   n_seq_max,
                  uint32_t   n_rs_seq,
     const layer_filter_cb & filter,
-                     bool   shared) : hparams(model.hparams), n_seq_max(n_seq_max), ctxs_bufs(no_alloc) {
+                     llama_memory_opts opts) : hparams(model.hparams), n_seq_max(n_seq_max), ctxs_bufs(no_alloc) {
     const int32_t n_layer = hparams.n_layer();
 
     head = 0;
@@ -88,12 +88,7 @@ llama_memory_recurrent::llama_memory_recurrent(
 
         if (offload) {
             auto * dev = model.dev_layer(i);
-            buft = ggml_backend_dev_buffer_type(dev);
-            if (shared) {
-                if (auto * shared_buft = llama_backend_dev_shared_buft(dev)) {
-                    buft = shared_buft;
-                }
-            }
+            buft = llama_memory_buft(dev, opts.shared);
 
             dev_name = ggml_backend_dev_name(dev);
         }

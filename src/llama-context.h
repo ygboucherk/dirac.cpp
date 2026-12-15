@@ -14,6 +14,7 @@
 
 #include <array>
 #include <map>
+#include <optional>
 #include <vector>
 
 struct llama_model;
@@ -157,8 +158,7 @@ struct llama_context {
                 const llama_ubatch & ubatch,
                     llm_graph_type   gtype,
             llama_memory_context_i * mctx,
-                       ggml_status & ret,
-                           bool   prefill);
+                       ggml_status & ret);
 
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);
@@ -277,12 +277,12 @@ public:
     llm_graph_result * get_gf_res_reserve() const;
 
     // returns the result of ggml_backend_sched_graph_compute_async execution
-    ggml_status graph_compute(ggml_cgraph * gf, bool batched);
+    ggml_status graph_compute(ggml_cgraph * gf, bool use_batch_threads);
 
     // reserve a graph with a dummy ubatch of the specified size
-    // prefill < 0 infers the phase from n_tokens > 1
+    // opt_phase infers the phase from the number of tokens per sequence when empty
     ggml_cgraph * graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr, int prefill = -1);
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr, std::optional<llm_graph_phase> opt_phase = std::nullopt);
 
     // force every tensor of the graph onto the CPU backend
     void graph_force_cpu(ggml_cgraph * gf) const;
@@ -300,9 +300,13 @@ private:
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
                           llm_graph_type   gtype,
-                                     bool   prefill) const;
+                          llm_graph_phase  phase) const;
 
-    llm_graph_cb graph_get_cb(bool prefill) const;
+    ggml_cgraph * build_graph(
+            llm_graph_result * res,
+                  const llm_graph_params & gparams) const;
+
+    llm_graph_cb graph_get_cb(llm_graph_phase phase) const;
 
     // parameters defining the backend scheduler instance
     struct sched_params {
@@ -463,7 +467,7 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
-    int phase_last = -1; // -1: none, 0: decode, 1: prefill
+    std::optional<llm_graph_phase> phase_last;
 
     // stream state of the graph being computed, for the copy callback
     llama_stream_use * stream_use_active = nullptr;

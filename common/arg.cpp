@@ -896,6 +896,10 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     // parse all CLI args now, so that -hf is available below for remote preset resolution
     parse_cli_args();
 
+    if (!common_params_hybrid_decode_valid(params.hybrid_decode_cpu, params.stream_weights, params.no_op_offload)) {
+        throw std::invalid_argument("error: --hybrid-decode-cpu requires --stream-weights and --no-op-offload\n");
+    }
+
     const bool n_threads_set       = params.cpuparams.n_threads       >= 0;
     const bool n_threads_batch_set = params.cpuparams_batch.n_threads >= 0;
 
@@ -2431,9 +2435,6 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "keep the model weights in the CPU buffer and stream them to the GPU for prefill (default: enabled)",
         [](common_params & params, bool value) {
             params.stream_weights = value;
-            if (value) {
-                params.no_op_offload = true;
-            }
         }
     ).set_env("LLAMA_ARG_STREAM_WEIGHTS"));
     add_opt(common_arg(
@@ -2442,10 +2443,6 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "run prefill on the GPU and decode on the CPU using shared KV and recurrent caches (default: disabled)",
         [](common_params & params, bool value) {
             params.hybrid_decode_cpu = value;
-            if (value) {
-                params.stream_weights = true;
-                params.no_op_offload = true;
-            }
         }
     ).set_env("LLAMA_ARG_HYBRID_DECODE_CPU"));
     add_opt(common_arg(

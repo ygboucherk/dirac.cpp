@@ -120,7 +120,9 @@ pp1024 37.7 vs 29.1.
 This is the recommended setup for this host: `--stream-weights` is enabled and
 op offload is disabled by default. `--hybrid-decode-cpu` is an opt-in phase
 split: prefill uses the GPU ring, and token decode runs on the CPU with the
-same KV and recurrent caches in `SYCL0_shared`. At commit `569bcbee4` (binary
+same KV and recurrent caches in `SYCL0_shared`. It requires `--stream-weights`
+and `--no-op-offload`; conflicting `--no-stream-weights` or `--op-offload`
+flags are rejected (also by `llama-bench`). At commit `569bcbee4` (binary
 linked before the commit, build stamp `f58161f53 (12800)`), the hybrid path
 measured pp512 `46.23` t/s (`-r 1 -fa off`),
 tg128 `3.68` t/s (`-r 1 -fa off`), and one-chunk PPL `3.4515 +/- 0.61841`;

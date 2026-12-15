@@ -40,7 +40,7 @@ public:
                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
     const layer_filter_cb & filter_recr = nullptr,
-                     bool   shared = false);
+    const llama_memory_opts & opts = {});
 
     ~llama_memory_hybrid_iswa() = default;
 

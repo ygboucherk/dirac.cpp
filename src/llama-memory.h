@@ -15,6 +15,11 @@ class llama_batch_allocr;
 class llama_io_write_i;
 class llama_io_read_i;
 
+struct llama_memory_opts {
+    // keep cache tensors in a CPU-writable device buffer
+    bool shared = false;
+};
+
 struct llama_memory_params {
     // kv cache
     ggml_type type_k;
@@ -29,7 +34,12 @@ struct llama_memory_params {
 
     // only simulate the memory allocations
     bool no_alloc;
+
+    llama_memory_opts opts;
 };
+
+// device buffer type for cache tensors, optionally CPU-writable
+ggml_backend_buffer_type_t llama_memory_buft(ggml_backend_dev_t dev, bool shared);
 
 // the tensor contexts and backend buffers of a memory instance
 // with no_alloc, dummy buffers are attached instead of allocating the tensor data, so the memory use can still be measured

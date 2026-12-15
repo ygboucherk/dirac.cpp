@@ -66,6 +66,16 @@ bool llama_memory_status_is_fail(llama_memory_status status) {
     return false;
 }
 
+ggml_backend_buffer_type_t llama_memory_buft(ggml_backend_dev_t dev, bool shared) {
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
+    if (shared) {
+        if (auto * shared_buft = ggml_backend_dev_shared_buffer_type(dev)) {
+            buft = shared_buft;
+        }
+    }
+    return buft;
+}
+
 //
 // llama_memory_bufs
 //

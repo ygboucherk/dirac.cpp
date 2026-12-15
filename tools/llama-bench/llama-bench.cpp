@@ -1260,6 +1260,14 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
         params.fit_params_min_ctx = cmd_params_defaults.fit_params_min_ctx;
     }
 
+    const bool has_hybrid_decode = std::find(params.hybrid_decode_cpu.begin(), params.hybrid_decode_cpu.end(), true) != params.hybrid_decode_cpu.end();
+    const bool has_stream_disabled = std::find(params.stream_weights.begin(), params.stream_weights.end(), false) != params.stream_weights.end();
+    const bool has_op_offload = std::find(params.no_op_offload.begin(), params.no_op_offload.end(), false) != params.no_op_offload.end();
+    if (!common_params_hybrid_decode_valid(has_hybrid_decode, !has_stream_disabled, !has_op_offload)) {
+        fprintf(stderr, "error: --hybrid-decode-cpu requires --stream-weights 1 and --no-op-offload 1\n");
+        exit(1);
+    }
+
     return params;
 }
 
