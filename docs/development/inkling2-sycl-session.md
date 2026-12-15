@@ -45,13 +45,15 @@ the S/M follow-up pass is `38229340d`.
   is `794a8fdd8`, with docs `be38497b7` and benchmark refresh docs `4d8c9b781`;
   the attention/glue/tiny-MoE pass is `eede54100`, with benchmark refresh
   docs `43cb3300c`, docs audit `3482f8f54`, second audit plus SYCL build
-  section `ad01329df`, docs update `6c69fc8ab`, and S/M follow-up pass
-  `38229340d`.
+  section `ad01329df`, docs update `6c69fc8ab`, S/M follow-up pass `38229340d`,
+  docs audit `f58161f53`, and hybrid GPU prefill / CPU decode pass `569bcbee4`
+  on branch `hybrid-prefill-decode`.
 - Build `build-sycl`, oneDNN 2026.1, `GGML_SYCL_F16=ON`, `GGML_SYCL_DNNL=on`;
   at `794a8fdd8` the benchmark binary reported build stamp `be38497b7 (12791)`;
   after the `eede54100` rebuild it reports `eede54100 (12794)`; the
   `38229340d` working-tree build reports `6c69fc8ab (12798)` because the
-  binary was linked before the commit.
+  binary was linked before the commit; the `569bcbee4` hybrid build reports
+  `f58161f53 (12800)` because it was linked before that commit.
 
 ## The 350 GFLOPS audit
 
@@ -986,13 +988,16 @@ Tried and not kept:
 - Compact gate_up F16 was assessed as net traffic worse without an F16 GEMM
   destination (F32 GEMM output + conversion adds a pass); left unchanged.
 
-## Hybrid GPU prefill / CPU decode pass (uncommitted after `f58161f53`)
+## Hybrid GPU prefill / CPU decode pass (committed as `569bcbee4`)
 
 Goal: use the fast GPU ring for prompt processing and the CPU for token
 decode, using one shared KV/recurrent cache instead of copying state between
 devices.
 
-Implemented (working tree after `f58161f53`):
+Committed as `569bcbee4` on branch `hybrid-prefill-decode`. The binary was
+linked before the commit, so it reports build stamp `f58161f53 (12800)`.
+
+Implemented in `569bcbee4`:
 
 - `include/llama.h` / `src/llama-cparams.h`: `llama_context_params.hybrid_decode_cpu`;
   `common/arg.cpp` adds `--hybrid-decode-cpu` / `--no-hybrid-decode-cpu`
@@ -1034,7 +1039,7 @@ Build:
   `libllama-bench-impl.so`
   `2dcaf59a8edf538a98bf5a280e94976e18cc51375807c8aef847895d9975470b`.
 
-Validation on this working tree (`-fa off`, `-t 10`):
+Validation for `569bcbee4` (`-fa off`, `-t 10`):
 
 - pp512 hybrid (`-r 1`): `46.23 t/s`, same range as the existing prefill
   table (`45.7`/`46.67`).
@@ -1060,6 +1065,8 @@ Observed caveats:
   `<|message_model|><|content_text|>` and gives an empty/bad answer; this is
   the existing chat-path bug documented above, not a hybrid decode bug.
   `llama-completion --no-conversation` with the full template prompt works.
+- The decode/encode phase test is `n_tokens > 1`, so parallel multi-sequence
+  decode or speculative multi-token decode is classified as prefill.
 - No `-n` limit on `llama-cli` can make the model appear to wander forever;
   use an explicit `-n` for tests.
 - The fit simulation at context creation uses `no_alloc` and logs
@@ -1108,7 +1115,7 @@ Observed caveats:
 | RELBIAS head-shared table loads + masked softmax exp skip | done in `38229340d` | - |
 | Dense weight F16 cache trial | rejected: 54.52 vs 56.92 t/s, memory pressure; reverted | - |
 | Compact gate_up F16 | assessed: worse net traffic without F16 GEMM dst; not implemented | - |
-| Hybrid GPU prefill / CPU decode with shared KV/recurrent cache | kept in working tree after `f58161f53`: pp512 46.23, tg128 3.68 t/s, PPL 3.4515, completion answered; full table and edge cases not tested | - |
+| Hybrid GPU prefill / CPU decode with shared KV/recurrent cache | committed as `569bcbee4`: pp512 46.23, tg128 3.68 t/s, PPL 3.4515, completion answered; full table and edge cases not tested | - |
 
 The audit leaves these scalar on purpose: the plain unary ops
 (sigmoid/log/clamp), `scale_f32`, and `k_sum_rows_f32`; `CTRL_NORM` is dead.

@@ -120,8 +120,9 @@ pp1024 37.7 vs 29.1.
 This is the recommended setup for this host: `--stream-weights` is enabled and
 op offload is disabled by default. `--hybrid-decode-cpu` is an opt-in phase
 split: prefill uses the GPU ring, and token decode runs on the CPU with the
-same KV and recurrent caches in `SYCL0_shared`. On the working tree after
-`f58161f53`, the hybrid path measured pp512 `46.23` t/s (`-r 1 -fa off`),
+same KV and recurrent caches in `SYCL0_shared`. At commit `569bcbee4` (binary
+linked before the commit, build stamp `f58161f53 (12800)`), the hybrid path
+measured pp512 `46.23` t/s (`-r 1 -fa off`),
 tg128 `3.68` t/s (`-r 1 -fa off`), and one-chunk PPL `3.4515 +/- 0.61841`;
 the completion check still answered `The capital of France is Paris.`. The
 full benchmark table was not rerun for this pass. For `llama-bench`, pass
@@ -330,6 +331,7 @@ Run the CPU prefill benchmark:
 Notes:
 
 - `--jinja` is required for chat prompts: the model's template uses its own message tokens, which the built-in template parser does not support.
+- The `llama-cli --jinja` chat path currently omits the final `<|message_model|><|content_text|>` for Inkling and can produce an empty or bad answer; use `llama-completion --no-conversation` with the full template prompt as shown in the SYCL section.
 - The default thread count is the number of physical cores, not the logical CPU count: 10 on this 2 P + 8 E CPU, not 12. An SMT sibling adds little to these quantized GEMM kernels (both threads share the same vector units) and slows its sibling down. Measured pp512 with the IQ1_S model: `-t 10` about 27 t/s, `-t 12` about 22 t/s. Pass `-t 12` to override.
 - The default ubatch size is 1024. A larger ubatch gives each MoE expert more activation rows, which amortizes the weight unpack over more tokens: pp1024 measured about 27 t/s at `-ub 1024` vs about 22 t/s at `-ub 512`. Pass `-ub 512` to override.
 - `-DGGML_OPENMP=OFF` switches from the OpenMP runtime to the internal threadpool, which enables `--poll`, `--prio` and per-thread affinity.

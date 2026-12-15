@@ -43,6 +43,7 @@ configuration remains the fastest Vulkan option.
 | `-lm, --load-mode` | `mmap` | `mmap` |
 | `--no-host` | enabled | enabled |
 | `--stream-weights` | enabled | enabled |
+| `--hybrid-decode-cpu` | disabled (default) | disabled |
 | op offload | disabled (default) | disabled |
 
 For `llama-bench`, op offload is controlled by `--op-offload`:
@@ -135,16 +136,18 @@ The option requires streamed host weights and a backend with a CPU-writable
 device buffer; otherwise the context logs a warning and disables it. It
 enables KV offload if it was disabled. `llama-bench` takes
 `--hybrid-decode-cpu <0|1>` and needs `--stream-weights 1`. The initial fit
-simulation uses a
-`no_alloc` model and may print
+simulation uses a `no_alloc` model and may print
 `hybrid decode CPU needs host weights and a CPU-writable GPU cache buffer,
 disabling`; that probe is not the real context and the real context follows
 the normal validation. `sched_reserve()` reserves the prefill graph with
 `prefill = 1` and the token-generation graph with `prefill = 0`, so both GPU
 and CPU compute buffers are sized up front. Crossing a phase still rebuilds
 the graph topology; repeated tokens within a phase reuse the active graph.
+The phase test is `n_tokens > 1`, so a multi-token decode batch (parallel
+sequences or speculative decoding) is classified as prefill.
 
-Measured on the working tree after `f58161f53` (`-fa off`, `-t 10`):
+Measured at commit `569bcbee4` (`-fa off`, `-t 10`; the binary was linked
+before the commit and reports build stamp `f58161f53 (12800)`):
 
 | test | result |
 |---|---:|
@@ -173,7 +176,9 @@ Usage notes:
 - high CPU and low disk activity mean CPU decode, not the GPU ring fill;
 - `-fa on`/`-fa auto` and quantized KV cache types have not been tested with
   the hybrid path;
-- multi-turn decode -> prefill transitions have not been tested yet.
+- multi-turn decode -> prefill transitions have not been tested yet;
+- multi-sequence decode batches with `n_tokens > 1` are currently classified
+  as prefill by the phase test.
 
 The bank is a CPU-writable buffer:
 
@@ -188,6 +193,8 @@ Relevant controls:
 --stream-weights             keep the weights in the CPU buffer and stream them for prefill (default)
 --no-stream-weights          load the weights normally
 --hybrid-decode-cpu          prefill on the GPU ring and decode on the CPU using shared caches (default: off)
+--no-hybrid-decode-cpu       disable hybrid decode CPU
+LLAMA_ARG_HYBRID_DECODE_CPU=0|1  environment control for common tools
 LLAMA_STREAM_CACHE_MIB=<n>   cap on the whole-layer ring, unset = depth only, 0 disables
 LLAMA_STREAM_CACHE_DEPTH=<n> layers prefetched ahead, default 2
 LLAMA_STREAM_FILL_THREADS=<n> split one layer fill across n threads, default 2

@@ -3,14 +3,15 @@
 This is the checkpoint handoff for the optimization passes after `b3ed093d9`
 through `38229340d`: `eede54100` and its follow-up benchmark/docs refresh
 `43cb3300c`, docs audits `3482f8f54` and `ad01329df`, docs update `6c69fc8ab`,
-and the S/M follow-up pass `38229340d`. It also records the uncommitted hybrid
-GPU-prefill / CPU-decode pass on top of `f58161f53`. The kept and reverted
-changes, measurements, logs, snapshots, build commands, and next steps are
-below. The session history is in `docs/development/inkling2-sycl-session.md`;
-the kernel notes are in `docs/development/inkling2-sycl.md`; the streaming
-notes are in `docs/development/inkling2-streaming.md`; the kernel notes and
-README carry the `eede54100` results, the `38229340d` pp512/pp1024 note, and
-the uncommitted hybrid results. Nothing has been pushed.
+and the S/M follow-up pass `38229340d`. It also records the hybrid
+GPU-prefill / CPU-decode pass committed as `569bcbee4` on branch
+`hybrid-prefill-decode`. The kept and reverted changes, measurements, logs,
+snapshots, build commands, and next steps are below. The session history is
+in `docs/development/inkling2-sycl-session.md`; the kernel notes are in
+`docs/development/inkling2-sycl.md`; the streaming notes are in
+`docs/development/inkling2-streaming.md`; the kernel notes and README carry
+the `eede54100` results, the `38229340d` pp512/pp1024 note, and the hybrid
+results. Nothing has been pushed.
 
 ## Restart checklist
 
@@ -19,21 +20,21 @@ the uncommitted hybrid results. Nothing has been pushed.
    `Working-tree optimization pass (2026-12-15, committed as eede54100)`,
    `Tiny-expert grouped launch (2026-12-15, committed as eede54100)`,
    `S/M follow-up pass (committed as 38229340d)`, and
-   `Hybrid GPU prefill / CPU decode pass (uncommitted after f58161f53)`.
-3. Check `git status --short` and `git diff --check`. `f58161f53` is the
-   current committed head; the hybrid pass and its docs are uncommitted on top
-   of it. The earlier commits are `eede54100` (code and checkpoint docs),
-   `43cb3300c` (README and active docs refresh), `3482f8f54` and `ad01329df`
-   (docs audits; the latter adds the measured Build (SYCL) README section),
-   `6c69fc8ab` (SYCL prompt example), `38229340d` (S/M follow-up), and
-   `f58161f53` (docs audit for `38229340d`). The original pass base was
-   `b3ed093d9`.
+   `Hybrid GPU prefill / CPU decode pass (committed as 569bcbee4)`.
+3. Check `git status --short` and `git diff --check`. `569bcbee4` is the
+   current committed head; the tree is clean at that commit unless later docs
+   edits are uncommitted. The earlier commits are `eede54100` (code and
+   checkpoint docs), `43cb3300c` (README and active docs refresh),
+   `3482f8f54` and `ad01329df` (docs audits; the latter adds the measured
+   Build (SYCL) README section), `6c69fc8ab` (SYCL prompt example),
+   `38229340d` (S/M follow-up), and `f58161f53` (docs audit for
+   `38229340d`). The original pass base was `b3ed093d9`.
 4. Source the oneAPI environment before running or rebuilding:
    `source /opt/intel/oneapi/setvars.sh`.
 5. Rebuild if needed with
    `cmake --build build-sycl --target llama-cli llama-bench llama-completion`
    (the hybrid build was done with `-j 12`; keep one model process at a time).
-6. The current uncommitted hybrid `build-sycl` has:
+6. The current hybrid `build-sycl` after `569bcbee4` has:
    - `libggml-sycl.so.1.0.0`:
      `afc4ab74ea6b6359fa70d5d62cc845d2f2dc504d36d50b2d7089dc439a2a002f`
    - `llama-bench`:
@@ -67,11 +68,10 @@ the uncommitted hybrid results. Nothing has been pushed.
 
 ## Repository and build state
 
-- Repo: `/home/yanis/git-repos/llama.cpp`, branch `chasing-gigaflops`.
+- Repo: `/home/yanis/git-repos/llama.cpp`, branch `hybrid-prefill-decode`.
 - Original base before the first pass: `b3ed093d9` (`docs : fix Inkling SYCL audit wording`).
-- Current HEAD: `f58161f53` (`docs : audit Inkling SYCL notes for 38229340d`); the
-  hybrid pass is uncommitted on top of it.
-- Recent commits: `f58161f53` docs audit for `38229340d`, `38229340d` S/M follow-up pass, `6c69fc8ab` docs update
+- Current HEAD: `569bcbee4` (`llama : split GPU prefill and CPU decode phases`).
+- Recent commits: `569bcbee4` hybrid GPU prefill / CPU decode pass, `f58161f53` docs audit for `38229340d`, `38229340d` S/M follow-up pass, `6c69fc8ab` docs update
   (third audit + SYCL prompt example), `ad01329df` second docs audit + Build
   (SYCL) section, `3482f8f54` first docs audit, `43cb3300c` docs/benchmark
   refresh, `eede54100` optimization pass (code + checkpoint docs), `4d8c9b781`
@@ -103,7 +103,7 @@ the uncommitted hybrid results. Nothing has been pushed.
   `softmax.cpp`, and `src/llama-stream.cpp`; docs in the same commit:
   `README.md`, `inkling2-sycl.md`, `inkling2-streaming.md`,
   `inkling2-sycl-session.md`.
-- Uncommitted hybrid pass code: `include/llama.h`, `common/common.h`,
+- Hybrid pass code in `569bcbee4`: `include/llama.h`, `common/common.h`,
   `common/common.cpp`, `common/arg.cpp`, `tools/llama-bench/llama-bench.cpp`,
   `ggml/src/ggml-sycl/ggml-sycl.cpp`, `src/llama-cparams.h`,
   `src/llama-graph.h`, `src/llama-graph.cpp`, `src/llama-context.h`,
@@ -111,8 +111,8 @@ the uncommitted hybrid results. Nothing has been pushed.
   `src/llama-stream.cpp`, `src/llama-model.cpp`, `src/llama-kv-cache.*`,
   `src/llama-kv-cache-iswa.*`, `src/llama-memory-recurrent.*`,
   `src/llama-memory-hybrid.*`, `src/llama-memory-hybrid-iswa.*`; docs in the
-  same working tree: `README.md`, `docs/development/inkling2-streaming.md`,
-  `inkling2-sycl-session.md`, and this file.
+  same commit: `README.md`, `docs/development/inkling2-streaming.md`,
+  `inkling2-sycl-session.md`, `inkling2-sycl.md`, and this file.
 - No push for this pass.
 - Build: `build-sycl`, oneDNN 2026.1, SYCL compiler 2026.2, Release.
   Build macros in the benchmark log:
@@ -127,8 +127,9 @@ the uncommitted hybrid results. Nothing has been pushed.
   26.07 B params, IQ1_S, 24 physical layers, loop over 6..17 x3, 128 experts,
   top-8.
 - Ring: 3 slots, depth 2, 1221.70 MiB `SYCL0_shared`, direct fill.
-- Benchmark binary build stamp: the current dirty hybrid build reports
-  `f58161f53 (12800)`; the `38229340d` working-tree build reported
+- Benchmark binary build stamp: the current hybrid build reports
+  `f58161f53 (12800)` because it was linked before the `569bcbee4` commit; the
+  `38229340d` working-tree build reported
   `6c69fc8ab (12798)` because it was linked before that commit. The old
   `eede54100` relinked build reported `eede54100 (12794)`, and the `tinygroup`
   snapshot reports `b3ed093d9 (12793)`.
@@ -230,7 +231,7 @@ Rejected/left out: dense weight F16 cache trial (1400 MiB budget) measured
 `54.52` vs `56.92` t/s and was reverted; compact gate_up F16 was assessed as
 worse net traffic without an F16 GEMM destination and left unchanged.
 
-## Hybrid GPU prefill / CPU decode pass (uncommitted after `f58161f53`)
+## Hybrid GPU prefill / CPU decode pass (committed as `569bcbee4`)
 
 - `include/llama.h`, `src/llama-cparams.h`, `common/arg.cpp`,
   `common/common.cpp`, `tools/llama-bench`: add `hybrid_decode_cpu` and
@@ -466,6 +467,9 @@ Cache root: `~/.cache/llama-bins/`.
   `logs/tinygroup_check_down.log`, `logs/ab_tinygroup.txt`: `eede54100`-era
   evidence. The `38229340d` screening runs were terminal-only; no new log files
   were saved.
+- `/tmp/opencode/hybrid_*.log`: `569bcbee4` hybrid validation logs
+  (`hybrid_pp512.log`, `hybrid_pp24.log`, `hybrid_tg128.log`,
+  `hybrid_ppl.log`, `hybrid_completion3.log`).
 - `logs/ab_midgroup.txt`, `logs/ab_bpad_r3.txt`, `logs/midgroup_check.log`,
   `logs/bpad_check.log`: neutral experiments, reverted.
 - `logs/checkpoint_bench_r3.log`, `logs/checkpoint_ppl.log`,
@@ -558,7 +562,8 @@ Runtime precautions:
    follow-up README refresh reran pp128-2048 plus `-ub 2048` with both FA
    modes at `eede54100` (logs `readme_*.log`), and `38229340d` measured
    one-chunk PPL `3.4464 +/- 0.61640` plus `-r 3 -fa off` pp512/pp1024
-   `46.67`/`58.38` t/s. The uncommitted hybrid pass passed pp512 `46.23`,
+   `46.67`/`58.38` t/s. The hybrid pass (`569bcbee4`, binary linked before the
+   commit with build stamp `f58161f53 (12800)`) passed pp512 `46.23`,
    tg128 `3.68`, one-chunk PPL `3.4515 +/- 0.61841`, and the completion check
    with the manual Inkling template prompt.
 2. README and the kernel notes carry the `eede54100` `-r 3` tables; they were
@@ -574,9 +579,8 @@ Runtime precautions:
    - `-fa on` generic TILE path; oneDNN SDPA rejects sinks and per-head masks;
    - remaining dense K-slice/control/attention/compact-buffer items.
 4. If a future experiment regresses, revert only that experiment; use
-   `f58161f53` (current committed head) as the committed baseline rather than
-   applying the historical `checkpoint_uncommitted.patch`. The hybrid pass is
-   currently uncommitted on top of it.
+   `569bcbee4` (current committed head) as the committed baseline rather than
+   applying the historical `checkpoint_uncommitted.patch`.
 5. Hybrid pass next targets:
    - test `-fa on`/`-fa auto`, quantized KV, and multi-turn decode -> prefill
      transitions;
