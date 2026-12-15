@@ -14,13 +14,15 @@ build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
   -p <N> -n 0 -ngl 99 -r 3 -fa off,on
 ```
 
-The default route is the fused down, fused tiny gate_up (`N <= 16`, one
-grouped SIMT launch for all tiny experts), and the library/K-slice gate_up for
-wider experts. The host gate_up MMID uses the K-slice slab path by default when
-the width and type gates pass (`GGML_SYCL_GATEUP_KSLICE=0` disables it; unset or
-`=1` enables it); it supports F32 and F16 src1, so it engages with the F16
-activation cache. The tables below are measured at code `eede54100` (`-r 3`)
-and include the K-slice default (`4969c2a5a`), the attention/glue pass
+The default route is fused down for routed widths up to 128 rows (1-16 row
+experts run together in one grouped SIMT launch per MMID), fused gate_up for
+`N <= 16` on the IQ1_S/IQ2 expert types (also grouped the same way), and the
+library/K-slice gate_up for wider experts; big down experts above 128 rows use
+the library F16 route. The host gate_up MMID uses the K-slice slab path by
+default when the width and type gates pass (`GGML_SYCL_GATEUP_KSLICE=0`
+disables it; unset or `=1` enables it); it supports F32 and F16 src1, so it
+engages with the F16 activation cache. The tables below are measured at code
+`eede54100` (`-r 3`) and include the K-slice default (`4969c2a5a`), the attention/glue pass
 (`794a8fdd8`), the post-head gate_up F16 activation cache and compact MMID
 output folds (`722a43d4c`), and the `eede54100` pass: plain
 `SOFT_MAX -> MUL_MAT` F16 fusion for `-fa off`, F16 relative-bias masks,
@@ -114,13 +116,16 @@ reproducibility.
 
 ### SIMT fused expert GEMM
 
-The MoE down projection is the default SIMT fused route. It decodes the
-Q2_0/NVFP4 weight inside the 128x32 tile with an f32 accumulator and a Q8_0 B
-pack, so the down's F16 weight temp and dequant kernel are gone; it removes
-65 GB of the pass's F16 temp and is neutral in time. Tiny gate/up experts
-(IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S with `N <= 16`) are also fused by default with
-f32 accumulation, and all tiny experts of an MMID run in one grouped BN=16
-SIMT launch. Wider gate/up experts stay on the library/K-slice route unless
+The MoE down projection is the default SIMT fused route for 1-128 routed rows.
+It decodes the Q2_0/NVFP4 weight inside the 128x32 tile with an f32
+accumulator and a Q8_0 B pack, so the down's F16 weight temp and dequant kernel
+are gone for those experts; it was neutral in time when first enabled. The
+earlier uniform-width estimate credited this route with all 65 GB of down F16
+temp, which does not hold under routing skew: big down experts above 128 rows
+still use the library F16 route. Tiny gate/up experts (IQ1_S, IQ2_XXS, IQ2_XS,
+IQ2_S with `N <= 16`) are also fused by default with f32 accumulation, and all
+tiny gate/up experts of an MMID run in one grouped BN=16 SIMT launch. Wider
+gate/up experts stay on the library/K-slice route unless
 `GGML_SYCL_FG_SIMT=1`, which uses the half2 accumulator.
 `GGML_SYCL_FG_HALF_DECODE=1` selects the half2 A-decode arithmetic; it is off
 by default because it moves the PPL to 5.9432 against 5.8986 for f32.
@@ -141,7 +146,8 @@ down, grouped fused tiny gate_up, library/K-slice wide gate_up).
 The softmax float4 passes `test-backend-ops -o SOFT_MAX` (214/214) with the
 per-token sink fix; the CPU one-element sink branch was fixed so the backend
 test passes too. Wide rows now use shared-memory softmax values and the
-`ADD + SOFT_MAX` result is written as F16 for the batched KQV matmul. The
+`ADD + SOFT_MAX` result is written as F16 for the batched KQV matmul; for
+`-fa off` the plain `SOFT_MAX -> MUL_MAT` path also writes F16 directly. The
 attention-bias fold and `MUL + L2_CLIP` are also in.
 
 Historical measurement at `ba8a6f5b3` plus the opt-in gate_up SIMT changes, `-r 3 -fa off,on`,
@@ -176,14 +182,18 @@ numbers are in the session doc, not in the table above.
 In earlier sessions the opt-in gate_up route was neutral against the library,
 not a speed win; one same-session `-r 1` A/B was a wash (pp256 25.81 vs 26.31,
 pp512 33.80 vs 34.07, pp1024 37.06 vs 37.05). With the post-head gate_up F16
-activation cache (`722a43d4c`) it measured slower (42.41 vs 43.14 t/s), so it
-stays opt-in and off by default. The `-r 3` rows here are from an older session
-and lower than the current head table at pp1024 and pp2048 (35.66/31.03
-against 56.7/54.5); the session is slower, and an earlier full-table session
-measured the default path at 36.32/30.85, also below the head table. The down
-projection is the default fused route now: the head table above includes it,
-it removes 65 GB of F16 temp, and it is neutral in time. The grouped variant
-and the per-type details are in `docs/development/inkling2-sycl.md`.
+activation cache (`722a43d4c`) the whole-width route measured slower (42.41 vs
+43.14 t/s), so wider gate_up stays opt-in and off by default; tiny gate_up
+(`N <= 16`) is now fused by default. The `-r 3` rows here are from an older
+session and lower than the current head table at pp1024 and pp2048 (35.66/
+31.03 against 56.7/54.5); the session is slower, and an earlier full-table
+session measured the default path at 36.32/30.85, also below the head table.
+The down projection is the default fused route for 1-128 rows now: the head
+table above includes it, it avoids the F16 weight temp for those experts (the
+old uniform-width 65 GB figure does not hold because big experts above 128 rows
+still use the library F16 route), and it was neutral in time when enabled. The
+grouped variant and the per-type details are in
+`docs/development/inkling2-sycl.md`.
 
 ## Build (CPU, icx/icpx)
 

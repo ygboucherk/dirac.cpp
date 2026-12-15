@@ -1,29 +1,31 @@
 # Inkling 2 SYCL handoff and checkpoint (2026-12-15)
 
-This is the exhaustive handoff for the uncommitted working-tree optimization
-pass after `b3ed093d9`. It records the exact tree state, kept and reverted
-changes, measurements, logs, snapshots, build commands, and next steps. The
-session history is in `docs/development/inkling2-sycl-session.md`; the kernel
-notes are in `docs/development/inkling2-sycl.md`; the kernel notes and README
-were refreshed for `eede54100` in the follow-up docs change. Nothing has been
-pushed.
+This is the checkpoint handoff for the optimization pass after `b3ed093d9`,
+committed as `eede54100` and followed by the benchmark/docs refresh
+`43cb3300c`. It records the kept and reverted changes, measurements, logs,
+snapshots, build commands, and next steps. The session history is in
+`docs/development/inkling2-sycl-session.md`; the kernel notes are in
+`docs/development/inkling2-sycl.md`; the kernel notes and README carry the
+`eede54100` results. Nothing has been pushed.
 
 ## Restart checklist
 
 1. `cd /home/yanis/git-repos/llama.cpp`
 2. Read this file and `docs/development/inkling2-sycl-session.md` sections
-   `Working-tree optimization pass (2026-12-15, uncommitted)` and
-   `Tiny-expert grouped launch (2026-12-15, uncommitted continuation)`.
-3. Check `git status --short` and `git diff --check`. At checkpoint time:
-   eight code files and `inkling2-sycl-session.md` were modified, and this
-   handoff file was untracked. Base HEAD was `b3ed093d9`.
+   `Working-tree optimization pass (2026-12-15, committed as eede54100)` and
+   `Tiny-expert grouped launch (2026-12-15, committed as eede54100)`.
+3. Check `git status --short` and `git diff --check`. At the `43cb3300c`
+   baseline the tree is clean; later docs audit edits may be uncommitted on
+   top of it. `eede54100` contains the code and checkpoint docs, and
+   `43cb3300c` refreshes README and the active docs. The pass base was
+   `b3ed093d9`.
 4. Source the oneAPI environment before running or rebuilding:
    `source /opt/intel/oneapi/setvars.sh`.
 5. Rebuild if needed with
    `cmake --build build-sycl -j2 --target llama-bench` (use `-j4` only
    when memory is quiet; keep one model process at a time).
-6. Current build and `~/.cache/llama-bins/tinygroup` should have the same
-   hashes (checked after the tiny-expert grouping pass):
+6. The listed files in the current build and `~/.cache/llama-bins/tinygroup`
+   should have the same hashes (checked after the tiny-expert grouping pass):
    - `libggml-sycl.so.1.0.0`:
      `c7766ef6781e3a8c79e3bcdbf56c807555899a61ed6ed8e3d8c8d144cf05a7f6`
    - `llama-bench`:
@@ -31,9 +33,9 @@ pushed.
    The earlier `~/.cache/llama-bins/checkpoint` snapshot has
    `libggml-sycl.so.1.0.0` hash
    `570a979c550325dc67784b12d1b7bca0b1f04f16de044b841ce9746c87263dc6`.
-7. If the tree is lost, `~/.cache/llama-bins/checkpoint_uncommitted.patch`
-   contains the code diff and the untracked handoff file. It is a backup,
-   not a commit. Do not apply it on top of an already-dirty tree.
+7. `~/.cache/llama-bins/checkpoint_uncommitted.patch` is the historical diff
+   of the `eede54100` working tree before commit. Do not apply it on top of
+   the committed tree.
 8. Do not apply `~/.cache/llama-bins/pre_direct.patch`; it is a stale
    pre-direct-epilogue experiment snapshot and was left in the cache only
    for history.
@@ -41,10 +43,13 @@ pushed.
 ## Repository and build state
 
 - Repo: `/home/yanis/git-repos/llama.cpp`, branch `chasing-gigaflops`.
-- Base/HEAD: `b3ed093d9` (`docs : fix Inkling SYCL audit wording`).
-- Recent commits: `4d8c9b781` README head refresh, `be38497b7` attention/glue
-  docs, `794a8fdd8` attention/glue code, `fd2adb6e9` docs audit follow-up.
-- Uncommitted code files:
+- Base before the pass: `b3ed093d9` (`docs : fix Inkling SYCL audit wording`).
+- Current HEAD: `43cb3300c` (`docs : refresh SYCL head benchmarks for eede54100`).
+- Recent commits: `43cb3300c` docs/benchmark refresh, `eede54100` optimization
+  pass (code + checkpoint docs), `4d8c9b781` README head refresh, `be38497b7`
+  attention/glue docs, `794a8fdd8` attention/glue code, `fd2adb6e9` docs audit
+  follow-up.
+- Code files in `eede54100`:
   - `ggml/src/ggml-sycl/ggml-sycl.cpp` (+106 / -27 lines in diff)
   - `ggml/src/ggml-sycl/fused-gemm.cpp` (+156 / -11)
   - `ggml/src/ggml-sycl/fused-gemm.hpp` (+8)
@@ -53,9 +58,12 @@ pushed.
   - `ggml/src/ggml-sycl/softmax.cpp` (+55 / -16)
   - `ggml/src/ggml-sycl/softmax.hpp` (+1)
   - `src/llama-graph.cpp` (+1 / -3)
-- Uncommitted docs:
+- Checkpoint docs in `eede54100`:
   - `docs/development/inkling2-sycl-session.md` (+49)
-  - `docs/development/inkling2-sycl-handoff.md` (new, untracked)
+  - `docs/development/inkling2-sycl-handoff.md` (new)
+- Follow-up docs in `43cb3300c`: `README.md`,
+  `docs/development/inkling2-sycl.md`, `inkling2-streaming.md`,
+  `inkling2-sycl-session.md`, `inkling2-sycl-handoff.md`.
 - No push for this pass.
 - Build: `build-sycl`, oneDNN 2026.1, SYCL compiler 2026.2, Release.
   Build macros in the benchmark log:
@@ -70,9 +78,10 @@ pushed.
   26.07 B params, IQ1_S, 24 physical layers, loop over 6..17 x3, 128 experts,
   top-8.
 - Ring: 3 slots, depth 2, 1221.70 MiB `SYCL0_shared`, direct fill.
-- Benchmark binary build stamp: `b3ed093d9 (12793)`. The build stamp is the
-  HEAD commit, not the dirty working tree; the hashes above identify the dirty
-  source build.
+- Benchmark binary build stamp: the current relinked build reports
+  `eede54100 (12794)`. The `tinygroup` snapshot was copied before that final
+  build-stamp relink and reports `b3ed093d9 (12793)`, with the same
+  `libggml-sycl` and `llama-bench` hashes listed above.
 
 ## Kept working-tree changes
 
@@ -179,13 +188,19 @@ Current binary (`~/.cache/llama-bins/tinygroup`), same host and ring,
 
 The tiny-expert grouped launch adds +4.5% against the previous checkpoint in
 an alternating `-r 1` pp1024 pair: `56.89`/`57.00` t/s vs
-`54.52`/`54.38` t/s (`logs/ab_tinygroup.txt`). Against the committed README
-head at `794a8fdd8` (`-r 3 -fa off` `39.1`/`49.5`, `-fa on` `34.6`/`42.5`),
-the current `-r 3` table is about +18.9% / +16.5% at pp512/pp1024 with
-`-fa off` and +14.9% / +10.4% with `-fa on`. For completeness, the previous
-checkpoint binary (`~/.cache/llama-bins/checkpoint`) measured pp512 `41.21 +/- 0.80`,
-pp1024 `53.03 +/- 0.19` (`-fa off -r 3`), PPL `3.4652`, and `SOFT_MAX`
-`214/214` (`logs/checkpoint_bench_r3.log`).
+`54.52`/`54.38` t/s (`logs/ab_tinygroup.txt`). The follow-up full README
+refresh (`43cb3300c`) reran the complete `-r 3` table on the relinked
+`eede54100` build (`logs/readme_off.log`, `readme_off_ub2048.log`,
+`readme_on.log`, `readme_on_ub2048.log`): `-fa off` pp128/256/512/1024/2048/
+`-ub 2048` `22.4`/`34.8`/`45.7`/`56.7`/`54.5`/`58.0` t/s and `-fa on`
+`21.3`/`32.3`/`39.5`/`46.4`/`41.3`/`44.6` t/s; README carries those values.
+Against the previous README head at `794a8fdd8` (`-r 3 -fa off`
+`39.1`/`49.5`, `-fa on` `34.6`/`42.5`), the README table is about
++16.9% / +14.5% at pp512/pp1024 with `-fa off` and +14.2% / +9.2% with
+`-fa on`. For completeness, the previous checkpoint binary
+(`~/.cache/llama-bins/checkpoint`) measured pp512 `41.21 +/- 0.80`, pp1024
+`53.03 +/- 0.19` (`-fa off -r 3`), PPL `3.4652`, and `SOFT_MAX` `214/214`
+(`logs/checkpoint_bench_r3.log`).
 
 Useful earlier A/B in the same session before routing-skew fixes:
 `row2` snapshot pp1024 `-r 1` `50.14` t/s against `quickwins` snapshot
@@ -279,8 +294,8 @@ Cache root: `~/.cache/llama-bins/`.
 - `row2/`: snapshot after only row 2 changes.
 - `quickwins/`: snapshot after rows 2, 3, 13, 14, 16 before routing-skew
   changes and before fast-math revert.
-- `checkpoint_uncommitted.patch`: current `git diff` plus untracked handoff
-  file (regenerate after editing docs if needed).
+- `checkpoint_uncommitted.patch`: historical diff of the `eede54100` working
+  tree before commit; do not apply to the committed tree.
 - `pre_direct.patch`: stale backup before the direct-epilogue experiment;
   do not apply.
 - `logs/tinygroup_bench_r3.log`, `logs/tinygroup_bench_faon_r3.log`,
@@ -349,20 +364,20 @@ Runtime precautions:
 
 ## Next steps after restart
 
-1. Final completion check on the tinygroup binary passed (`tinygroup_completion.log`);
-   `-fa on` `-r 3` pp512/pp1024 also passed (`39.75`/`46.91` t/s). pp2048 and
-   `-ub 2048` were not rerun on this binary yet.
-2. README and the kernel notes now carry the `eede54100` `-r 3` tables
-   (`logs/readme_off.log`, `readme_off_ub2048.log`, `readme_on.log`,
-   `readme_on_ub2048.log`); the docs change is uncommitted until asked.
-3. Decide whether to commit this pass or continue optimization. If continuing,
-   best next targets are:
+1. Validation is complete: completion answered `The capital of France is Paris.`
+   (`tinygroup_completion.log`), `SOFT_MAX` tests are `214/214`, the p32 down
+   check has `rms_rel=4.6e-7`, and the follow-up README refresh reran
+   pp128-2048 plus `-ub 2048` with both FA modes (logs `readme_*.log`).
+2. README and the kernel notes carry the `eede54100` `-r 3` tables and are
+   committed as `43cb3300c`.
+3. The optimization pass is committed as `eede54100`. If continuing, the best
+   next targets are:
    - big down experts (>128 rows) still use oneDNN F16 temp;
    - big gate_up experts still use oneDNN K-slice and compact gate_up/down
      buffers are still F32 and unfused;
    - host gate_up MMID / device-side MMID or MMQ-with-ids (XL);
    - `-fa on` generic TILE path; oneDNN SDPA rejects sinks and per-head masks;
    - remaining dense/control/GQA/softmax/dense-K-slice items from the audit.
-4. If a future experiment regresses, revert only that experiment and keep the
-   snapshot hashes/logs above. The current working tree can be restored from
-   `checkpoint_uncommitted.patch` plus the two docs if necessary.
+4. If a future experiment regresses, revert only that experiment; use
+   `eede54100`/`43cb3300c` as the committed baseline rather than applying the
+   historical `checkpoint_uncommitted.patch`.

@@ -138,9 +138,10 @@ relevant working sets are:
   the 3.5-5.6 MiB slabs below;
 - MMID buffers: full staging is 72 MiB for gate_up `src1` and 72 MiB for
   `dst`, 6x the 12 MiB L3; the Q8_0 down `src1` buffer is 9.6 MiB after
-  `7a2fed4f3` (below the L3). The follow-up (`49549bdd2`) uses a small reused
-  `src1` buffer (largest expert rows) in the per-expert path; full `src1`
-  staging remains for grouped and debug paths. The post-head compact folds
+  `7a2fed4f3` (below the L3). The follow-up (`49549bdd2`) used a small reused
+  `src1` buffer (largest expert rows) in the per-expert path; `eede54100`
+  pre-gathers all valid routed rows once per MMID into `src1_expert`; full
+  `src1` staging remains for grouped and debug paths. The post-head compact folds
   still write one 75.5 MB (72 MiB) expert-major buffer per MMID for the
   epilogue/SITU consumers, but skip the extra 72 MiB scatter copy into the
   original dst layout. The gate_up F16 activation cache adds one 4.5 MiB
@@ -188,10 +189,18 @@ and fits L3, and the streaming object is the ~100 MB gathered `kq_b` output.
   superblocks. It now accepts F16 src1, so it works with the post-head F16
   cache and is default; pair measurements are +1.2-1.3% at pp512/pp1024. Not
   re-tabulated.
-- The follow-up per-expert MMID gathers each expert's src1 rows into one small
+- The follow-up per-expert MMID gathered each expert's src1 rows into one small
   reused buffer instead of the full 72 MiB gate_up / 9.6 MiB down src1
-  staging buffer; the copy bytes are unchanged, only the buffer residency.
-  Direct row-map dst writes were tried and reverted (slower). The later compact
+  staging buffer; the copy bytes were unchanged, only the buffer residency.
+  `eede54100` now pre-gathers all valid routed rows once per MMID into
+  `src1_expert` (same bytes, one gather launch) and launches tiny experts in
+  one grouped BN=16 SIMT kernel. Direct row-map dst writes were tried and
+  reverted (slower).
+- Routing logs later showed strong skew: most experts get 1-16 rows while a
+  handful of big experts (>128 rows) carry most of the 8192 routed rows. The
+  135.6 GB temp and the 65.2 GB down saving above assume every expert fits the
+  fused down width; big down experts above 128 rows still fall back to the
+  library F16 temp, so the actual savings are smaller. The compact
   folds skip the 72 MiB dst scatter copy for the down epilogue and for the
   SITU node (gate_up, Q8_0 and F32, including the per-expert scale MUL when it
   is only consumed by SITU), and cache the gate_up F16 activation once per

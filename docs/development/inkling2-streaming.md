@@ -135,9 +135,9 @@ GGML_SYCL_MMID_SCHED=1       device-scheduled MMID route (default 1, bitmask)
 GGML_SYCL_MMID_TIMING=1      log MMID host wait/sort/launch timings
 GGML_SYCL_MMID_CHECK=1       compare grouped and per-expert MMID outputs
 GGML_SYCL_MMID_SIMT=1        SIMT grouped expert GEMM prototype (small-N win, see inkling2-sycl.md)
-GGML_SYCL_FG_SIMT=1          SIMT per-matmul fused GEMM for the gate_up (the down is default, see inkling2-sycl.md)
-GGML_SYCL_FG_SIMT_Q8=1       fused Q8_0-src1 matmuls outside the MoE down (the down is default)
-GGML_SYCL_FG_SIMT_CHECK=1    compare the fused down with the eager path
+GGML_SYCL_FG_SIMT=1          SIMT per-matmul fused GEMM for wider gate_up (tiny gate_up and down up to 128 rows are default, see inkling2-sycl.md)
+GGML_SYCL_FG_SIMT_Q8=1       fused Q8_0-src1 matmuls outside the MoE down (down up to 128 rows is default)
+GGML_SYCL_FG_SIMT_CHECK=1    compare the fused Q2_0 down with the eager path
 GGML_SYCL_FG_HALF_DECODE=1   half2 A decode in the fused tile (off by default, accuracy cost)
 GGML_SYCL_GATEUP_KSLICE=0    disable the default K-sliced gate_up dequant for F32/F16-src1 MMID (unset/1 enables)
 GGML_SYCL_GATEUP_KSLICE_CHECK=1  compare the K-sliced gate_up with the full path
@@ -164,12 +164,13 @@ bank mode.
 The Q2_0/NVFP4 grouped GEMM is F32-activation only. Q8_0 expert activations
 (`GGML_PREC_Q8`) are dequantized to F32 first, and the dequant is gated on the
 grouped support. On an XMX device the down experts can use the grouped path; on
-the Iris Xe the XMX combos are 0x0. The MoE down is the per-matmul fused route
-by default on the no-XMX path (Q8_0 B pack, f32 accumulator), so it does not
-need the gather bits and the per-expert library F16 fallback no longer runs for
-the down. The Q2_0/NVFP4 gather bits (15/16) stay off by default; the other
-gather bits only select the grouped/XMX path, and the Q2_0 grouped path is
-wrong on the loop model, so it declines.
+the Iris Xe the XMX combos are 0x0. The MoE down is the fused per-matmul route
+by default for 1-128 rows on the no-XMX path (Q8_0 B pack, f32 accumulator);
+1-16 rows also run in the grouped BN=16 tiny-expert launch, and big experts
+above 128 rows still fall back to the library F16 route. The Q2_0/NVFP4 gather
+bits (15/16) stay off by default; the other gather bits only select the
+grouped/XMX path, and the Q2_0 grouped path is wrong on the loop model, so it
+declines. Tiny gate_up is fused by default; wider gate_up uses oneDNN/K-slice.
 
 ## Prefetch depth
 
@@ -333,9 +334,10 @@ The gate/up and down expert matmuls of one layer use the same router ids, so the
 SYCL backend reads the ids back and counts the routed rows once per layer use,
 not twice. The schedule (ids copy, expert counts and offsets, routed rows and a
 skipped flag, grouped tile schedule) lives in `ggml_sycl_mmid_schedule`.
-This is the default host path for the gate_up MMID; the down is the fused
-per-matmul route by default. `GGML_SYCL_MMID_SIMT=1` uses the device-side
-schedule instead (see `inkling2-sycl.md`).
+This is the default host path for both MMID projections: gate_up uses fused
+tiny experts plus library/K-slice wide experts, and down uses fused routes up
+to 128 rows with library F16 for big experts. `GGML_SYCL_MMID_SIMT=1` uses the
+device-side schedule instead (see `inkling2-sycl.md`).
 
 The schedule is valid only for the split it was built in: a later split can
 reuse the same tensor address, so `matches()` requires the same split uid, ids
@@ -505,17 +507,23 @@ Consequences:
 - The direct fill uses one synchronous `pread` stream per fill thread; the drive
   still has headroom, so a deeper queue (io_uring, or more fill threads) may
   help.
-- Improve the GPU expert GEMM: the default down is fused; gate_up is oneDNN
-  with the default K-slice (F32/F16 src1; `GGML_SYCL_GATEUP_KSLICE=0`
-  disables it). The post-head pass removes the MMID dst scatter copies for the
-  SITU and MoE epilogue consumers (and the gate_up per-expert scale MUL when
-  present), and caches the gate_up F32 activation as F16 once per split.
+- Improve the GPU expert GEMM: the default down is fused for 1-128 rows (tiny
+  experts 1-16 share one grouped BN=16 launch); tiny gate_up is fused and
+  grouped the same way, while wider gate_up uses oneDNN with the default
+  K-slice (F32/F16 src1; `GGML_SYCL_GATEUP_KSLICE=0` disables it). Big down
+  experts (>128 rows) and wider gate_up are the remaining library fallbacks.
+  The post-head pass removes the MMID dst scatter copies for the SITU and MoE
+  epilogue consumers (and the gate_up per-expert scale MUL when present), and
+  caches the gate_up F32 activation as F16 once per split; `eede54100` adds
+  the plain `SOFT_MAX -> MUL_MAT` F16 path, F16 relative-bias masks, RELBIAS
+  `KV_TILE=16` mask skipping/vector stores, vec4 wide-row softmax sizing, the
+  one-shot routed-row pre-gather, and the grouped tiny-expert launch.
   Remaining work is cache hints/fill pacing, dense tuning, attention/glue
   fusion, B-only prefetch and device-side MMID; K-split, 64-row/64x64/128x64
-  tiles, float B pack, partial half2, direct dst writes and the 128x64/256
-  fused tile were rejected
-  (measurements in `inkling2-sycl-session.md`). Coalesced IQ dequant, the PD
-  cache and the gate_up activation cache are done.
+  tiles, float B pack, partial half2, direct dst writes, the 128x64/256 fused
+  tile, grouped mid experts and packed-B padding skip were rejected or
+  neutral (measurements in `inkling2-sycl-session.md`). Coalesced IQ dequant,
+  the PD cache and the gate_up activation cache are done.
 - Add a `test-backend-ops` case for non-contiguous q8_0 `MUL_MAT_ID` on Vulkan.
 
 ## Related documentation

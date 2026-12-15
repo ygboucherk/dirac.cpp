@@ -18,7 +18,12 @@ MUL), and records the rejected 64-row tile, K-split and float B pack below.
 The later gate_up cache-locality pass (`4969c2a5a`) makes K-slice default with
 F32/F16 src1 and records the 128x64/256 fused-tile trial below. The
 attention/glue pass (`794a8fdd8`) adds wide-row shared-memory softmax, fused
-softmax-to-KQV F16, tiled Inkling glue, and oneDNN exec caching.
+softmax-to-KQV F16, tiled Inkling glue, and oneDNN exec caching. The
+attention/glue/tiny-MoE pass (`eede54100`) adds plain `SOFT_MAX -> MUL_MAT`
+F16, F16 relative-bias masks, RELBIAS `KV_TILE=16` with mask skipping and
+vector stores, vec4 wide-row softmax sizing, one-shot MMID routed-row
+pre-gather, fused tiny/mid expert routes, and the grouped tiny-expert launch.
+The benchmark/docs refresh is `43cb3300c`.
 
 ## Start state
 
@@ -34,11 +39,12 @@ softmax-to-KQV F16, tiled Inkling glue, and oneDNN exec caching.
   the audit follow-up and its docs are `49549bdd2`; the post-head trial pass
   and its docs are `722a43d4c`; the gate_up cache-locality pass is `4969c2a5a`,
   with docs follow-ups `d88491746` and `fd2adb6e9`; the attention/glue pass
-  is `794a8fdd8`, with docs `be38497b7` and benchmark refresh docs `4d8c9b781`.
+  is `794a8fdd8`, with docs `be38497b7` and benchmark refresh docs `4d8c9b781`;
+  the attention/glue/tiny-MoE pass is `eede54100`, with benchmark refresh
+  docs `43cb3300c`.
 - Build `build-sycl`, oneDNN 2026.1, `GGML_SYCL_F16=ON`, `GGML_SYCL_DNNL=on`;
-  the benchmark binary reports build stamp `be38497b7 (12791)` (source commit
-  `794a8fdd8`; docs head at measurement `be38497b7`, benchmark refresh docs
-  `4d8c9b781`).
+  at `794a8fdd8` the benchmark binary reported build stamp `be38497b7 (12791)`;
+  after the `eede54100` rebuild it reports `eede54100 (12794)`.
 
 ## The 350 GFLOPS audit
 
@@ -65,7 +71,10 @@ The causes, in order:
    fused by default now, so the current temp is 135.6 GB. The full F16 temp
    halves the expert GEMM intensity from ~64 to ~31 FLOP/byte, so the expert
    roofline drops from ~1.9 to ~0.9 TFLOPS. The default down fusion removes
-   65 GB of it; the gate_up carries most of the remaining 135.6 GB.
+   65 GB of it under the old uniform-width assumption; the later routing-skew
+   finding makes that saving partial because big experts above 128 rows still
+   use the library F16 route. The gate_up carries most of the remaining
+   135.6 GB.
 2. The MoE is 128 narrow GEMMs per MMID, N~64, launched serially. At a 64x64
    oneDNN tile that is 36 work-groups for 80 EUs; the device is underfilled.
 3. The backend uses a single in-order queue. Dequant, GEMM, dequant, GEMM
@@ -91,7 +100,7 @@ The improvement table from the audit, with the session status:
 
 | lever | potential | status |
 |---|---:|---|
-| F16 temp per expert (fused dequant / K-slice) | +0-20% | down default (f32 acc); gate_up opt-in (`FG_SIMT=1` half2); K-slice is default with F32/F16 src1 and works with the post-head F16 cache (+1.2-1.3% pair) |
+| F16 temp per expert (fused dequant / K-slice) | +0-20% | down default for 1-128 rows (f32 acc; tiny grouped BN=16); tiny gate_up fused default (f32, grouped); wider gate_up opt-in (`FG_SIMT=1` half2); K-slice is default for wider gate_up with F32/F16 src1 and works with the post-head F16 cache (+1.2-1.3% pair) |
 | 128 narrow GEMMs (one grouped launch) | +5-15% | done (`MMID_SIMT`), small-N win, large-N loss |
 | In-order queue overlap | +5-10% | open |
 | Host ids readback / device schedule | +5-10% | grouped uses it; per-expert still reads |
@@ -291,8 +300,9 @@ down) loop over up to 128 experts and launch one GEMM per non-empty expert,
 conversions (src1 activation and src0 weight) and 136 log one. The gate_up
 wide chunks take the library GEMM, which dequantizes the full expert weight
 to F16 per call: that is the src0 part of the 12,066 conversions and the
-200.8 GB temp round trip (135.6 GB with the default down fusion; the down
-chunks are fused now).
+200.8 GB temp round trip (135.6 GB under the old uniform-width down-fusion
+assumption; the later routing-skew logs show big down experts above 128 rows
+still materialize F16).
 
 CPU/GPU split, same pass shape (36.3 t/s, 28.2 s wall). GPU render busy from
 `/proc/<pid>/fdinfo` (`drm-engine-render`), oneDNN GEMM from
@@ -330,7 +340,9 @@ The device-scheduled MMID is enabled by default (`GGML_SYCL_MMID_SCHED=1`) and i
 eligible for this shape (`src1->ne[2] != 1`), but it declines: the XMX route needs
 XMX, which TGL does not have, and the SIMT grouped fallback requires at most 16
 routed rows per expert on average (`FG_SIMT_GROUPED_MAX_AVG`). pp1024 has about 64
-(8192 routed rows over 128 experts).
+on average (8192 routed rows over 128 experts), but the distribution is highly
+skewed: most experts get 1-16 rows while a handful of big experts (>128 rows)
+carry most of the rows (later routing logs; see the eede54100 pass below).
 
 Forcing it (`GGML_SYCL_MMID_SIMT=1` plus a raised width gate) takes only the gate_up
 MMID: the down's src1 is Q8_0 and the grouped route takes F32 only, so the down
@@ -384,7 +396,9 @@ SIMT result above is the risk signal.
 
 The down MMID is the smaller part of the F16 temp: 65.2 GB of the 200.8 GB
 write+read (gate_up 130.5, dense 5.2). It is the default route for the MoE down;
-the gate_up stays on oneDNN. The earlier K=1152 note was wrong: the type gate
+the gate_up stays on oneDNN (tiny gate_up is now fused by default since
+`eede54100`; wider gate_up stays on oneDNN/K-slice). The earlier K=1152 note
+was wrong: the type gate
 accepts Q2_0 at K % 64 == 0, and 1152 passes. The blockers were the activation
 type (the GLU writes Q8_0 and the fused B pack took F32/F16/BF16 only) and the
 gather mask (the default `GGML_SYCL_XMX_GATHER_TYPES` 0x7FFF has no Q2_0/NVFP4
@@ -594,8 +608,9 @@ working sets are:
   the 480 KiB L2 and about 85% of the 12 MiB L3;
 - MMID staging buffers: full staging was 72 MiB for gate_up `src1` and 72 MiB
   for `dst`, 6x the 12 MiB L3; the Q8_0 down `src1` buffer was 9.6 MiB after
-  `7a2fed4f3` (below the L3; the fourth pass later uses a small reused `src1`
-  buffer in the per-expert path);
+  `7a2fed4f3` (below the L3; the fourth pass later used a small reused `src1`
+  buffer in the per-expert path, and `eede54100` pre-gathers all valid routed
+  rows once per MMID into `src1_expert`);
 - packed B for the fused tile: 144 KiB for the down, 288 KiB for the gate_up;
 - down weights: 0.71 MiB for a Q2_0 expert, 1.42 MiB (1.49 MB) for an NVFP4
   expert.
@@ -868,11 +883,12 @@ Tried and reverted:
   down tile stays 128x32. The gate_up K-slice and down f32 accuracy cost stay
   as before.
 
-## Working-tree optimization pass (2026-12-15, uncommitted)
+## Working-tree optimization pass (2026-12-15, committed as `eede54100`)
 
-After `b3ed093d9`, an uncommitted pass kept: plain `SOFT_MAX -> MUL_MAT`
-F16 fusion for the Inkling `-fa off` overlap (RELBIAS consumes the `ADD`, so
-the old `ADD + SOFT_MAX` hook never fired); F16 relative-bias masks for
+After `b3ed093d9`, the pass kept (committed as `eede54100`): plain
+`SOFT_MAX -> MUL_MAT` F16 fusion for the Inkling `-fa off` overlap (RELBIAS
+consumes the `ADD`, so the old `ADD + SOFT_MAX` hook never fired); F16
+relative-bias masks for
 `-fa off`; vectorized F16 mask loads and stores; RELBIAS `KV_TILE=16` with
 all-dropped mask tiles skipped and vector output stores; `vec4`-based softmax
 block sizing for wide rows; one routed-row pre-gather per host MMID instead
@@ -881,10 +897,14 @@ down/gate_up paths. The routing skew is large: roughly 80-105 tiny experts
 (1-16 rows), 10-80 mid experts (17-128 rows), and 10-17 big experts
 (129-1024 rows) per layer. Fused down now accepts `N > 0`; tiny gate_up
 (`N <= 16`, IQ1_S/IQ2_*) is fused by default with f32 accumulation; tiny
-tiles use 128 threads; max fused N stays 128.
+tiles use 128 threads; max fused N stays 128. The earlier 135.6 GB F16 temp
+estimate assumed every expert fit the fused width; under this skew big down
+experts above 128 rows still materialize F16, so the 65 GB down-temp saving is
+only partial.
 
-Current checkpoint binary (`build stamp b3ed093d9`, working tree) measured
-`-fa off -r 3`: pp512 `41.21 +/- 0.80` t/s, pp1024 `53.03 +/- 0.19` t/s;
+The checkpoint binary (build stamp `b3ed093d9`, before the `eede54100`
+rebuild) measured `-fa off -r 3`: pp512 `41.21 +/- 0.80` t/s, pp1024
+`53.03 +/- 0.19` t/s;
 one-chunk PPL `3.4652` (prior `3.4561`, CPU `3.4505`); `SOFT_MAX` backend
 tests `214/214`. Reverted: SITU/CTRL_TAIL native-exp/tanh fast math (PPL
 `3.4827`), exact MIX state buckets (neutral), fused max-N 256/1024
@@ -892,7 +912,7 @@ tests `214/214`. Reverted: SITU/CTRL_TAIL native-exp/tanh fast math (PPL
 (never active under the routing skew). Full details, log paths, snapshots,
 and next steps are in `docs/development/inkling2-sycl-handoff.md`.
 
-## Tiny-expert grouped launch (2026-12-15, uncommitted continuation)
+## Tiny-expert grouped launch (2026-12-15, committed as `eede54100`)
 
 The host per-expert loop was still issuing one fused launch per tiny expert
 (roughly 80-105 experts with 1-16 rows per layer, each launch underfilling
@@ -905,11 +925,13 @@ down from gathered Q8_0 rows. `fg_simt_tile` stages B from all threads when
 must live in the persistent MMID schedule because the tile-list host-to-device
 copy is asynchronous.
 
-Current binary (`~/.cache/llama-bins/tinygroup`, `libggml-sycl` hash
+The tinygroup snapshot (`~/.cache/llama-bins/tinygroup`, `libggml-sycl` hash
 `c7766ef6781e3a8c79e3bcdbf56c807555899a61ed6ed8e3d8c8d144cf05a7f6`) measured
 `-r 3 -fa off`: pp512 `46.50 +/- 0.23` t/s, pp1024 `57.68 +/- 0.18` t/s;
 `-fa on` `-r 3`: pp512 `39.75 +/- 0.52`, pp1024 `46.91 +/- 0.28` t/s.
-One-chunk PPL `3.4664 +/- 0.62357`; completion answered
+The follow-up README refresh on the relinked `eede54100` build reran the full
+pp128-2048/`-ub 2048` table (`45.7`/`56.7` and `54.5`/`58.0` off; `39.5`/
+`46.4` and `41.3`/`44.6` on). One-chunk PPL `3.4664 +/- 0.62357`; completion answered
 `The capital of France is Paris.`; `GGML_SYCL_FG_SIMT_CHECK=1` p32 down check
 `rms_rel=4.6e-7`. Alternating `-r 1` pp1024 pair against the previous
 checkpoint: `56.89`/`57.00` vs `54.52`/`54.38` t/s (+4.5%). Reverted neutral

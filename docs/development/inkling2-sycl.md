@@ -125,9 +125,11 @@ keep the library GEMM. The B stage loads one half8 per packed column instead
 of one half per column, which is worth about 1-3%.
 
 The MoE down (Q8_0 activation, Q2_0/NVFP4 weight) is the default fused route
-on a device without XMX (the SIMT fallback): no env, the Q8_0 B pack and the
-f32 accumulator. It removes the down's 65 GB F16 temp; the wide gate_up's
-130 GB remains. Tiny gate_up (IQ1_S/IQ2_XXS/IQ2_XS/IQ2_S with `N <= 16`) is
+for 1-128 rows on a device without XMX (the SIMT fallback): no env, the Q8_0 B
+pack and the f32 accumulator. It avoids the down's F16 temp for those experts;
+the old uniform-width estimate credited this route with all 65 GB of down temp,
+which does not hold under routing skew because big experts above 128 rows still
+use the library F16 route. Tiny gate_up (IQ1_S/IQ2_XXS/IQ2_XS/IQ2_S with `N <= 16`) is
 also fused by default with f32 accumulation, and all tiny experts of an MMID
 run in one grouped BN=16 SIMT launch. Wider gate_up (F32/F16/BF16 activation)
 stays opt-in through `GGML_SYCL_FG_SIMT=1`, with the half2 accumulator. The
@@ -169,8 +171,10 @@ column already contains the fused down. The previous README head at `722a43d4c` 
 the `4969c2a5a` K-slice default; the K-slice pair adds +1.2-1.3% at
 pp512/pp1024) is 43.0 t/s at pp1024 (42.4 at `49549bdd2`; 40.7 at the earlier
 `e9d60ee9f` reference). An earlier same-session pair measured 40.33 against
-40.10 +- 0.21 for the eager down, so the time is neutral and the win is the
-65 GB of traffic.
+40.10 +- 0.21 for the eager down, so the time was neutral; the win was the
+down F16 temp traffic, but the old 65 GB figure assumed every expert fit the
+fused width. Under the routing skew, big experts above 128 rows still
+materialize F16, so the saved down traffic is smaller.
 
 A 128x64 tile with 512 threads was measured and is slower
 (22.3/29.3/31.6 t/s), so the tile stays 128x32 with 256 threads.
@@ -301,25 +305,35 @@ matcher reports no norm and the fused call gets `clamp = nullptr`. norm+add,
 norm+matmul, `get_rows` and the strided `cpy` are the other unfused chains.
 
 The MMID routes are the fused MMVQ for decode, the device-scheduled grouped GEMM
-while an expert holds about one tile, and the host path for the rest. At pp1024
-the device route declines for the gate_up (no XMX, about 64 rows per expert
-against the 16-row SIMT gate), so the gate_up runs the host path: ids readback,
-host counting sort, pack, one library GEMM per expert, then a compact output
-to the SITU node (the 72 MiB scatter copy and the per-expert scale MUL are
-skipped when SITU is the only consumer). The down is the fused per-matmul
-route by default (next paragraph), and its compact output goes straight to
-the fused MoE epilogue. The CUDA backend instead takes an MMQ/MMVQ kernel with
-the ids as an argument (one launch, ids compacted on the device); SYCL has no
-MMQ-with-ids prefill path.
+while the total routed width fits the small-group gate, and the host path for
+the rest. Routing at pp1024 is heavily skewed per layer: roughly 30-110 experts
+get 1-16 rows (about 56-380 rows total), 3-82 experts get 17-128 rows, and
+8-21 big experts get more than 128 rows and carry most of the 8192 routed rows.
+The host path reads ids back, counting-sorts rows once per layer pair, and
+pre-gathers all valid src1 rows into an expert-major buffer once per MMID.
+Gate_up: experts with `N <= 16` (IQ1_S/IQ2_*) use the fused f32 route and all
+tiny experts of the MMID run in one grouped BN=16 SIMT launch; wider experts
+use the library/K-slice route, with one GEMM per expert for the big experts, and
+send a compact output to SITU (skipping the 72 MiB scatter copy and the
+per-expert scale MUL). Down: Q2_0/NVFP4 with Q8_0 src1 is fused for `N <= 128`;
+1-16 also uses the grouped BN=16 launch, 17-128 the per-expert f32 SIMT tile,
+and big experts above 128 rows still use the library F16 route. The fused down
+keeps its compact output for the fused MoE epilogue. The CUDA backend instead
+takes an MMQ/MMVQ kernel with the ids as an argument (one launch, ids compacted
+on the device); SYCL has no MMQ-with-ids prefill path.
 
-The MoE down projection is fused by default: src1 is Q8_0 and the weight is
-Q2_0/NVFP4, so it uses the Q8_0 B pack and the f32 accumulator. It removes the
-down's 65 GB F16 temp, but the time is neutral because the f32 accumulator is
-slower than the oneDNN F16 GEMM. The half2 accumulator is not usable there: it
-derails the loop model's recurrent state (PPL 6562). The down epilogue reads
-the compact expert-major output through the routed row map, so the finish
-scatter copy is gone. The gate_up stays on oneDNN; `GGML_SYCL_FG_SIMT=1`
-makes it opt-in with half2. The gate_up K-slice slab path is default with F32
+The MoE down projection is fused by default up to 128 rows: src1 is Q8_0 and
+the weight is Q2_0/NVFP4, so it uses the Q8_0 B pack and the f32 accumulator.
+It removes the down's F16 temp for those experts; big experts above 128 rows
+still fall back to the library F16 route. The f32 accumulator is slower than
+the oneDNN F16 GEMM, so the time for the fused rows alone was neutral when
+enabled. The half2 accumulator is not usable there: it derails the loop
+model's recurrent state (PPL 6562). The down epilogue reads the compact
+expert-major output through the routed row map, so the finish scatter copy is
+gone. Tiny gate_up (`N <= 16`) is also fused by default with f32 accumulation
+and the grouped tiny launch; wider gate_up stays on oneDNN, and
+`GGML_SYCL_FG_SIMT=1` makes the wider route opt-in with half2. The gate_up
+K-slice slab path is default with F32
 or F16 src1 (unset or `GGML_SYCL_GATEUP_KSLICE=1` enables it,
 `GGML_SYCL_GATEUP_KSLICE=0` disables it), so it engages with the post-head F16
 activation cache below. The post-head audit pass also converts
@@ -338,11 +352,12 @@ and leaves `src1_row` contiguous at the Q8_0 row size, so
 `7a2fed4f3`. One warm pp1024 run gave 40.58 t/s against the then-README head
 of 40.7 t/s, inside the noise.
 
-The follow-up (`49549bdd2`) keeps full `src1_contiguous` staging only for
-grouped and debug check paths via `stage_src1_all()`. The per-expert path
-gathers each expert's rows into one small reused `src1_expert` buffer sized
-for the largest expert, for the Q8_0 down and gate_up paths (the post-head
-cache converts the F32 gate_up activation to F16 once, then gathers F16 rows).
+The follow-up (`49549bdd2`) kept full `src1_contiguous` staging only for
+grouped and debug check paths via `stage_src1_all()`. Since `eede54100`,
+`run_per_expert` allocates `src1_expert` for all `n_valid_rows` once per MMID,
+copies every routed row in one gather kernel (from the F16 activation cache
+for gate_up, or raw Q8_0 for down), and slices the expert-major buffer at
+`expert_row_offset * gather_row_size` in the expert loop.
 
 The post-head audit pass converts the contiguous F32 gate_up activation to
 F16 once per split and gathers F16 rows, and folds the MMID dst scatter copy
@@ -398,9 +413,10 @@ superblock split (K=1024 + 1280 when K is 9 superblocks); pre-cache check RMS
 relative errors stay around `7.2-7.6e-7`. The oneDNN matmul PD/primitive is now cached
 in the context, and the Q8_0 B pack loads each 32-value block once. The IQ/q4
 dequant helpers use the coalesced `il = tid % 4, ib = tid / 4` mapping.
-Per-expert MMID now gathers each expert's `src1` rows into a small reused
-buffer instead of staging the full 72 MiB gate_up / 9.6 MiB down buffer;
-grouped and check paths still stage the full buffer.
+The `49549bdd2` follow-up replaced full staging with a small reused per-expert
+`src1` buffer; since `eede54100` the per-expert path pre-gathers all valid rows
+once per MMID into `src1_expert` and slices it by expert offset. Grouped and
+check paths still stage the full `src1_contiguous` buffer.
 
 Rejected experiments (do not retry; full measurements are in
 `inkling2-sycl-session.md`):
@@ -451,9 +467,10 @@ norm+add/norm+matmul/get_rows fusion, device-side MMID) are in
 
 Historical: this was measured with the experts on the GPU (`-ncmoe 99`),
 before the whole-layer ring. The current build is `GGML_SYCL_F16=ON`. The
-library F16 route is the default for the gate_up and the dense projections; the
-Q2_0/NVFP4 down is the fused default, with the library F16 route as its
-fallback.
+library F16/K-slice route is the default for wider gate_up and the dense
+projections; the Q2_0/NVFP4 down is fused by default for up to 128 rows, with
+the library F16 route as its fallback for big experts, and tiny gate_up is
+fused by default.
 
 The Alder Lake GT2 iGPU has no XMX matrix engines. In
 `ggml-sycl/fused-gemm.hpp` the ADL target is assigned `FG_AOT_SG 0`. As a
@@ -503,9 +520,11 @@ when the CPU was busy.
 ## Failed expert MMID experiments
 
 At `pp1024`, about 8192 routed rows are spread over 128 experts, about 64 rows
-per expert. Almost every expert is active. The existing per-expert loop then
-runs one small GEMM per expert (`N` about 64), which is a poor shape for the
-library GEMM, especially without XMX.
+per expert on average. That average is misleading: later routing logs show
+strong skew, with most experts getting 1-16 rows and a handful of big experts
+(>128 rows) carrying most of the rows. The previous per-expert loop ran one
+small GEMM per expert (`N` about 64), which is a poor shape for the library
+GEMM, especially without XMX.
 
 Two opt-in dp4a paths were tried behind `GGML_SYCL_MMID_DP4A`. The env and the
 2D path were removed; this section is historical.
@@ -850,8 +869,10 @@ The current defaults differ from this historical measurement:
 - the tiled MMVQ kernels were fixed to count each dot once
 - Q2_0/NVFP4 fused-GEMM A-stages exist; Q8_0 B is dequantized to F32 before
   the grouped GEMM, gated on grouped support. On this Iris Xe (no XMX combo)
-  the default down is the per-matmul fused SIMT route; the library F16 route
-  is the fallback.
+  the default down is the per-matmul fused SIMT route up to 128 rows (tiny
+  rows use the grouped BN=16 launch); big experts above 128 rows still fall
+  back to the library F16 route. Tiny gate_up is fused by default and grouped
+  across tiny experts; wider gate_up uses the library/K-slice route.
 - FA row lists are gathered; use `-fa off` for prefill speed and `-fa on`
   only when memory is tight (the FA path is slower here; see README).
 
