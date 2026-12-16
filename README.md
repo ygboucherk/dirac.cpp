@@ -96,6 +96,13 @@ build `03f428f6d (12825)`; same hybrid setup and `-r 3`):
 Quantized V requires `-fa on`; the table adds `-ctk q4_0 -ctv q4_0` to the
 hybrid commands above.
 
+The memory columns in the three tables above were measured before the SYCL
+relbias no-alloc pass. That pass removes the skipped F32 relbias
+gather/transpose/add intermediates from `SYCL0 compute`: hybrid q4_0 `-fa on`
+pp1024 dropped from 408.34 to 267.16 MiB and pp2048 from 601.34 to 333.16 MiB.
+The memory columns are therefore upper bounds for the current build; the
+throughput columns were not refreshed.
+
 The `38229340d` pass adds byte-balanced chunked ring fill, narrow tiny-expert
 tile buckets, gate_up K-slice default `> 256` rows, one 4D GQA matmul, shared
 RELBIAS table loads, and masked softmax-exp skipping. The earlier per-change

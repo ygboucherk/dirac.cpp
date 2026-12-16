@@ -61,4 +61,7 @@ struct ggml_sycl_inkling2_args {
 
 bool ggml_sycl_inkling2_match(const ggml_cgraph * cgraph, int i, ggml_sycl_inkling2_args & args);
 
+struct ggml_backend_graph_optimize_params;
+void ggml_sycl_inkling2_graph_optimize(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
+
 void ggml_sycl_inkling2_fused(ggml_backend_sycl_context & ctx, const ggml_sycl_inkling2_args & args);

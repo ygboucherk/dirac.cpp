@@ -1,11 +1,15 @@
 #include "inkling2.hpp"
 
 #include "ggml-impl.h"
+#include "ggml-backend-impl.h"
 #include "ggml-inkling2.h"
 
 #include <algorithm>
 
 static bool inkling2_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    if (!a->data || !b->data) {
+        return false;
+    }
     const char * a0 = (const char *) a->data;
     const char * a1 = a0 + ggml_nbytes(a);
     const char * b0 = (const char *) b->data;
@@ -540,6 +544,33 @@ bool ggml_sycl_inkling2_match(const ggml_cgraph * cgraph, int i, ggml_sycl_inkli
             return inkling2_match_ctrl_tail(cgraph, i, args);
         default:
             return false;
+    }
+}
+
+void ggml_sycl_inkling2_graph_optimize(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        ggml_sycl_inkling2_args args;
+        if (!ggml_sycl_inkling2_match(cgraph, i, args) || args.type != GGML_SYCL_INKLING2_RELBIAS) {
+            continue;
+        }
+
+        ggml_tensor * last = cgraph->nodes[i + args.n_nodes - 1];
+        for (int k = i; k < i + args.n_nodes - 1; k++) {
+            ggml_tensor * t = cgraph->nodes[k];
+            if (!ggml_impl_is_view(t)) {
+                t->flags |= GGML_TENSOR_FLAG_NO_ALLOC;
+            }
+        }
+
+        // the kernel reads the external sources at the last node, keep them alive until then
+        if (params && params->add_alloc_dep) {
+            for (const ggml_tensor * src : { args.rel_tab, args.rel_cur, args.rel_pos, args.rel_mask, args.rel_sub }) {
+                if (src) {
+                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(src), last);
+                }
+            }
+        }
+        i += args.n_nodes - 1;
     }
 }
 

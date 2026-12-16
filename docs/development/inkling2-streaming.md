@@ -178,6 +178,17 @@ mask-fused relbias branch and used the unguarded non-mask fusion, whose output
 aliased a dead input in the hybrid decode compute buffer. CPU prefill keeps the
 fusion when no overlap occurs and falls back to unfused ops when it does.
 
+The SYCL Inkling2 relbias chain is also matched before allocation.
+`ggml_backend_sycl_graph_optimize()` marks its non-view intermediates with
+`GGML_TENSOR_FLAG_NO_ALLOC`, `ggml-alloc` skips those tensors, and
+`add_alloc_dep` keeps the external relbias sources alive until the fused node.
+This removes the skipped F32 gather/transpose/add intermediates from
+`SYCL0 compute` while keeping the fused kernel and final F16 mask. Measured
+with hybrid q4_0 `-fa on`: pp1024 `SYCL0 compute` dropped from 408.34 to
+267.16 MiB and pp2048 from 601.34 to 333.16 MiB. The pass rechecked hybrid
+`-fa off` one-chunk PPL at `3.4485` and q4_0 `-fa on` at `3.7383` (prior
+`3.7401`, within one-chunk variance).
+
 One-chunk PPL on the frozen 4000-byte excerpt `docs/development/ppl.txt`
 (`-c 256 --chunks 1 -ngl 99 --stream-weights --hybrid-decode-cpu -t 10`,
 model `Inkling-2-Mini-UD-IQ1_S.gguf`):
@@ -194,6 +205,8 @@ requires `-fa on`. The q4_0 and q8_0 difference is inside the one-chunk
 uncertainty, and `-fa on` changes the attention path relative to `-fa off`.
 Earlier one-chunk PPL values in this file or the handoff from other builds
 differ by about 0.01-0.02 because of kernel rounding and one-chunk noise.
+The SYCL relbias no-alloc pass rechecked `-fa off` at `3.4485` and q4_0
+`-fa on` at `3.7383` (within the same variance).
 
 The current `-r 3` hybrid tables (including `tg32` and `tg128`) are in the
 [README](../../README.md); they supersede the initial single-run numbers

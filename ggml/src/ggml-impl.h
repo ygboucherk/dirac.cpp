@@ -43,6 +43,9 @@ uint64_t ggml_graph_next_uid(void);
 // required for mmap as gguf only guarantees 32-byte alignment
 #define TENSOR_ALIGNMENT 32
 
+// internal tensor flag: intermediate output of a backend-fused chain, not allocated
+#define GGML_TENSOR_FLAG_NO_ALLOC (GGML_TENSOR_FLAG_COMPUTE << 1)
+
 // static_assert should be a #define, but if it's not,
 // fall back to the _Static_assert C11 keyword.
 // if C99 - static_assert is noop

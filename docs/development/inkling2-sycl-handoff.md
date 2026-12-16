@@ -10,8 +10,9 @@ phase/cache/stream cleanups `f471b5924` and `182b8b6ec`, the README hybrid
 benchmark refresh `070a90b73`, the docs reconciliation `cca40d516`, the
 OpenMP main-thread affinity fix `718c96ecf`, the affinity docs audits
 `26c335580` and `3f6b0b0fd`, the hybrid default-on change `9f225d657`, the
-reverts `457e6144a` and `a101581db`, and the CPU Inkling2 fusion overlap fix
-`6caa0b1c9` on branch `hybrid-prefill-decode`. The kept and reverted changes, current
+reverts `457e6144a` and `a101581db`, the CPU Inkling2 fusion overlap fix
+`6caa0b1c9`, and the uncommitted SYCL relbias no-alloc pass on branch
+`hybrid-prefill-decode`. The kept and reverted changes, current
 cleanup details, FA/quantized-KV validation, affinity-fix validation,
 default-on validation, measurements, logs, snapshots, build commands, and
 next steps are below. The session history is in
@@ -30,6 +31,7 @@ READMEs list the current CLI/bench options. Nothing has been pushed.
    `Flash attention and quantized KV validation`,
    `Hybrid benchmark refresh`, `CPU affinity fix`,
    `Hybrid decode CPU default`, `CPU Inkling2 fusion overlap fix`,
+   `SYCL relbias fusion allocation (uncommitted)`,
    `Hybrid quantized KV perplexity`, and `Next steps after restart`. Also
    read `docs/development/inkling2-sycl-session.md` sections
    `Working-tree optimization pass (2026-12-15, committed as eede54100)`,
@@ -39,7 +41,8 @@ READMEs list the current CLI/bench options. Nothing has been pushed.
    `CPU affinity fix (2026-12-16, committed as 718c96ecf)`,
    `Hybrid decode CPU default (2026-12-16, committed as 9f225d657)`,
    `CPU Inkling2 fusion overlap fix (2026-12-16, committed as 6caa0b1c9)`,
-   and `Hybrid quantized KV perplexity (2026-12-16)`.
+   `SYCL relbias fusion allocation (uncommitted)`, and
+   `Hybrid quantized KV perplexity (2026-12-16)`.
 3. Check `git status --short` and `git diff --check`. Latest code commit is
    `6caa0b1c9` (`ggml-cpu : reject overlapping Inkling2 fusions`); check
    `git log -1` for the current HEAD (docs commits sit on top). It follows
@@ -50,8 +53,10 @@ READMEs list the current CLI/bench options. Nothing has been pushed.
    policy and stream ring split), with cleanup `f471b5924`, README refresh
    `070a90b73`, docs reconciliation `cca40d516`, and docs audits `26c335580`
    and `3f6b0b0fd`.
-   The tree is clean unless later edits are uncommitted. Earlier commits
-   include `3ab9625fa` (SYCL short-prefill / Inkling header fix), `6f370dccc`
+   The working tree currently carries the uncommitted SYCL relbias no-alloc
+   pass (allocator/helper plus active docs) on top of the docs HEAD. Earlier
+   commits include `3ab9625fa` (SYCL short-prefill / Inkling header fix),
+   `6f370dccc`
    (hybrid docs audit),
    `569bcbee4` (hybrid pass), `eede54100`
    (code and checkpoint docs), `43cb3300c` (README and active docs refresh),
@@ -93,6 +98,12 @@ READMEs list the current CLI/bench options. Nothing has been pushed.
    a subsequent `llama-bench` rebuild for the quantized-KV table relinked the
    shared libraries at `03f428f6d (12825)`, and `llama-cli --version`,
    `llama-perplexity --version`, and `llama-bench` now report that build.
+   The uncommitted relbias no-alloc rebuild reports `ac9772de2 (12826)` and
+   changes `libggml-sycl.so.1.0.0` to
+   `58068b82c5ca0c0885d850e4b567e94507186823e0b207b4ccd98e71e99219cf`;
+   `libggml-cpu.so.1.0.0` and `libllama.so.1.0.0` remain
+   `9c654278a044ec7515ddfd0e4ae02888832b43bcb0c7fdce0abd3c0383a8c4c3`
+   and `324510b1ca2bc5b6d34a6fa8dffc7791e2e94448670c5c8a67c3a17bd3bb8ad4`.
    The pre-hybrid `38229340d` hashes were `libggml-sycl.so.1.0.0`
    `f5d5c41473e8a4985869acc05639cd6df9833c74ea035c432bad790c32937909` and
    `libllama.so.1.0.0`
@@ -631,6 +642,28 @@ commands show the equivalent separate `-fa off`/`-fa on` invocations.
   `GGML_CPU_DISABLE_FUSION=1` and `GGML_CPU_INKLING2_FUSION=0` isolated the
   CPU Inkling2 fusions during diagnosis. llama-cli multi-turn conversations
   also work, including quantized KV (`-fa on -ctk q4_0 -ctv q4_0`).
+
+## SYCL relbias fusion allocation (uncommitted)
+
+- The SYCL Inkling2 relbias fusion ran after `ggml-alloc` reserved the graph,
+  so the unused F32 `GET_ROWS`/`CONT`/`ADD` intermediates and the F16 mask
+  cast remained in `SYCL0 compute`. At `n_ctx=16384`, `n_ubatch=1024` this
+  was about 3 GiB of the 3549.34 MiB buffer.
+- `ggml_backend_sycl_graph_optimize()` now matches the relbias chain before
+  allocation and marks its non-view intermediates with
+  `GGML_TENSOR_FLAG_NO_ALLOC`; `ggml-alloc` skips those tensors. External
+  sources are kept alive until the fused node with `add_alloc_dep`.
+  Changed files: `ggml/src/ggml-alloc.c`, `ggml/src/ggml-impl.h`,
+  `ggml/src/ggml-sycl/ggml-sycl.cpp`, `ggml/src/ggml-sycl/inkling2.cpp`,
+  and `ggml/src/ggml-sycl/inkling2.hpp`.
+- Measured hybrid q4_0 `-fa on` `SYCL0 compute`: pp1024 dropped from 408.34
+  to 267.16 MiB (`llama-bench -p 1024 -n 0 ... -r 1`). The pp2048 shape
+  measured 333.16 MiB against 601.34 MiB before the change.
+- Validation (`build ac9772de2 (12826)`): hybrid `-fa off` one-chunk PPL
+  `3.4485 +/- 0.61692` and hybrid q4_0 `-fa on` PPL `3.7383 +/- 0.77326`;
+  hybrid `-fa off` pp256 and hybrid q4_0 `-fa on` pp1024 completed. Logs:
+  `/tmp/opencode/ppl_relbias_noalloc_faoff2.*`, `ppl_relbias_fix2_q4.*`,
+  `bench_faoff_fix2.*`, `bench_relbias_fix2_pp1024.*`.
 
 ## Hybrid quantized KV perplexity (2026-12-16)
 

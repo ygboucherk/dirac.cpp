@@ -297,7 +297,12 @@ the down projection
 (no `RMS_NORM RMS_NORM CONCAT`). The attention bias add is folded into the
 softmax (`ADD + SOFT_MAX`), and the clip's scale mul into the L2 clip
 (`MUL + L2_CLIP`). The relative-bias output feeds the `-fa on` flash-attention
-path (slower here); it is not a single fused kernel for the whole chain. The
+path (slower here); it is not a single fused kernel for the whole chain.
+The SYCL relbias chain is also matched in
+`ggml_backend_sycl_graph_optimize()` before allocation: its non-view
+intermediates are marked `GGML_TENSOR_FLAG_NO_ALLOC` so `ggml-alloc` does not
+reserve the skipped F32 gather/transpose/add buffers, while `add_alloc_dep`
+keeps the external relbias sources alive until the fused node. The
 SYCL topk-moe fusion now fires for the Inkling
 router, including the `exp_probs_b` routing bias: `SIGMOID -> RESHAPE ->
 ADD(bias) -> ARGSORT -> VIEW -> GET_ROWS` runs as one kernel that stores the

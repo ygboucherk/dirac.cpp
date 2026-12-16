@@ -1162,6 +1162,25 @@ conv (static and dynamic), mix, ctrl-tail, and mmid-scale matchers, plus the
 missing ctrl-tail layout checks. CPU prefill keeps the fusion when no overlap
 occurs and falls back to unfused ops when it does.
 
+## SYCL relbias fusion allocation (uncommitted)
+
+The SYCL Inkling2 relbias fusion ran after `ggml-alloc` reserved the graph, so
+the skipped F32 `GET_ROWS`/`CONT`/`ADD` intermediates and the F16 mask cast
+stayed in `SYCL0 compute`. At `n_ctx=16384`, `n_ubatch=1024` this was about
+3 GiB of the 3549.34 MiB buffer. `ggml_backend_sycl_graph_optimize()` now
+matches the chain before allocation, marks its non-view intermediates with
+`GGML_TENSOR_FLAG_NO_ALLOC`, and uses `add_alloc_dep` to keep the external
+relbias sources alive until the fused node. `ggml-alloc` skips the flagged
+tensors.
+
+Validation (`build ac9772de2 (12826)`): hybrid q4_0 `-fa on` `SYCL0 compute`
+pp1024 dropped from 408.34 to 267.16 MiB and pp2048 from 601.34 to 333.16 MiB;
+hybrid `-fa off` one-chunk PPL `3.4485 +/- 0.61692`; hybrid q4_0 `-fa on`
+one-chunk PPL `3.7383 +/- 0.77326`; hybrid `-fa off` pp256 and hybrid q4_0
+`-fa on` pp1024 completed. Logs: `/tmp/opencode/ppl_relbias_noalloc_faoff2.*`,
+`ppl_relbias_fix2_q4.*`, `bench_faoff_fix2.*`,
+`bench_relbias_fix2_pp1024.*`.
+
 ## Hybrid quantized KV perplexity (2026-12-16)
 
 One-chunk PPL on the frozen 4000-byte excerpt `docs/development/ppl.txt`,
@@ -1203,6 +1222,7 @@ because of kernel rounding and one-chunk noise.
 | 64-row fused tile with 128 threads | rejected post-head: 42.26 vs 43.14 (slower) | - |
 | Float B pack for Q8_0 down | rejected post-head: 42.11 vs 43.09 (slower) | - |
 | Fused wider gate_up with F16 activation cache | left opt-in: 42.41 vs 43.14 (slower); tiny gate_up fused default grouped in `eede54100` | - |
+| Post-scheduler SYCL relbias no-alloc pass | working tree (uncommitted): pp1024 `SYCL0 compute` 408.34 -> 267.16 MiB; pp2048 601.34 -> 333.16 MiB; PPL rechecked | - |
 | Gate_up per-expert src1 gather (small buffer instead of 72 MiB staging) | done; buffer residency win, clock neutral | - |
 | 64x64 fused tile with 256 threads | rejected: 39.38 vs 41.44 off (slower) | - |
 | Partial half2 accumulation (widen every 4 or 8 K) for the fused tile | rejected: neutral (40.89 vs 40.78), accuracy risk | - |
