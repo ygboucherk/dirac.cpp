@@ -614,7 +614,8 @@ commands show the equivalent separate `-fa off`/`-fa on` invocations.
   occurs and falls back to unfused ops when it does.
 - Validation: the hybrid `-fa off` failure case works after the fix;
   `GGML_CPU_DISABLE_FUSION=1` and `GGML_CPU_INKLING2_FUSION=0` isolated the
-  CPU Inkling2 fusions during diagnosis.
+  CPU Inkling2 fusions during diagnosis. llama-cli multi-turn conversations
+  also work, including quantized KV (`-fa on -ctk q4_0 -ctv q4_0`).
 
 ## Routing-skew discovery
 
@@ -974,9 +975,9 @@ Runtime precautions:
    - optionally re-run combined prefill/decode and `-n 32,128` benchmarks
      after `718c96ecf` to refresh the README `tg32`/`tg128` rows; the current
      rows were measured in separate invocations before the affinity fix;
-   - add a PPL/logits comparison for `-fa on`/`-fa auto` and quantized KV
-     (`q4_0`/`q8_0`), test `kv_unified` + quantized KV fallback (server
-     default), and test multi-turn decode -> prefill transitions;
+   - add a PPL/logits comparison for quantized KV (`q4_0`/`q8_0`), and test
+     `kv_unified` + quantized KV fallback (server default); llama-cli
+     multi-turn decode -> prefill works, including quantized KV;
    - recover CPU decode speed by shrinking or releasing the pinned ring during
      decode (`LLAMA_STREAM_CACHE_DEPTH=1`, smaller `LLAMA_STREAM_CACHE_MIB`, or
      a free/recreate path);

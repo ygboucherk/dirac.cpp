@@ -1301,4 +1301,5 @@ reachable without XMX or a better GEMM kernel.
   hybrid `-fa off` decode was fixed and verified at `6caa0b1c9`; `-fa on`/
   `-fa auto` and quantized-KV wiring was checked later at the throughput
   level, but PPL/logits comparisons for quantized KV, `kv_unified` fallback,
-  multi-turn, and server/parallel cases remain open.
+  and server/parallel cases remain open; llama-cli multi-turn (including
+  quantized KV) works.

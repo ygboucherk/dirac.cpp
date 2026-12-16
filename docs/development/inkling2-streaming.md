@@ -215,7 +215,8 @@ Usage notes:
   wiring/throughput level, but PPL/logits comparisons for quantized KV are
   still open; `kv_unified` with quantized KV (the `ggml_flash_attn_ext_rows`
   fallback) is untested;
-- multi-turn decode -> prefill transitions have not been tested yet;
+- llama-cli multi-turn decode -> prefill transitions work, including
+  quantized KV (`q4_0`, `-fa on`);
 - multi-sequence decode uses the decode phase, but no server or parallel-client
   regression test covers it yet.
 
