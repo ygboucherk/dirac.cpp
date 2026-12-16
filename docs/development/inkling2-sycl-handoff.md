@@ -90,8 +90,9 @@ READMEs list the current CLI/bench options. Nothing has been pushed.
    `llama-bench`/`llama-completion` were not relinked. A later
    `llama-perplexity` rebuild changed `llama-perplexity` to
    `72a2ba973fd57f763bb9022318e60666c8c5da0a382006be8375690770f11a19`;
-   `llama-cli --version` and `llama-perplexity --version` now report
-   `commit 8b1c53eb0`, while `llama-bench` is still the `9f225d657` build.
+   a subsequent `llama-bench` rebuild for the quantized-KV table relinked the
+   shared libraries at `03f428f6d (12825)`, and `llama-cli --version`,
+   `llama-perplexity --version`, and `llama-bench` now report that build.
    The pre-hybrid `38229340d` hashes were `libggml-sycl.so.1.0.0`
    `f5d5c41473e8a4985869acc05639cd6df9833c74ea035c432bad790c32937909` and
    `libllama.so.1.0.0`
@@ -209,11 +210,11 @@ READMEs list the current CLI/bench options. Nothing has been pushed.
   26.07 B params, IQ1_S, 24 physical layers, loop over 6..17 x3, 128 experts,
   top-8.
 - Ring: 3 slots, depth 2, 1221.70 MiB `SYCL0_shared`, direct fill.
-- Build stamps are mixed in the current `build-sycl` directory: `llama-bench`
-  is still the `9f225d657 (12814)` binary (not relinked after the CPU fix);
-  `llama-cli` and `llama-perplexity` report `8b1c53eb0 (12822)` after later
-  rebuilds. The README tables were measured at `182b8b6ec` (build stamp
-  `182b8b6ec (12808)`). Earlier validation builds reported
+- The latest `build-sycl` rebuild for the quantized-KV benchmark reports
+  `03f428f6d (12825)` for `llama-bench`, `llama-cli`, and `llama-perplexity`.
+  The original hybrid benchmark tables in README were measured at
+  `182b8b6ec` (build stamp `182b8b6ec (12808)`); the quantized-KV README table
+  was measured at `03f428f6d (12825)`. Earlier validation builds reported
   `f58161f53 (12800)` for `569bcbee4`, `6c69fc8ab (12798)` for
   `38229340d`, `eede54100 (12794)` for the `eede54100` relinked build, and
   `b3ed093d9 (12793)` for the `tinygroup` snapshot.

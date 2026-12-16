@@ -79,6 +79,23 @@ thermal/power state, not a footprint change: the iGPU starts near 1.2 GHz /
 first run is a boost sample, a `-r 3` run mixes boost and sustained, and the
 longer pp2048 rows are the most sustained.
 
+Flash attention on with q4_0 KV (`-fa on -ctk q4_0 -ctv q4_0`, measured at
+build `03f428f6d (12825)`; same hybrid setup and `-r 3`):
+
+| test | t/s | non-reclaimable | total memory |
+|---|---:|---:|---:|
+| pp128 | 23.0 | 1299 MiB | 8692 MiB |
+| pp256 | 33.4 | 1343 MiB | 8736 MiB |
+| pp512 | 39.9 | 1469 MiB | 8862 MiB |
+| pp1024 | 46.3 | 1803 MiB | 9196 MiB |
+| pp2048 | 41.1 | 2062 MiB | 9455 MiB |
+| pp2048 -ub 2048 | 44.4 | 2804 MiB | 10197 MiB |
+| tg32 | 3.4 | 1273 MiB | 8666 MiB |
+| tg128 | 4.7 | 1299 MiB | 8692 MiB |
+
+Quantized V requires `-fa on`; the table adds `-ctk q4_0 -ctv q4_0` to the
+hybrid commands above.
+
 The `38229340d` pass adds byte-balanced chunked ring fill, narrow tiny-expert
 tile buckets, gate_up K-slice default `> 256` rows, one 4D GQA matmul, shared
 RELBIAS table loads, and masked softmax-exp skipping. The earlier per-change

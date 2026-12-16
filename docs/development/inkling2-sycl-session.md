@@ -68,9 +68,10 @@ the S/M follow-up pass is `38229340d`.
   binary was linked before the commit; the `569bcbee4` hybrid build reported
   `f58161f53 (12800)`; at `182b8b6ec` the README benchmark binary reported
   `182b8b6ec (12808)`; after the `718c96ecf` rebuild the benchmark binary
-  reported `718c96ecf (12811)`; the `llama-bench` binary reports
-  `9f225d657 (12814)`, while later `llama-cli`/`llama-perplexity` rebuilds
-  report `8b1c53eb0 (12822)`.
+  reported `718c96ecf (12811)`; the `9f225d657` rebuild reported
+  `9f225d657 (12814)`, and the later quantized-KV benchmark rebuild reports
+  `03f428f6d (12825)` for `llama-bench`, `llama-cli`, and
+  `llama-perplexity`.
 
 ## The 350 GFLOPS audit
 
