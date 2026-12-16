@@ -71,3 +71,12 @@ struct llama_cparams {
     // context whose h_nextn device buffer holds the state rows of a batch, see llama_set_ctx_state_src()
     llama_context * ctx_state_src;
 };
+
+struct llama_fused_op_flags {
+    bool flash_attn = false;
+    bool fused_dsv4_hc_pre = false;
+    bool fused_dsv4_hc_comb = false;
+    bool fused_dsv4_hc_post = false;
+    bool fused_top_k_mask = false;
+    bool fused_kv_rows = false;
+};

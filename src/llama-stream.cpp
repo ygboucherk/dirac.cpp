@@ -115,8 +115,7 @@ struct stream_tickets {
     size_t buf_size = 0;
 
     bool alloc(int32_t n_layer) {
-        // one ticket per layer use, with headroom for graphs that revisit a layer
-        // if a graph needs more, begin_use() keeps the host weight instead
+        // if a graph needs more uses, begin_use() keeps the host weight instead
         const size_t max_tickets = max_uses_per_layer*((size_t) n_layer + 1);
         const size_t align_host = ggml_backend_buft_get_alignment(ggml_backend_cpu_buffer_type());
         buf_size = GGML_PAD(max_tickets*sizeof(int32_t), align_host);
@@ -175,6 +174,11 @@ struct stream_ring {
         std::vector<ggml_tensor *> view; // [n_slots * w.size()]
     };
 
+    struct slot {
+        std::thread thread;
+        int32_t layer = -1; // layer in this slot, valid after the thread is joined
+    };
+
     int32_t n_slots = 1;
     int32_t n_layer = 0;
     int32_t n_fill_threads = 2; // threads that split one layer fill; env: LLAMA_STREAM_FILL_THREADS
@@ -195,8 +199,7 @@ struct stream_ring {
 
     // the ring is keyed by graph use, not by block: a looped graph revisits blocks
     // the per-graph use list lives in llama_stream_use, owned by the graph result
-    std::vector<int32_t> slot_layer; // layer currently in each ring slot
-    std::vector<std::thread> pf_threads; // one prefetch thread per slot
+    std::vector<slot> slots;
 
     ggml_context_ptr ctx_bank;
 
@@ -361,8 +364,7 @@ struct stream_ring {
             return false;
         }
 
-        slot_layer.assign(n_slots, -1);
-        pf_threads.resize(n_slots);
+        slots.resize(n_slots);
         return true;
     }
 
@@ -371,6 +373,7 @@ struct stream_ring {
         return (size_t) slot*l.w.size() + ip;
     }
 
+    // the layer for use u lives in slot u % n_slots
     int32_t slot_of(int32_t u) const {
         return u % n_slots;
     }
@@ -523,7 +526,7 @@ struct stream_ring {
                 t.join();
             }
         }
-        slot_layer[slot] = il;
+        slots[slot].layer = il;
     }
 
     void start_prefetch(const llama_stream_use & use, int32_t u) {
@@ -531,37 +534,38 @@ struct stream_ring {
             return;
         }
         const int32_t il   = use.layer[u];
-        const int32_t slot = slot_of(u);
-        // check the thread first: it may be writing slot_layer[slot]
-        if (pf_threads[slot].joinable() || slot_layer[slot] == il) {
+        const int32_t slot_index = slot_of(u);
+        slot & sl = slots[slot_index];
+        // check the thread first: it may still be writing the slot
+        if (sl.thread.joinable() || sl.layer == il) {
             return;
         }
         prefetch_layer(il);
-        pf_threads[slot] = std::thread([this, il, slot] { fill_layer(il, slot); });
+        sl.thread = std::thread([this, il, slot_index] { fill_layer(il, slot_index); });
     }
 
     void reset_prefetch() {
-        for (auto & th : pf_threads) {
-            if (th.joinable()) {
-                th.join();
+        for (auto & sl : slots) {
+            if (sl.thread.joinable()) {
+                sl.thread.join();
             }
         }
     }
 
     // wait for the prefetch that owns this slot, if any
-    void join_slot(int32_t slot) {
-        std::thread & th = pf_threads[slot];
-        if (th.joinable()) {
-            th.join();
+    void join_slot(int32_t slot_index) {
+        slot & sl = slots[slot_index];
+        if (sl.thread.joinable()) {
+            sl.thread.join();
         }
     }
 
     void prepare_use(int32_t u, int32_t il) {
-        const int32_t slot = slot_of(u);
-        join_slot(slot);
-        if (slot_layer[slot] != il) {
+        const int32_t slot_index = slot_of(u);
+        join_slot(slot_index);
+        if (slots[slot_index].layer != il) {
             prefetch_layer(il);
-            fill_layer(il, slot);
+            fill_layer(il, slot_index);
         }
     }
 
