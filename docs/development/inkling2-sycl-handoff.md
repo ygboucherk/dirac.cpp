@@ -29,14 +29,17 @@ READMEs list the current CLI/bench options. Nothing has been pushed.
    `Follow-up fixes`, `Phase, cache, and stream cleanup`,
    `Flash attention and quantized KV validation`,
    `Hybrid benchmark refresh`, `CPU affinity fix`,
-   `Hybrid decode CPU default`, and `Next steps after restart`. Also read
-   `docs/development/inkling2-sycl-session.md` sections
+   `Hybrid decode CPU default`, `CPU Inkling2 fusion overlap fix`,
+   `Hybrid quantized KV perplexity`, and `Next steps after restart`. Also
+   read `docs/development/inkling2-sycl-session.md` sections
    `Working-tree optimization pass (2026-12-15, committed as eede54100)`,
    `Tiny-expert grouped launch (2026-12-15, committed as eede54100)`,
    `S/M follow-up pass (committed as 38229340d)`,
    `Hybrid GPU prefill / CPU decode pass (committed as 569bcbee4)`,
-   `CPU affinity fix (2026-12-16, committed as 718c96ecf)`, and
-   `Hybrid decode CPU default (2026-12-16, committed as 9f225d657)`.
+   `CPU affinity fix (2026-12-16, committed as 718c96ecf)`,
+   `Hybrid decode CPU default (2026-12-16, committed as 9f225d657)`,
+   `CPU Inkling2 fusion overlap fix (2026-12-16, committed as 6caa0b1c9)`,
+   and `Hybrid quantized KV perplexity (2026-12-16)`.
 3. Check `git status --short` and `git diff --check`. Latest code commit is
    `6caa0b1c9` (`ggml-cpu : reject overlapping Inkling2 fusions`); check
    `git log -1` for the current HEAD (docs commits sit on top). It follows
@@ -77,12 +80,18 @@ READMEs list the current CLI/bench options. Nothing has been pushed.
      `4b2f9bc3f2f6d83ded348b7237bd10e5f59ee66ef95c3c4468346d2b50118d7b`
      (`libllama-completion-impl.so`:
      `ab9671ad85698af05c92d4976b53eb43a31d9fc36865b5150e10830510ac47ca`)
-   After `6caa0b1c9`, `libggml-cpu.so` changed to
+   The fix build (linked before `6caa0b1c9` was committed and reporting
+   `457e6144a`) changed `libggml-cpu.so` to
    `9c654278a044ec7515ddfd0e4ae02888832b43bcb0c7fdce0abd3c0383a8c4c3` and
-   `llama-debug`/`llama-cli` were rebuilt (`llama-cli`
-   `4f4a203abfd12fac7de268b6e8041741345833c2cf639f1dc29b570133956111`);
+   rebuilt `llama-debug` (`10b88a9620e7e5024aa253df3a004d3e215ee3475ff688fb9f262c90ea7dea17`)
+   and `llama-cli`
+   (`4f4a203abfd12fac7de268b6e8041741345833c2cf639f1dc29b570133956111`);
    `libggml-sycl.so.1.0.0` and `libllama.so.1.0.0` are unchanged, and
-   `llama-bench`/`llama-completion` were not relinked.
+   `llama-bench`/`llama-completion` were not relinked. A later
+   `llama-perplexity` rebuild changed `llama-perplexity` to
+   `72a2ba973fd57f763bb9022318e60666c8c5da0a382006be8375690770f11a19`;
+   `llama-cli --version` and `llama-perplexity --version` now report
+   `commit 8b1c53eb0`, while `llama-bench` is still the `9f225d657` build.
    The pre-hybrid `38229340d` hashes were `libggml-sycl.so.1.0.0`
    `f5d5c41473e8a4985869acc05639cd6df9833c74ea035c432bad790c32937909` and
    `libllama.so.1.0.0`
@@ -200,13 +209,14 @@ READMEs list the current CLI/bench options. Nothing has been pushed.
   26.07 B params, IQ1_S, 24 physical layers, loop over 6..17 x3, 128 experts,
   top-8.
 - Ring: 3 slots, depth 2, 1221.70 MiB `SYCL0_shared`, direct fill.
-- Benchmark binary build stamp: the current `build-sycl` reports
-  `9f225d657 (12814)` after the hybrid default-on rebuild. The README tables
-  were measured at `182b8b6ec` (build stamp `182b8b6ec (12808)`).
-  Earlier validation builds reported `f58161f53 (12800)` for `569bcbee4`,
-  `6c69fc8ab (12798)` for `38229340d`, `eede54100 (12794)` for the
-  `eede54100` relinked build, and `b3ed093d9 (12793)` for the `tinygroup`
-  snapshot.
+- Build stamps are mixed in the current `build-sycl` directory: `llama-bench`
+  is still the `9f225d657 (12814)` binary (not relinked after the CPU fix);
+  `llama-cli` and `llama-perplexity` report `8b1c53eb0 (12822)` after later
+  rebuilds. The README tables were measured at `182b8b6ec` (build stamp
+  `182b8b6ec (12808)`). Earlier validation builds reported
+  `f58161f53 (12800)` for `569bcbee4`, `6c69fc8ab (12798)` for
+  `38229340d`, `eede54100 (12794)` for the `eede54100` relinked build, and
+  `b3ed093d9 (12793)` for the `tinygroup` snapshot.
 
 ## Kept changes in `eede54100`
 
@@ -349,7 +359,7 @@ Measured on the working tree (`-fa off`, `-t 10`):
 |---|---:|
 | pp512, hybrid, `-r 1` | `46.23 t/s` |
 | tg128, hybrid, `-r 1`, n_ctx=128 | `3.68 t/s` |
-| one-chunk PPL (`ppl.txt`, `-c 256 --chunks 1`) | `3.4515 +/- 0.61841` |
+| one-chunk PPL (`docs/development/ppl.txt`, `-c 256 --chunks 1`) | `3.4515 +/- 0.61841` |
 | completion (`llama-completion --no-conversation`, manual template) | `The capital of France is Paris.` |
 | shared context, `-c 512` | `1321.36 MiB` (`1221.70` ring + `96.00` KV + `3.66` RS) |
 | pp24, hybrid, `-r 1` | `0.35 t/s` (~70 s wall) |
@@ -622,21 +632,23 @@ commands show the equivalent separate `-fa off`/`-fa on` invocations.
 
 ## Hybrid quantized KV perplexity (2026-12-16)
 
-One-chunk PPL on `docs/development/ppl.txt` (4000 bytes; sha256
-`8efc8b68eecaba3407a993eb6b77bbb6ea3991e83f54519c830d3081be56812d`),
+One-chunk PPL on the frozen 4000-byte excerpt `docs/development/ppl.txt`
+(sha256 `8efc8b68eecaba3407a993eb6b77bbb6ea3991e83f54519c830d3081be56812d`),
 `-c 256 --chunks 1 -ngl 99 --stream-weights --hybrid-decode-cpu -t 10`,
 model `Inkling-2-Mini-UD-IQ1_S.gguf`:
 
-| KV / FA | PPL |
-|---|---:|
-| F16, `-fa off` | `3.4485 +/- 0.61709` |
-| F16, `-fa on` | `3.6593 +/- 0.71963` |
-| q4_0, `-fa on` | `3.7401 +/- 0.77308` |
-| q8_0, `-fa on` | `3.7664 +/- 0.77029` |
+| KV / FA | extra flags | PPL |
+|---|---|---:|
+| F16, `-fa off` | none | `3.4485 +/- 0.61709` |
+| F16, `-fa on` | none | `3.6593 +/- 0.71963` |
+| q4_0, `-fa on` | `-ctk q4_0 -ctv q4_0` | `3.7401 +/- 0.77308` |
+| q8_0, `-fa on` | `-ctk q8_0 -ctv q8_0` | `3.7664 +/- 0.77029` |
 
-These values are only comparable on this exact text and command; the q4_0 and
-q8_0 difference is inside the one-chunk uncertainty, and `-fa on` changes the
-attention path as well as `-fa off`. Logs:
+These values are only comparable on this exact text and command; quantized V
+requires `-fa on`. The q4_0 and q8_0 difference is inside the one-chunk
+uncertainty, and `-fa on` changes the attention path relative to `-fa off`.
+Earlier one-chunk PPL values from other builds differ by about 0.01-0.02
+because of kernel rounding and one-chunk noise. Logs:
 `/tmp/opencode/ppl_hybrid_f16_faon.*`, `ppl_hybrid_q4_0_faon.*`,
 `ppl_hybrid_q8_0_faon.*` (and the earlier `ppl_hybrid_faoff.*`).
 
@@ -669,7 +681,7 @@ The tinygroup snapshot (`~/.cache/llama-bins/tinygroup`), same host and ring,
 | pp1024, `-r 3` | `57.68 +/- 0.18` t/s |
 | pp512, `-r 3`, `-fa on` | `39.75 +/- 0.52` t/s |
 | pp1024, `-r 3`, `-fa on` | `46.91 +/- 0.28` t/s |
-| one-chunk PPL (`ppl.txt`, `-c 256 --chunks 1`) | `3.4664 +/- 0.62357` |
+| one-chunk PPL (`docs/development/ppl.txt`, `-c 256 --chunks 1`) | `3.4664 +/- 0.62357` |
 | completion check (`tinygroup_completion.log`) | `The capital of France is Paris.` |
 | `test-backend-ops test -o SOFT_MAX` | `214/214`, SYCL0 OK |
 
@@ -696,7 +708,7 @@ stamp `6c69fc8ab (12798)`; terminal runs, no new log files saved):
 |---|---:|
 | `-r 3 -fa off` pp512 | `46.67 +/- 0.13` t/s |
 | `-r 3 -fa off` pp1024 | `58.38 +/- 0.58` t/s |
-| one-chunk PPL (`ppl.txt`, `-c 256 --chunks 1`) | `3.4464 +/- 0.61640` |
+| one-chunk PPL (`docs/development/ppl.txt`, `-c 256 --chunks 1`) | `3.4464 +/- 0.61640` |
 | `test-backend-ops test -o SOFT_MAX` | `214/214` |
 | paired `-r 1` pp1024 vs old head | `+1.9%` to `+5.1%` across sessions |
 
@@ -857,9 +869,11 @@ Cache root: `~/.cache/llama-bins/`.
   `row14`, `row15`, `row16`, `row9`, `downsmall`, `gateupsmall`,
   `tinywg128`, `wg128all`, `downbig`, `direct_pp1024_r1.log`: experiment
   screens.
-- `docs/development/ppl.txt`: 4 KB text used for one-chunk PPL (previously
-  kept at `~/.cache/llama-bins/ppl.txt` and `/tmp/opencode/ppl.txt`). The
-  older `~/.cache/llama-bins/verify_prompt.txt` is the other prompt helper.
+- `docs/development/ppl.txt`: frozen 4000-byte excerpt of
+  `docs/development/inkling2-sycl.md` used for one-chunk PPL (previously kept
+  at `~/.cache/llama-bins/ppl.txt` and `/tmp/opencode/ppl.txt`); keep it fixed
+  so PPL stays comparable. The older `~/.cache/llama-bins/verify_prompt.txt`
+  is the other prompt helper.
 
 To run a snapshot binary, point `LD_LIBRARY_PATH` at the snapshot directory
 because the binary RUNPATH points at the active build directory:

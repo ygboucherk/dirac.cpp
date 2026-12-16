@@ -5,20 +5,21 @@
 Full model (`Inkling-2-Mini-UD-IQ1_S.gguf`, 7.22 GiB, 26.07 B), one
 whole-layer ring (dense + experts), depth 2 (3 slots, 1221.70 MiB
 `SYCL0_shared`), measured at code `182b8b6ec` (the measurement binary reported
-build stamp `182b8b6ec (12808)`), hybrid enabled by default
-(`--stream-weights 1 --hybrid-decode-cpu 1`), with the per-head
-flash-attention patch and the 8-row llama-bench output cap, direct fill:
+build stamp `182b8b6ec (12808)`) with hybrid enabled
+(`--stream-weights 1 --hybrid-decode-cpu 1`; hybrid is default-on since
+`9f225d657`), the per-head flash-attention patch, and the 8-row llama-bench
+output cap, direct fill:
 
 ```sh
 source /opt/intel/oneapi/setvars.sh
 build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
-  -p <N> -n 0 -ngl 99 --stream-weights 1 -r 3 -fa off
+  -p <N> -n 0 -ngl 99 --stream-weights 1 --hybrid-decode-cpu 1 -r 3 -fa off
 build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
-  -p <N> -n 0 -ngl 99 --stream-weights 1 -r 3 -fa on
+  -p <N> -n 0 -ngl 99 --stream-weights 1 --hybrid-decode-cpu 1 -r 3 -fa on
 build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
-  -p 0 -n 32,128 -ngl 99 --stream-weights 1 -r 3 -fa off
+  -p 0 -n 32,128 -ngl 99 --stream-weights 1 --hybrid-decode-cpu 1 -r 3 -fa off
 build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
-  -p 0 -n 32,128 -ngl 99 --stream-weights 1 -r 3 -fa on
+  -p 0 -n 32,128 -ngl 99 --stream-weights 1 --hybrid-decode-cpu 1 -r 3 -fa on
 ```
 
 The default route is fused down for routed widths up to 128 rows (when an MMID
@@ -219,7 +220,7 @@ activation cache (`722a43d4c`) the whole-width route measured slower (42.41 vs
 43.14 t/s), so wider gate_up stays opt-in and off by default; tiny gate_up
 (`N <= 16`) is now fused by default. The `-r 3` rows here are from an older
 session and lower than the current head table at pp1024 and pp2048 (35.66/
-31.03 against 56.7/54.5); the session is slower, and an earlier full-table
+31.03 against 57.7/55.6); the session is slower, and an earlier full-table
 session measured the default path at 36.32/30.85, also below the head table.
 The down projection is the default fused route for 1-128 rows now: the head
 table above includes it, it avoids the F16 weight temp for those experts (the

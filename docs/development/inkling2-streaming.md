@@ -175,20 +175,22 @@ mask-fused relbias branch and used the unguarded non-mask fusion, whose output
 aliased a dead input in the hybrid decode compute buffer. CPU prefill keeps the
 fusion when no overlap occurs and falls back to unfused ops when it does.
 
-One-chunk PPL on `docs/development/ppl.txt` (4000 bytes,
-`-c 256 --chunks 1 -ngl 99 --stream-weights --hybrid-decode-cpu -t 10`,
+One-chunk PPL on the frozen 4000-byte excerpt `docs/development/ppl.txt`
+(`-c 256 --chunks 1 -ngl 99 --stream-weights --hybrid-decode-cpu -t 10`,
 model `Inkling-2-Mini-UD-IQ1_S.gguf`):
 
-| KV / FA | PPL |
-|---|---:|
-| F16, `-fa off` | `3.4485 +/- 0.61709` |
-| F16, `-fa on` | `3.6593 +/- 0.71963` |
-| q4_0, `-fa on` | `3.7401 +/- 0.77308` |
-| q8_0, `-fa on` | `3.7664 +/- 0.77029` |
+| KV / FA | extra flags | PPL |
+|---|---|---:|
+| F16, `-fa off` | none | `3.4485 +/- 0.61709` |
+| F16, `-fa on` | none | `3.6593 +/- 0.71963` |
+| q4_0, `-fa on` | `-ctk q4_0 -ctv q4_0` | `3.7401 +/- 0.77308` |
+| q8_0, `-fa on` | `-ctk q8_0 -ctv q8_0` | `3.7664 +/- 0.77029` |
 
-These values are only comparable on this exact text and command; the q4_0 and
-q8_0 difference is inside the one-chunk uncertainty, and `-fa on` changes the
-attention path as well as `-fa off`.
+These values are only comparable on this exact text and command; quantized V
+requires `-fa on`. The q4_0 and q8_0 difference is inside the one-chunk
+uncertainty, and `-fa on` changes the attention path relative to `-fa off`.
+Earlier one-chunk PPL values in this file or the handoff from other builds
+differ by about 0.01-0.02 because of kernel rounding and one-chunk noise.
 
 The current `-r 3` hybrid tables (including `tg32` and `tg128`) are in the
 [README](../../README.md); they supersede the initial single-run numbers
@@ -200,7 +202,7 @@ binary was linked before the commit and reports build stamp
 |---|---:|
 | pp512, hybrid, `-r 1` | `46.23 t/s` |
 | tg128, hybrid, `-r 1`, n_ctx=128 | `3.68 t/s` |
-| one-chunk PPL (`ppl.txt`, `-c 256 --chunks 1`) | `3.4515 +/- 0.61841` |
+| one-chunk PPL (`docs/development/ppl.txt`, `-c 256 --chunks 1`) | `3.4515 +/- 0.61841` |
 | completion (`llama-completion --no-conversation`) | `The capital of France is Paris.` |
 | shared context, `-c 512` | `1321.36 MiB` (`1221.70` ring + `96.00` KV + `3.66` RS) |
 

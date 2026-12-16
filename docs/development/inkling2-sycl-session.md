@@ -12,7 +12,8 @@ measurements, and the remaining work. Updated 2026-12-16 for the phase/cache
 cleanups (`f471b5924`, `182b8b6ec`), README hybrid benchmark refresh
 (`070a90b73`), the OpenMP main-thread affinity restore (`718c96ecf`), the docs
 audits (`26c335580`, `3f6b0b0fd`), the hybrid decode CPU default-on change
-(`9f225d657`), and the CPU Inkling2 fusion overlap fix (`6caa0b1c9`). Updated
+(`9f225d657`), the CPU Inkling2 fusion overlap fix (`6caa0b1c9`), and the
+multi-turn/quantized-PPL docs (`8b1c53eb0`, `2f74b3593`). Updated
 2026-12-15 for the hybrid pass and the
 short-prefill/header fix. Updated 2026-12-14: the MoE down
 projection is the default fused route. Later commits add the Q8_0 MMID staging
@@ -67,8 +68,9 @@ the S/M follow-up pass is `38229340d`.
   binary was linked before the commit; the `569bcbee4` hybrid build reported
   `f58161f53 (12800)`; at `182b8b6ec` the README benchmark binary reported
   `182b8b6ec (12808)`; after the `718c96ecf` rebuild the benchmark binary
-  reported `718c96ecf (12811)`; after the `9f225d657` rebuild the current
-  benchmark binary reports `9f225d657 (12814)`.
+  reported `718c96ecf (12811)`; the `llama-bench` binary reports
+  `9f225d657 (12814)`, while later `llama-cli`/`llama-perplexity` rebuilds
+  report `8b1c53eb0 (12822)`.
 
 ## The 350 GFLOPS audit
 
@@ -1054,12 +1056,14 @@ Build:
   initially failed because `llama-context.cpp` needed `ggml-impl.h` for
   `ggml_cgraph`; fixed and rebuilt successfully. `llama-completion` already
   exists in `build-sycl/bin`.
-- Current build hashes: `libggml-sycl.so.1.0.0`
+- Build hashes at `569bcbee4`: `libggml-sycl.so.1.0.0`
   `afc4ab74ea6b6359fa70d5d62cc845d2f2dc504d36d50b2d7089dc439a2a002f`;
   `libllama.so.1.0.0`
   `0edb006b487db31c766316a4f51c6eb979bb1892a2806f8c59b32257602d39a4`;
   `libllama-bench-impl.so`
   `2dcaf59a8edf538a98bf5a280e94976e18cc51375807c8aef847895d9975470b`.
+  Current build hashes are in `inkling2-sycl-handoff.md` (the build directory
+  has mixed rebuild stamps).
 
 Validation for `569bcbee4` (`-fa off`, `-t 10`):
 
@@ -1067,7 +1071,7 @@ Validation for `569bcbee4` (`-fa off`, `-t 10`):
   table (`45.7`/`46.67`).
 - tg128 hybrid (`-r 1`, n_ctx=128): `3.68 t/s`; the shared context still had
   the `1221.70 MiB` ring allocated (`1273.36 MiB` total shared context).
-- one-chunk PPL (`ppl.txt`, `-c 256 --chunks 1`): `3.4515 +/- 0.61841`
+- one-chunk PPL (`docs/development/ppl.txt`, `-c 256 --chunks 1`): `3.4515 +/- 0.61841`
   (earlier GPU `3.4464`, CPU `3.4505`).
 - completion with the manual Inkling template prompt and
   `--no-conversation`: `The capital of France is Paris. ...`.
@@ -1159,20 +1163,22 @@ occurs and falls back to unfused ops when it does.
 
 ## Hybrid quantized KV perplexity (2026-12-16)
 
-One-chunk PPL on `docs/development/ppl.txt`, `-c 256 --chunks 1 -ngl 99
---stream-weights --hybrid-decode-cpu -t 10`, model
+One-chunk PPL on the frozen 4000-byte excerpt `docs/development/ppl.txt`,
+`-c 256 --chunks 1 -ngl 99 --stream-weights --hybrid-decode-cpu -t 10`, model
 `Inkling-2-Mini-UD-IQ1_S.gguf`:
 
-| KV / FA | PPL |
-|---|---:|
-| F16, `-fa off` | `3.4485 +/- 0.61709` |
-| F16, `-fa on` | `3.6593 +/- 0.71963` |
-| q4_0, `-fa on` | `3.7401 +/- 0.77308` |
-| q8_0, `-fa on` | `3.7664 +/- 0.77029` |
+| KV / FA | extra flags | PPL |
+|---|---|---:|
+| F16, `-fa off` | none | `3.4485 +/- 0.61709` |
+| F16, `-fa on` | none | `3.6593 +/- 0.71963` |
+| q4_0, `-fa on` | `-ctk q4_0 -ctv q4_0` | `3.7401 +/- 0.77308` |
+| q8_0, `-fa on` | `-ctk q8_0 -ctv q8_0` | `3.7664 +/- 0.77029` |
 
-These values are only comparable on this exact text and command; the q4_0 and
-q8_0 difference is inside the one-chunk uncertainty, and `-fa on` changes the
-attention path as well as `-fa off`.
+These values are only comparable on this exact text and command; quantized V
+requires `-fa on`. The q4_0 and q8_0 difference is inside the one-chunk
+uncertainty, and `-fa on` changes the attention path relative to `-fa off`.
+Earlier one-chunk PPL values from other builds differ by about 0.01-0.02
+because of kernel rounding and one-chunk noise.
 
 ## Remaining work
 
