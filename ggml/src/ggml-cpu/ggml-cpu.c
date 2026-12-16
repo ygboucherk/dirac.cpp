@@ -3974,6 +3974,10 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     }
 
 #ifdef GGML_USE_OPENMP
+#if defined(__gnu_linux__)
+    cpu_set_t main_affinity;
+    bool restore_affinity = n_threads > 1 && sched_getaffinity(0, sizeof(main_affinity), &main_affinity) == 0;
+#endif
     if (n_threads > 1) {
         #pragma omp parallel num_threads(n_threads)
         {
@@ -4012,6 +4016,15 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 
     // don't leave affinity set on the main thread
     clear_numa_thread_affinity();
+#if defined(GGML_USE_OPENMP) && defined(__gnu_linux__)
+    // the next threadpool derives its default mask from the current thread affinity
+    if (restore_affinity) {
+        const int err = pthread_setaffinity_np(pthread_self(), sizeof(main_affinity), &main_affinity);
+        if (err != 0) {
+            fprintf(stderr, "warn: failed to restore main thread affinity: %s (%d)\n", strerror(err), err);
+        }
+    }
+#endif
 
     enum ggml_status ret = threadpool->ec;
 
