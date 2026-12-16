@@ -127,12 +127,12 @@ This is the recommended setup for this host: `--stream-weights` is enabled and
 op offload is disabled by default. `--hybrid-decode-cpu` is an opt-in phase
 split: prefill uses the GPU ring, and token decode runs on the CPU with the
 same KV and recurrent caches in `SYCL0_shared`. The tables above are measured
-with hybrid enabled. Its defaults satisfy the requirement for streamed host
+with hybrid enabled. Those defaults satisfy the requirement for streamed host
 weights (`--stream-weights`) and disabled op offload (`--no-op-offload`);
 conflicting `--no-stream-weights` or `--op-offload` flags are rejected (also
 by `llama-bench`, e.g. `--stream-weights 0` or `-opo 1`). The initial hybrid
-pass at `569bcbee4` measured pp512
-`46.23` t/s (`-r 1 -fa off`), tg128 `3.68` t/s (`-r 1 -fa off`), and
+pass at `569bcbee4` measured pp512 `46.23` t/s (`-r 1 -fa off`), tg128
+`3.68` t/s (`-r 1 -fa off`), and
 one-chunk PPL `3.4515 +/- 0.61841`; the completion check answered
 `The capital of France is Paris.`. The `3ab9625fa` fix keeps shared ring slots
 in raw layout, so short prefills and the server probe no longer corrupt them.

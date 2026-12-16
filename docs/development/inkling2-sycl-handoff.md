@@ -7,12 +7,12 @@ and the S/M follow-up pass `38229340d`. It also records the hybrid
 GPU-prefill / CPU-decode pass committed as `569bcbee4`, its docs audit
 `6f370dccc`, the SYCL short-prefill / Inkling header fix `3ab9625fa`, the
 phase/cache/stream cleanups `f471b5924` and `182b8b6ec`, the README hybrid
-benchmark refresh `070a90b73`, the docs reconciliation `cca40d516`, and the
-OpenMP main-thread affinity fix `718c96ecf` on branch `hybrid-prefill-decode`.
-The kept and reverted changes, current cleanup details, FA/quantized-KV
-validation, affinity-fix validation, measurements, logs, snapshots, build
-commands, and next steps are below. The session history is in
-`docs/development/inkling2-sycl-session.md`; the kernel notes are in
+benchmark refresh `070a90b73`, the docs reconciliation `cca40d516`, the
+OpenMP main-thread affinity fix `718c96ecf`, and the follow-up docs audit
+`26c335580` on branch `hybrid-prefill-decode`. The kept and reverted changes,
+current cleanup details, FA/quantized-KV validation, affinity-fix validation,
+measurements, logs, snapshots, build commands, and next steps are below. The
+session history is in `docs/development/inkling2-sycl-session.md`; the kernel notes are in
 `docs/development/inkling2-sycl.md`; the streaming notes are in
 `docs/development/inkling2-streaming.md`; README carries the hybrid
 `182b8b6ec` `-r 3` results (including `tg32`/`tg128`), while the kernel notes
@@ -22,25 +22,26 @@ READMEs list the current CLI/bench options. Nothing has been pushed.
 ## Restart checklist
 
 1. `cd /home/yanis/git-repos/llama.cpp`
-2. Read this file and `docs/development/inkling2-sycl-session.md` sections
+2. Read this file, especially `Hybrid GPU prefill / CPU decode pass`,
+   `Follow-up fixes`, `Phase, cache, and stream cleanup`,
+   `Flash attention and quantized KV validation`,
+   `Hybrid benchmark refresh`, `CPU affinity fix`, and
+   `Next steps after restart`. Also read
+   `docs/development/inkling2-sycl-session.md` sections
    `Working-tree optimization pass (2026-12-15, committed as eede54100)`,
    `Tiny-expert grouped launch (2026-12-15, committed as eede54100)`,
-   `S/M follow-up pass (committed as 38229340d)`, and
-   `Hybrid GPU prefill / CPU decode pass (committed as 569bcbee4)`,
-   `Follow-up fixes (committed as 3ab9625fa)`,
-   `Phase, cache, and stream cleanup (2026-12-16; f471b5924, 182b8b6ec)`,
-   `Flash attention and quantized KV validation`,
-   `Hybrid benchmark refresh (070a90b73)`, and
-   `CPU affinity fix (2026-12-16; 718c96ecf)`. Also read the updated
-   `## Next steps after restart` below.
+   `S/M follow-up pass (committed as 38229340d)`,
+   `Hybrid GPU prefill / CPU decode pass (committed as 569bcbee4)`, and
+   `CPU affinity fix (2026-12-16, committed as 718c96ecf)`.
 3. Check `git status --short` and `git diff --check`. Current HEAD is
-   `718c96ecf` (`ggml-cpu : restore main thread affinity after OpenMP
-   compute`); latest code commit is `718c96ecf`, with prior code commit
-   `182b8b6ec` (phase backend policy and stream ring split), cleanup commit
-   `f471b5924`, README refresh `070a90b73`, and docs reconciliation
-   `cca40d516`. Check `git status` for later edits; the docs audit edits may
-   be uncommitted. Earlier commits include `3ab9625fa` (SYCL short-prefill / Inkling header fix),
-   `6f370dccc` (hybrid docs audit), `569bcbee4` (hybrid pass), `eede54100`
+   `26c335580` (`docs : audit hybrid notes and record affinity fix`); latest
+   code commit is `718c96ecf` (`ggml-cpu : restore main thread affinity after
+   OpenMP compute`), with prior code commit `182b8b6ec` (phase backend
+   policy and stream ring split), cleanup commit `f471b5924`, README refresh
+   `070a90b73`, and docs reconciliation `cca40d516`. The tree is clean unless
+   later edits are uncommitted. Earlier commits include `3ab9625fa` (SYCL
+   short-prefill / Inkling header fix), `6f370dccc` (hybrid docs audit),
+   `569bcbee4` (hybrid pass), `eede54100`
    (code and checkpoint docs), `43cb3300c` (README and active docs refresh),
    `3482f8f54` and `ad01329df` (docs audits; the latter adds the measured
    Build (SYCL) README section), `6c69fc8ab` (SYCL prompt example),
@@ -93,9 +94,10 @@ READMEs list the current CLI/bench options. Nothing has been pushed.
 - Latest code commit: `718c96ecf` (`ggml-cpu : restore main thread affinity
   after OpenMP compute`), following `182b8b6ec` (`llama : split stream ring
   state and phase backend policy`). README refresh is `070a90b73`; docs
-  reconciliation is `cca40d516`.
-- Recent code/docs commits: `718c96ecf` OpenMP main-thread affinity restore,
-  `cca40d516` docs reconciliation,
+  reconciliation is `cca40d516`; current HEAD is the docs audit
+  `26c335580` (`docs : audit hybrid notes and record affinity fix`).
+- Recent code/docs commits: `26c335580` docs audit, `718c96ecf` OpenMP
+  main-thread affinity restore, `cca40d516` docs reconciliation,
   `070a90b73` README hybrid benchmark refresh, `182b8b6ec` stream ring /
   phase backend cleanup, `f471b5924` hybrid phase and cache cleanup,
   `3ab9625fa` SYCL short-prefill and Inkling header fix,
@@ -149,6 +151,10 @@ READMEs list the current CLI/bench options. Nothing has been pushed.
   `docs/development/inkling2-sycl-session.md`, `tools/cli/README.md`,
   `tools/completion/README.md`, `tools/llama-bench/README.md`, and
   `tools/server/README.md`.
+- Affinity docs audit in `26c335580`: `README.md`,
+  `docs/development/inkling2-streaming.md`,
+  `docs/development/inkling2-sycl-handoff.md`, and
+  `docs/development/inkling2-sycl-session.md`.
 - No push for this pass.
 - Build: `build-sycl`, oneDNN 2026.1, SYCL compiler 2026.2, Release.
   Build macros in the benchmark log:
@@ -881,10 +887,10 @@ Runtime precautions:
    - `-fa on` generic TILE path; oneDNN SDPA rejects sinks and per-head masks;
    - remaining dense K-slice/control/attention/compact-buffer items.
 4. If a future experiment regresses, revert only that experiment; use
-   `718c96ecf` (latest code commit, with docs refresh `070a90b73`/`cca40d516`
-   below it; the earlier hybrid code baseline is `182b8b6ec`, and earlier
-   `3ab9625fa`) rather than applying the historical
-   `checkpoint_uncommitted.patch`.
+   `718c96ecf` (latest code commit; current HEAD is docs audit `26c335580`,
+   with docs refresh `070a90b73`/`cca40d516` below it; the earlier hybrid code
+   baseline is `182b8b6ec`, and earlier `3ab9625fa`) rather than applying the
+   historical `checkpoint_uncommitted.patch`.
 5. Hybrid pass next targets:
    - optionally re-run combined prefill/decode and `-n 32,128` benchmarks
      after `718c96ecf` to refresh the README `tg32`/`tg128` rows; the current

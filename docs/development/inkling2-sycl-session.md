@@ -1,4 +1,4 @@
-# Inkling 2 SYCL session, 2026-12-11/15
+# Inkling 2 SYCL session, 2026-12-11/16
 
 This note records the session and follow-up passes: it started with the
 350 GFLOPS audit and covers the SIMT fused expert GEMM, the vectorized B stage,
@@ -10,8 +10,8 @@ the later attention/glue pass. The code details are in `inkling2-sycl.md`; the h
 is in `inkling2-sycl-gemm-audit.md`. This file is the session state, the
 measurements, and the remaining work. Updated 2026-12-16 for the phase/cache
 cleanups (`f471b5924`, `182b8b6ec`), README hybrid benchmark refresh
-(`070a90b73`), and the OpenMP main-thread affinity restore (`718c96ecf`).
-Updated 2026-12-15 for the hybrid pass and the
+(`070a90b73`), the OpenMP main-thread affinity restore (`718c96ecf`), and the
+follow-up docs audit (`26c335580`). Updated 2026-12-15 for the hybrid pass and the
 short-prefill/header fix. Updated 2026-12-14: the MoE down
 projection is the default fused route. Later commits add the Q8_0 MMID staging
 fix (`7a2fed4f3`), the opt-in gate_up K-slice (`3194e287a`), its check
@@ -38,7 +38,8 @@ the S/M follow-up pass is `38229340d`.
 - Model: `Inkling-2-Mini-UD-IQ1_S.gguf`, 7.22 GiB, 26.07 B, 24 layers,
   loop over 6..17 x3, 128 experts, top-8.
 - Ring: 3 slots, depth 2, 1221.70 MiB `SYCL0_shared`, direct fill.
-- Branch `chasing-gigaflops`, base `ba8a6f5b3`.
+- Start-of-session branch `chasing-gigaflops`, base `ba8a6f5b3` (current
+  branch `hybrid-prefill-decode`; see the commit list).
 - Commits: `49c9286c2`, `7812c380b`, `71b443476`, `f7e2fcbda`,
   `dec301eba`, `f60000c50`, `f62e40cab`, `5669e96fc`, `40934b1cf`; the docs
   `c3de699e2`, `730ce1c9a`, `e11ae151d`, `4437e788a`; later `7a2fed4f3`,
@@ -53,8 +54,9 @@ the S/M follow-up pass is `38229340d`.
   docs audit `f58161f53`, hybrid GPU prefill / CPU decode pass `569bcbee4`,
   SYCL short-prefill / Inkling header fix `3ab9625fa`, phase/cache cleanups
   `f471b5924` and `182b8b6ec`, README hybrid benchmark refresh `070a90b73`,
-  and the OpenMP main-thread affinity restore `718c96ecf` on branch
-  `hybrid-prefill-decode` (earlier docs refresh `5c067cbf7`).
+  the OpenMP main-thread affinity restore `718c96ecf`, and docs audit
+  `26c335580` on branch `hybrid-prefill-decode` (earlier docs refresh
+  `5c067cbf7`).
 - Build `build-sycl`, oneDNN 2026.1, `GGML_SYCL_F16=ON`, `GGML_SYCL_DNNL=on`;
   at `794a8fdd8` the benchmark binary reported build stamp `be38497b7 (12791)`;
   after the `eede54100` rebuild it reported `eede54100 (12794)`; the
