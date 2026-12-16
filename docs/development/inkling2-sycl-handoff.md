@@ -9,8 +9,9 @@ GPU-prefill / CPU-decode pass committed as `569bcbee4`, its docs audit
 phase/cache/stream cleanups `f471b5924` and `182b8b6ec`, the README hybrid
 benchmark refresh `070a90b73`, the docs reconciliation `cca40d516`, the
 OpenMP main-thread affinity fix `718c96ecf`, the affinity docs audits
-`26c335580` and `3f6b0b0fd`, and the hybrid default-on change `9f225d657` on
-branch `hybrid-prefill-decode`. The kept and reverted changes, current
+`26c335580` and `3f6b0b0fd`, the hybrid default-on change `9f225d657`, the
+reverts `457e6144a` and `a101581db`, and the CPU Inkling2 fusion overlap fix
+`6caa0b1c9` on branch `hybrid-prefill-decode`. The kept and reverted changes, current
 cleanup details, FA/quantized-KV validation, affinity-fix validation,
 default-on validation, measurements, logs, snapshots, build commands, and
 next steps are below. The session history is in
@@ -37,12 +38,15 @@ READMEs list the current CLI/bench options. Nothing has been pushed.
    `CPU affinity fix (2026-12-16, committed as 718c96ecf)`, and
    `Hybrid decode CPU default (2026-12-16, committed as 9f225d657)`.
 3. Check `git status --short` and `git diff --check`. Latest code commit is
-   `9f225d657` (`common : enable hybrid decode CPU by default`); check
-   `git log -1` for the current HEAD (docs commits sit on top). Prior code
-   commits are `718c96ecf` (`ggml-cpu : restore main thread affinity after
-   OpenMP compute`) and `182b8b6ec` (phase backend policy and stream ring
-   split), with cleanup `f471b5924`, README refresh `070a90b73`, docs
-   reconciliation `cca40d516`, and docs audits `26c335580` and `3f6b0b0fd`.
+   `6caa0b1c9` (`ggml-cpu : reject overlapping Inkling2 fusions`); check
+   `git log -1` for the current HEAD (docs commits sit on top). It follows
+   the reverts `457e6144a` and `a101581db` (which restore the `db3b41e5e`
+   code tree) and `9f225d657` (`common : enable hybrid decode CPU by
+   default`). Earlier code commits are `718c96ecf` (`ggml-cpu : restore main
+   thread affinity after OpenMP compute`) and `182b8b6ec` (phase backend
+   policy and stream ring split), with cleanup `f471b5924`, README refresh
+   `070a90b73`, docs reconciliation `cca40d516`, and docs audits `26c335580`
+   and `3f6b0b0fd`.
    The tree is clean unless later edits are uncommitted. Earlier commits
    include `3ab9625fa` (SYCL short-prefill / Inkling header fix), `6f370dccc`
    (hybrid docs audit),
@@ -57,8 +61,8 @@ READMEs list the current CLI/bench options. Nothing has been pushed.
 5. Rebuild if needed with
    `cmake --build build-sycl --target llama-cli llama-bench llama-completion llama-server`
    (keep one model process at a time).
-6. The current `build-sycl` (rebuilt at `9f225d657`, build stamp
-   `9f225d657 (12814)`) has:
+6. The `build-sycl` validated at `9f225d657` (build stamp
+   `9f225d657 (12814)`) had:
    - `libggml-sycl.so.1.0.0`:
      `bd7341fd4cad3cc2e67b58dab4429b7cba5e30f538db8b7df567b7940a2debf6`
    - `libggml-cpu.so`:
@@ -73,6 +77,12 @@ READMEs list the current CLI/bench options. Nothing has been pushed.
      `4b2f9bc3f2f6d83ded348b7237bd10e5f59ee66ef95c3c4468346d2b50118d7b`
      (`libllama-completion-impl.so`:
      `ab9671ad85698af05c92d4976b53eb43a31d9fc36865b5150e10830510ac47ca`)
+   After `6caa0b1c9`, `libggml-cpu.so` changed to
+   `9c654278a044ec7515ddfd0e4ae02888832b43bcb0c7fdce0abd3c0383a8c4c3` and
+   `llama-debug`/`llama-cli` were rebuilt (`llama-cli`
+   `4f4a203abfd12fac7de268b6e8041741345833c2cf639f1dc29b570133956111`);
+   `libggml-sycl.so.1.0.0` and `libllama.so.1.0.0` are unchanged, and
+   `llama-bench`/`llama-completion` were not relinked.
    The pre-hybrid `38229340d` hashes were `libggml-sycl.so.1.0.0`
    `f5d5c41473e8a4985869acc05639cd6df9833c74ea035c432bad790c32937909` and
    `libllama.so.1.0.0`
@@ -96,12 +106,16 @@ READMEs list the current CLI/bench options. Nothing has been pushed.
 
 - Repo: `/home/yanis/git-repos/llama.cpp`, branch `hybrid-prefill-decode`.
 - Original base before the first pass: `b3ed093d9` (`docs : fix Inkling SYCL audit wording`).
-- Latest code commit: `9f225d657` (`common : enable hybrid decode CPU by
-  default`), following `718c96ecf` (`ggml-cpu : restore main thread affinity
-  after OpenMP compute`) and `182b8b6ec` (`llama : split stream ring state and
-  phase backend policy`). README refresh is `070a90b73`; docs reconciliation
-  is `cca40d516`; check `git log -1` for the current docs HEAD.
-- Recent code/docs commits: `9f225d657` hybrid decode CPU default-on,
+- Latest code commit: `6caa0b1c9` (`ggml-cpu : reject overlapping Inkling2
+  fusions`), following the reverts `457e6144a` and `a101581db` (restoring the
+  `db3b41e5e` tree) and `9f225d657` (`common : enable hybrid decode CPU by
+  default`). Earlier code commits include `718c96ecf` (`ggml-cpu : restore
+  main thread affinity after OpenMP compute`) and `182b8b6ec` (`llama : split
+  stream ring state and phase backend policy`). README refresh is
+  `070a90b73`; docs reconciliation is `cca40d516`; check `git log -1` for the
+  current docs HEAD.
+- Recent code/docs commits: `6caa0b1c9` CPU Inkling2 fusion overlap fix,
+  `457e6144a`/`a101581db` reverts, `9f225d657` hybrid decode CPU default-on,
   `3f6b0b0fd` docs head/session reconciliation, `26c335580` docs audit,
   `718c96ecf` OpenMP main-thread affinity restore, `cca40d516` docs
   reconciliation, `070a90b73` README hybrid benchmark refresh, `182b8b6ec`
@@ -585,6 +599,23 @@ commands show the equivalent separate `-fa off`/`-fa on` invocations.
   `test_arg_hybrid_default.out`, `build_hybrid_default.log`,
   `build_after_default_commit.log`.
 
+## CPU Inkling2 fusion overlap fix (2026-12-16; `6caa0b1c9`)
+
+- The two cleanup commits `d9fca5f08` and `6c407ac59` were reverted by
+  `457e6144a` and `a101581db`, restoring the `db3b41e5e` code tree.
+- Hybrid `-fa off` decode corrupted output because the CPU Inkling2 relbias
+  matcher took the non-mask branch for the F32 mask graph (the mask branch
+  requires the F16-to-F32 cast node) and that branch did not reject an output
+  overlapping a read input. The hybrid decode compute-buffer layout triggered
+  the alias.
+- `6caa0b1c9` adds overlap guards to the CPU relbias, conv (static and
+  dynamic), mix, ctrl-tail, and mmid-scale matchers, plus the missing
+  ctrl-tail layout checks. CPU prefill keeps the fusion when no overlap
+  occurs and falls back to unfused ops when it does.
+- Validation: the hybrid `-fa off` failure case works after the fix;
+  `GGML_CPU_DISABLE_FUSION=1` and `GGML_CPU_INKLING2_FUSION=0` isolated the
+  CPU Inkling2 fusions during diagnosis.
+
 ## Routing-skew discovery
 
 A temporary debug log from the host MMID prepare step showed strong skew in
@@ -934,10 +965,10 @@ Runtime precautions:
    - `-fa on` generic TILE path; oneDNN SDPA rejects sinks and per-head masks;
    - remaining dense K-slice/control/attention/compact-buffer items.
 4. If a future experiment regresses, revert only that experiment; use
-   `9f225d657` (latest code commit; check `git log -1` for the current docs
-   HEAD; the prior code commits are `718c96ecf` and `182b8b6ec`, with docs
-   `3f6b0b0fd`, `26c335580`, `cca40d516`, and `070a90b73` below; earlier
-   `3ab9625fa`) rather than applying the historical
+   `6caa0b1c9` (latest code commit; check `git log -1` for the current docs
+   HEAD; prior code commits include `9f225d657`, `718c96ecf`, and `182b8b6ec`,
+   with docs `3f6b0b0fd`, `26c335580`, `cca40d516`, and `070a90b73` below;
+   earlier `3ab9625fa`) rather than applying the historical
    `checkpoint_uncommitted.patch`.
 5. Hybrid pass next targets:
    - optionally re-run combined prefill/decode and `-n 32,128` benchmarks

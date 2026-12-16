@@ -11,8 +11,9 @@ is in `inkling2-sycl-gemm-audit.md`. This file is the session state, the
 measurements, and the remaining work. Updated 2026-12-16 for the phase/cache
 cleanups (`f471b5924`, `182b8b6ec`), README hybrid benchmark refresh
 (`070a90b73`), the OpenMP main-thread affinity restore (`718c96ecf`), the docs
-audits (`26c335580`, `3f6b0b0fd`), and the hybrid decode CPU default-on change
-(`9f225d657`). Updated 2026-12-15 for the hybrid pass and the
+audits (`26c335580`, `3f6b0b0fd`), the hybrid decode CPU default-on change
+(`9f225d657`), and the CPU Inkling2 fusion overlap fix (`6caa0b1c9`). Updated
+2026-12-15 for the hybrid pass and the
 short-prefill/header fix. Updated 2026-12-14: the MoE down
 projection is the default fused route. Later commits add the Q8_0 MMID staging
 fix (`7a2fed4f3`), the opt-in gate_up K-slice (`3194e287a`), its check
@@ -1143,6 +1144,19 @@ used hybrid (`SYCL0_shared context = 1273.36 MiB`); conflict error paths exit
 `lb_conflict*`, `test_arg_hybrid_default.out`, `build_hybrid_default.log`,
 `build_after_default_commit.log`.
 
+## CPU Inkling2 fusion overlap fix (2026-12-16, committed as `6caa0b1c9`)
+
+The two cleanup commits `d9fca5f08` and `6c407ac59` were reverted by
+`457e6144a` and `a101581db`, restoring the `db3b41e5e` code tree before this
+fix. Hybrid `-fa off` decode corrupted output because the CPU Inkling2
+relbias matcher took the non-mask branch for the F32 mask graph (the mask
+branch requires the F16-to-F32 cast node) and that branch did not reject an
+output overlapping a read input. The hybrid decode compute-buffer layout
+triggered the alias. `6caa0b1c9` adds overlap guards to the CPU relbias,
+conv (static and dynamic), mix, ctrl-tail, and mmid-scale matchers, plus the
+missing ctrl-tail layout checks. CPU prefill keeps the fusion when no overlap
+occurs and falls back to unfused ops when it does.
+
 ## Remaining work
 
 | item | potential | effort |
@@ -1284,6 +1298,7 @@ reachable without XMX or a better GEMM kernel.
   `--stream-weights 0`/`-opo 1`) requires `--no-hybrid-decode-cpu` or
   `--hybrid-decode-cpu 0`. Short prompts
   pay the full ring fill (`pp24` 0.35 t/s in the initial pass);
-  `-fa on`/`-fa auto` and quantized-KV wiring was checked later at the
-  throughput level, but PPL/logits comparisons, `kv_unified` fallback,
+  hybrid `-fa off` decode was fixed and verified at `6caa0b1c9`; `-fa on`/
+  `-fa auto` and quantized-KV wiring was checked later at the throughput
+  level, but PPL/logits comparisons for quantized KV, `kv_unified` fallback,
   multi-turn, and server/parallel cases remain open.

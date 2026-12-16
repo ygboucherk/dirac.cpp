@@ -168,6 +168,13 @@ written directly by both backends. Short prefills (`n_tokens <= 8`),
 including the server 2-token `common_context_can_seq_rm` probe, were the
 observed failure case and no longer reorder ring slots in place.
 
+The CPU Inkling2 glue fusions reject a chain when its output overlaps an input
+that the fused kernel reads. `6caa0b1c9` added the missing guards after hybrid
+`-fa off` decode corrupted the attention mask: the F32 mask path skipped the
+mask-fused relbias branch and used the unguarded non-mask fusion, whose output
+aliased a dead input in the hybrid decode compute buffer. CPU prefill keeps the
+fusion when no overlap occurs and falls back to unfused ops when it does.
+
 The current `-r 3` hybrid tables (including `tg32` and `tg128`) are in the
 [README](../../README.md); they supersede the initial single-run numbers
 below. The initial hybrid pass at commit `569bcbee4` (`-fa off`, `-t 10`; the
@@ -203,10 +210,11 @@ Usage notes:
   eval, so a short prompt can look hung for about a minute (initial-pass
   timing; see the table above);
 - high CPU and low disk activity mean CPU decode, not the GPU ring fill;
-- `-fa on`/`-fa auto` and quantized KV (`q4_0`/`q8_0`) have been run with
-  hybrid at the wiring/throughput level, but there is no PPL or logits
-  comparison yet; `kv_unified` with quantized KV (the
-  `ggml_flash_attn_ext_rows` fallback) is untested;
+- hybrid `-fa off` decode was fixed and verified at `6caa0b1c9`; `-fa on`/
+  `-fa auto` and quantized KV (`q4_0`/`q8_0`) have been run at the
+  wiring/throughput level, but PPL/logits comparisons for quantized KV are
+  still open; `kv_unified` with quantized KV (the `ggml_flash_attn_ext_rows`
+  fallback) is untested;
 - multi-turn decode -> prefill transitions have not been tested yet;
 - multi-sequence decode uses the decode phase, but no server or parallel-client
   regression test covers it yet.
