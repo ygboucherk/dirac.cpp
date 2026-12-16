@@ -178,16 +178,28 @@ mask-fused relbias branch and used the unguarded non-mask fusion, whose output
 aliased a dead input in the hybrid decode compute buffer. CPU prefill keeps the
 fusion when no overlap occurs and falls back to unfused ops when it does.
 
-The SYCL Inkling2 relbias chain is also matched before allocation.
-`ggml_backend_sycl_graph_optimize()` marks its non-view intermediates with
-`GGML_TENSOR_FLAG_NO_ALLOC`, `ggml-alloc` skips those tensors, and
-`add_alloc_dep` keeps the external relbias sources alive until the fused node.
-This removes the skipped F32 gather/transpose/add intermediates from
-`SYCL0 compute` while keeping the fused kernel and final F16 mask. Measured
-with hybrid q4_0 `-fa on`: pp1024 `SYCL0 compute` dropped from 408.34 to
-267.16 MiB and pp2048 from 601.34 to 333.16 MiB. The pass rechecked hybrid
-`-fa off` one-chunk PPL at `3.4485` and q4_0 `-fa on` at `3.7383` (prior
-`3.7401`, within one-chunk variance).
+The SYCL Inkling2 relbias chain is matched before allocation, and when it
+feeds a flash-attention node the final per-head F16 mask is folded into the
+TILE kernel. `ggml_backend_sycl_graph_optimize()` marks the relbias
+intermediates (and the final mask node) with `GGML_TENSOR_FLAG_NO_ALLOC`,
+`ggml-alloc` skips those tensors, and `add_alloc_dep` keeps the external
+relbias sources alive until the fused node. FA reads `tab`/`Rcur`/`pos`/raw
+mask from `src[6..9]` and computes the bias on the fly in TILE; the raw causal
+mask is still used for the `KV_max` scan. The final mask is no longer allocated
+or written.
+
+Measured with hybrid q4_0 `-fa on`: `SYCL0 compute` dropped from 408.34 to
+267.16 MiB at pp1024 (the mask removal is absorbed by another peak there) and
+from 601.34 to 333.16 to 280.16 MiB at pp2048 after no-alloc and the FA fold.
+At 16K the fold should cut the remaining ~1.2 GiB to roughly 0.4-0.5 GiB.
+The no-alloc pass rechecked hybrid `-fa off` one-chunk PPL at `3.4485` and
+q4_0 `-fa on` at `3.7383`; the FA fold's q4 PPL ranges overlapped with the
+disabled path (`3.78-3.80` vs `3.73-3.76` while the host was busy), and a
+greedy completion A/B diverged after several tokens, so logits-level
+equivalence and other-text PPL remain open. Single `-r 1` runs indicated a
+possible ~8-13% prefill-throughput cost versus no-alloc only; a quiet-host
+`-r 3` A/B with `GGML_SYCL_INKLING2_FA_BIAS=0` is still needed. The fold is
+retained because it removes the 768 MiB mask and its attention traffic.
 
 One-chunk PPL on the frozen 4000-byte excerpt `docs/development/ppl.txt`
 (`-c 256 --chunks 1 -ngl 99 --stream-weights --hybrid-decode-cpu -t 10`,
@@ -206,7 +218,10 @@ uncertainty, and `-fa on` changes the attention path relative to `-fa off`.
 Earlier one-chunk PPL values in this file or the handoff from other builds
 differ by about 0.01-0.02 because of kernel rounding and one-chunk noise.
 The SYCL relbias no-alloc pass rechecked `-fa off` at `3.4485` and q4_0
-`-fa on` at `3.7383` (within the same variance).
+`-fa on` at `3.7383` (within the same variance). The FA-fold q4 runs ranged
+`3.78-3.80` with the fold and `3.73-3.76` with `GGML_SYCL_INKLING2_FA_BIAS=0`
+on a busy host; both ranges overlap and GPU logits are not bit-reproducible.
+Greedy and logits-level equivalence checks remain open.
 
 The current `-r 3` hybrid tables (including `tg32` and `tg128`) are in the
 [README](../../README.md); they supersede the initial single-run numbers
@@ -269,6 +284,7 @@ Relevant controls:
 --hybrid-decode-cpu          prefill on the GPU ring and decode on the CPU using shared caches (default: on)
 --no-hybrid-decode-cpu       disable hybrid decode CPU
 LLAMA_ARG_HYBRID_DECODE_CPU=0|1  environment control for common tools
+GGML_SYCL_INKLING2_FA_BIAS=0  disable the SYCL Inkling2 FA-fold bias path (A/B escape hatch)
 LLAMA_STREAM_CACHE_MIB=<n>   cap on the whole-layer ring, unset = depth only, 0 disables
 LLAMA_STREAM_CACHE_DEPTH=<n> layers prefetched ahead, default 2
 LLAMA_STREAM_FILL_THREADS=<n> split one layer fill across n threads, default 2

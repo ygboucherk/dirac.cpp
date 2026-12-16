@@ -296,13 +296,18 @@ the buffer after. The `CTRL_NORM` matcher is dead because `control()` splits
 the down projection
 (no `RMS_NORM RMS_NORM CONCAT`). The attention bias add is folded into the
 softmax (`ADD + SOFT_MAX`), and the clip's scale mul into the L2 clip
-(`MUL + L2_CLIP`). The relative-bias output feeds the `-fa on` flash-attention
-path (slower here); it is not a single fused kernel for the whole chain.
-The SYCL relbias chain is also matched in
-`ggml_backend_sycl_graph_optimize()` before allocation: its non-view
-intermediates are marked `GGML_TENSOR_FLAG_NO_ALLOC` so `ggml-alloc` does not
-reserve the skipped F32 gather/transpose/add buffers, while `add_alloc_dep`
-keeps the external relbias sources alive until the fused node. The
+(`MUL + L2_CLIP`). The relative-bias output feeds the `-fa on` flash-attention path (slower
+here); it is not a single fused kernel for the whole chain. The SYCL relbias
+chain is matched in `ggml_backend_sycl_graph_optimize()` before allocation:
+its non-view intermediates are marked `GGML_TENSOR_FLAG_NO_ALLOC` so
+`ggml-alloc` does not reserve the skipped F32 gather/transpose/add buffers,
+while `add_alloc_dep` keeps the external relbias sources alive until the fused
+node. When the chain feeds `FLASH_ATTN_EXT`, the final per-head F16 mask is
+also no-alloc and its bias is computed on the fly in the TILE kernel from
+`tab`/`Rcur`/`pos`/raw mask attached at FA `src[6..9]`; `GGML_SYCL_INKLING2_FA_BIAS=0`
+restores the materialized-mask path. This saves the 768 MiB mask at
+16K/ub1024 but may cost prefill throughput; see the no-alloc/FA-fold section
+in `inkling2-sycl-handoff.md`. The
 SYCL topk-moe fusion now fires for the Inkling
 router, including the `exp_probs_b` routing bias: `SIGMOID -> RESHAPE ->
 ADD(bias) -> ARGSORT -> VIEW -> GET_ROWS` runs as one kernel that stores the

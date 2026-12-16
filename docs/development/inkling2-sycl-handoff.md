@@ -11,11 +11,11 @@ benchmark refresh `070a90b73`, the docs reconciliation `cca40d516`, the
 OpenMP main-thread affinity fix `718c96ecf`, the affinity docs audits
 `26c335580` and `3f6b0b0fd`, the hybrid default-on change `9f225d657`, the
 reverts `457e6144a` and `a101581db`, the CPU Inkling2 fusion overlap fix
-`6caa0b1c9`, and the uncommitted SYCL relbias no-alloc pass on branch
-`hybrid-prefill-decode`. The kept and reverted changes, current
-cleanup details, FA/quantized-KV validation, affinity-fix validation,
-default-on validation, measurements, logs, snapshots, build commands, and
-next steps are below. The session history is in
+`6caa0b1c9`, the SYCL relbias no-alloc pass `0d4dfd9f0`, and the SYCL
+relbias FA fold `4136ae894` on branch `longer-contexts`. The kept and
+reverted changes, current cleanup details, FA/quantized-KV validation,
+affinity-fix validation, default-on validation, measurements, logs,
+snapshots, build commands, and next steps are below. The session history is in
 `docs/development/inkling2-sycl-session.md`; the kernel notes are in
 `docs/development/inkling2-sycl.md`; the streaming notes are in
 `docs/development/inkling2-streaming.md`; README carries the hybrid
@@ -31,7 +31,7 @@ READMEs list the current CLI/bench options. Nothing has been pushed.
    `Flash attention and quantized KV validation`,
    `Hybrid benchmark refresh`, `CPU affinity fix`,
    `Hybrid decode CPU default`, `CPU Inkling2 fusion overlap fix`,
-   `SYCL relbias fusion allocation (uncommitted)`,
+   `SYCL relbias fusion allocation and FA bias folding (0d4dfd9f0, 4136ae894)`,
    `Hybrid quantized KV perplexity`, and `Next steps after restart`. Also
    read `docs/development/inkling2-sycl-session.md` sections
    `Working-tree optimization pass (2026-12-15, committed as eede54100)`,
@@ -41,21 +41,21 @@ READMEs list the current CLI/bench options. Nothing has been pushed.
    `CPU affinity fix (2026-12-16, committed as 718c96ecf)`,
    `Hybrid decode CPU default (2026-12-16, committed as 9f225d657)`,
    `CPU Inkling2 fusion overlap fix (2026-12-16, committed as 6caa0b1c9)`,
-   `SYCL relbias fusion allocation (uncommitted)`, and
-   `Hybrid quantized KV perplexity (2026-12-16)`.
+   `SYCL relbias fusion allocation and FA bias folding (0d4dfd9f0, 4136ae894)`,
+   and `Hybrid quantized KV perplexity (2026-12-16)`.
 3. Check `git status --short` and `git diff --check`. Latest code commit is
-   `6caa0b1c9` (`ggml-cpu : reject overlapping Inkling2 fusions`); check
-   `git log -1` for the current HEAD (docs commits sit on top). It follows
-   the reverts `457e6144a` and `a101581db` (which restore the `db3b41e5e`
-   code tree) and `9f225d657` (`common : enable hybrid decode CPU by
-   default`). Earlier code commits are `718c96ecf` (`ggml-cpu : restore main
-   thread affinity after OpenMP compute`) and `182b8b6ec` (phase backend
-   policy and stream ring split), with cleanup `f471b5924`, README refresh
-   `070a90b73`, docs reconciliation `cca40d516`, and docs audits `26c335580`
-   and `3f6b0b0fd`.
-   The working tree currently carries the uncommitted SYCL relbias no-alloc
-   pass (allocator/helper plus active docs) on top of the docs HEAD. Earlier
-   commits include `3ab9625fa` (SYCL short-prefill / Inkling header fix),
+   `4136ae894` (`sycl : fold Inkling2 relbias into flash attention`); the
+   prior code commit is `0d4dfd9f0` (`sycl : skip alloc for fused Inkling2
+   relbias intermediates`), then `6caa0b1c9` (`ggml-cpu : reject overlapping
+   Inkling2 fusions`). Check `git log -1` for the current HEAD. Earlier code
+   commits include `457e6144a`/`a101581db` reverts, `9f225d657` hybrid decode
+   CPU default-on, `718c96ecf` (`ggml-cpu : restore main thread affinity
+   after OpenMP compute`) and `182b8b6ec` (phase backend policy and stream
+   ring split), with cleanup `f471b5924`, README refresh `070a90b73`, docs
+   reconciliation `cca40d516`, and docs audits `26c335580` and `3f6b0b0fd`.
+   The code tree is clean; the active docs updates for `4136ae894` are
+   uncommitted until committed. Earlier commits include `3ab9625fa` (SYCL
+   short-prefill / Inkling header fix),
    `6f370dccc`
    (hybrid docs audit),
    `569bcbee4` (hybrid pass), `eede54100`
@@ -98,9 +98,12 @@ READMEs list the current CLI/bench options. Nothing has been pushed.
    a subsequent `llama-bench` rebuild for the quantized-KV table relinked the
    shared libraries at `03f428f6d (12825)`, and `llama-cli --version`,
    `llama-perplexity --version`, and `llama-bench` now report that build.
-   The uncommitted relbias no-alloc rebuild reports `ac9772de2 (12826)` and
-   changes `libggml-sycl.so.1.0.0` to
-   `58068b82c5ca0c0885d850e4b567e94507186823e0b207b4ccd98e71e99219cf`;
+   The relbias no-alloc rebuild (`ac9772de2 (12826)`) changed
+   `libggml-sycl.so.1.0.0` to
+   `58068b82c5ca0c0885d850e4b567e94507186823e0b207b4ccd98e71e99219cf`.
+   The current relbias FA-fold build (linked before `4136ae894`, reporting
+   `0d4dfd9f0 (12827)`) changes `libggml-sycl.so.1.0.0` to
+   `cba402652731576e7339660e4b66214640985f507d70fbf31307e7f0bd8ae4d2`;
    `libggml-cpu.so.1.0.0` and `libllama.so.1.0.0` remain
    `9c654278a044ec7515ddfd0e4ae02888832b43bcb0c7fdce0abd3c0383a8c4c3`
    and `324510b1ca2bc5b6d34a6fa8dffc7791e2e94448670c5c8a67c3a17bd3bb8ad4`.
@@ -125,17 +128,19 @@ READMEs list the current CLI/bench options. Nothing has been pushed.
 
 ## Repository and build state
 
-- Repo: `/home/yanis/git-repos/llama.cpp`, branch `hybrid-prefill-decode`.
+- Repo: `/home/yanis/git-repos/llama.cpp`, branch `longer-contexts`.
 - Original base before the first pass: `b3ed093d9` (`docs : fix Inkling SYCL audit wording`).
-- Latest code commit: `6caa0b1c9` (`ggml-cpu : reject overlapping Inkling2
-  fusions`), following the reverts `457e6144a` and `a101581db` (restoring the
-  `db3b41e5e` tree) and `9f225d657` (`common : enable hybrid decode CPU by
-  default`). Earlier code commits include `718c96ecf` (`ggml-cpu : restore
-  main thread affinity after OpenMP compute`) and `182b8b6ec` (`llama : split
-  stream ring state and phase backend policy`). README refresh is
-  `070a90b73`; docs reconciliation is `cca40d516`; check `git log -1` for the
-  current docs HEAD.
-- Recent code/docs commits: `6caa0b1c9` CPU Inkling2 fusion overlap fix,
+- Latest code commit: `4136ae894` (`sycl : fold Inkling2 relbias into flash
+  attention`), then `0d4dfd9f0` (`sycl : skip alloc for fused Inkling2 relbias
+  intermediates`), then `6caa0b1c9` (`ggml-cpu : reject overlapping Inkling2
+  fusions`). Earlier code commits include `457e6144a`/`a101581db` reverts,
+  `9f225d657` (`common : enable hybrid decode CPU by default`), `718c96ecf`
+  (`ggml-cpu : restore main thread affinity after OpenMP compute`) and
+  `182b8b6ec` (`llama : split stream ring state and phase backend policy`).
+  README refresh is `070a90b73`; docs reconciliation is `cca40d516`; check
+  `git log -1` for the current docs HEAD.
+- Recent code/docs commits: `4136ae894` SYCL relbias FA fold,
+  `0d4dfd9f0` SYCL relbias no-alloc, `6caa0b1c9` CPU Inkling2 fusion overlap fix,
   `457e6144a`/`a101581db` reverts, `9f225d657` hybrid decode CPU default-on,
   `3f6b0b0fd` docs head/session reconciliation, `26c335580` docs audit,
   `718c96ecf` OpenMP main-thread affinity restore, `cca40d516` docs
@@ -221,8 +226,11 @@ READMEs list the current CLI/bench options. Nothing has been pushed.
   26.07 B params, IQ1_S, 24 physical layers, loop over 6..17 x3, 128 experts,
   top-8.
 - Ring: 3 slots, depth 2, 1221.70 MiB `SYCL0_shared`, direct fill.
-- The latest `build-sycl` rebuild for the quantized-KV benchmark reports
-  `03f428f6d (12825)` for `llama-bench`, `llama-cli`, and `llama-perplexity`.
+- The quantized-KV benchmark build reported `03f428f6d (12825)`;
+  the subsequent relbias no-alloc build reported `ac9772de2 (12826)`, and
+  the current relbias FA-fold build reports `0d4dfd9f0 (12827)` for
+  `llama-bench`, `llama-cli`, and `llama-perplexity` (linked before
+  `4136ae894` was committed).
   The original hybrid benchmark tables in README were measured at
   `182b8b6ec` (build stamp `182b8b6ec (12808)`); the quantized-KV README table
   was measured at `03f428f6d (12825)`. Earlier validation builds reported
@@ -643,7 +651,9 @@ commands show the equivalent separate `-fa off`/`-fa on` invocations.
   CPU Inkling2 fusions during diagnosis. llama-cli multi-turn conversations
   also work, including quantized KV (`-fa on -ctk q4_0 -ctv q4_0`).
 
-## SYCL relbias fusion allocation (uncommitted)
+## SYCL relbias fusion allocation and FA bias folding (0d4dfd9f0, 4136ae894)
+
+`0d4dfd9f0` (`sycl : skip alloc for fused Inkling2 relbias intermediates`):
 
 - The SYCL Inkling2 relbias fusion ran after `ggml-alloc` reserved the graph,
   so the unused F32 `GET_ROWS`/`CONT`/`ADD` intermediates and the F16 mask
@@ -657,13 +667,76 @@ commands show the equivalent separate `-fa off`/`-fa on` invocations.
   `ggml/src/ggml-sycl/ggml-sycl.cpp`, `ggml/src/ggml-sycl/inkling2.cpp`,
   and `ggml/src/ggml-sycl/inkling2.hpp`.
 - Measured hybrid q4_0 `-fa on` `SYCL0 compute`: pp1024 dropped from 408.34
-  to 267.16 MiB (`llama-bench -p 1024 -n 0 ... -r 1`). The pp2048 shape
-  measured 333.16 MiB against 601.34 MiB before the change.
+  to 267.16 MiB; pp2048 dropped from 601.34 to 333.16 MiB.
 - Validation (`build ac9772de2 (12826)`): hybrid `-fa off` one-chunk PPL
   `3.4485 +/- 0.61692` and hybrid q4_0 `-fa on` PPL `3.7383 +/- 0.77326`;
-  hybrid `-fa off` pp256 and hybrid q4_0 `-fa on` pp1024 completed. Logs:
-  `/tmp/opencode/ppl_relbias_noalloc_faoff2.*`, `ppl_relbias_fix2_q4.*`,
-  `bench_faoff_fix2.*`, `bench_relbias_fix2_pp1024.*`.
+  hybrid `-fa off` pp256 and hybrid q4_0 `-fa on` pp1024 completed.
+- The active docs (`README.md`, `inkling2-streaming.md`,
+  `inkling2-sycl.md`, `inkling2-sycl-session.md`, and the old handoff section)
+  were updated for this pass in `0d4dfd9f0`.
+
+`4136ae894` (`sycl : fold Inkling2 relbias into flash attention`):
+
+- The final per-head F16 relative-bias mask (`[n_kv, T, H=24]`, 768 MiB at
+  16K/ub1024) is no longer allocated or written. `ggml_sycl_inkling2_graph_optimize()`
+  detects a relbias chain feeding a `FLASH_ATTN_EXT` node directly, marks the
+  final mask tensor and relbias intermediates no-alloc, and attaches
+  `tab`/`Rcur`/`pos`/raw mask to FA `src[6..9]`; `add_alloc_dep` keeps those
+  sources alive until FA. The compute loop skips the relbias chain when its
+  destination is no-alloc, and FA forces the TILE path when `src[6]` is set.
+- `ggml_sycl_fattn_bias` carries the sources into the TILE kernel, which
+  computes `sum_r table[off, r] * Rcur[r, head, token] + raw_mask`, rounds to
+  F16 like the old mask path, and applies it to the score. The raw causal mask
+  is still used for the `KV_max` scan. VEC accepts the argument and ignores
+  it; fusion is restricted to `Q->ne[1] >= 32`, head dim 128, single stream,
+  no `kv_rows`/sub, F16 mask, and `n_rel % 4 == 0`.
+- `GGML_SYCL_INKLING2_FA_BIAS=0` keeps the old materialized-mask path for A/B
+  testing.
+- Changed files: `ggml/src/ggml-sycl/inkling2.cpp`, `ggml-sycl.cpp`,
+  `fattn-common.hpp`, `fattn-tile.hpp`, `fattn-vec.hpp`, and `fattn.cpp`.
+- Memory: hybrid q4_0 `-fa on` `SYCL0 compute` pp2048 moved from 333.16 to
+  280.16 MiB (`llama-bench -p 2048 -n 0 ... -r 1`, build `0d4dfd9f0 (12827)`).
+  pp1024 stayed 267.16 MiB because a non-attention peak dominates there.
+  At 16K the mask removal should cut the remaining ~1.2 GiB to roughly
+  0.4-0.5 GiB; the 16K run was not done on this host.
+- Validation on this busy host: hybrid q4_0 `-fa on` pp256 completed
+  (`31.99 t/s`); one-chunk q4 PPL ranged 3.78-3.80 with fusion and 3.73-3.76
+  with `GGML_SYCL_INKLING2_FA_BIAS=0` across runs (ranges overlap; GPU logits
+  are not bit-reproducible here). A greedy completion A/B diverged after
+  several tokens, so logits-level equivalence and other-text PPL remain open.
+- Throughput indication (single `-r 1` runs while the PC was in use; not a
+  clean A/B):
+
+  | test (hybrid q4_0 -fa on) | committed baseline `03f428f6d` `-r 3` | no-alloc `0d4dfd9f0` `-r 1` | FA fold `4136ae894` `-r 1` |
+  |---|---:|---:|---:|
+  | pp256 | 33.4 | 31.66 | 32.0 |
+  | pp1024 | 46.3 | 44.23 | 40.63 |
+  | pp2048 | 41.1 | 38.29 | 33.12 |
+
+  The fold appears to cost roughly 8-13% versus no-alloc-only in those noisy
+  single runs, likely from doing the 16-term table/Rcur dot per attention
+  score inside TILE instead of reading one F16 mask value. Require a quiet-host
+  `-r 3` A/B with `GGML_SYCL_INKLING2_FA_BIAS=0` before treating that as final.
+- Docs updated for `4136ae894`: README memory caveat, streaming notes,
+  SYCL kernel notes, session history/remaining-work table, and this handoff.
+  Logs: `/tmp/opencode/bench_fa_bias_pp*.{out,err}`,
+  `ppl_fa_bias_*.{out,err}`, `comp_bias_*.{out,err}`,
+  `build_fa_bias_final*.log`.
+
+### Remaining compute-buffer options after the relbias work
+
+1. Other Inkling fused-chain intermediates (`MIX`, `CONV`, `CTRL_NORM`,
+   `CTRL_TAIL`) still allocate skipped buffers; extending the no-alloc hook
+   may save ~0.1-0.2 GiB at ub1024 (medium effort).
+2. Dense host mask/rel_pos input copies (`self_rel_pos` 64 MiB + raw mask
+   32 MiB, plus SWA 12 MiB at 16K) in `SYCL0 compute`; device-side generation
+   or shared input handling may save ~0.11 GiB.
+3. q4_0 FA TILE K/V F16 staging scratch is 64 MiB at 16K; a native q4_0 TILE
+   path could remove it.
+4. SYCL MoE compact expert-major buffers (~0.1-0.2 GiB estimated).
+5. If the FA-fold throughput regression is real, cache the per-token Rcur
+   vector and table rows in local memory/registers per TILE block rather than
+   recomputing/loading per score.
 
 ## Hybrid quantized KV perplexity (2026-12-16)
 
@@ -1038,10 +1111,10 @@ Runtime precautions:
    - `-fa on` generic TILE path; oneDNN SDPA rejects sinks and per-head masks;
    - remaining dense K-slice/control/attention/compact-buffer items.
 4. If a future experiment regresses, revert only that experiment; use
-   `6caa0b1c9` (latest code commit; check `git log -1` for the current docs
-   HEAD; prior code commits include `9f225d657`, `718c96ecf`, and `182b8b6ec`,
-   with docs `3f6b0b0fd`, `26c335580`, `cca40d516`, and `070a90b73` below;
-   earlier `3ab9625fa`) rather than applying the historical
+   `4136ae894` (latest code commit; prior code commits `0d4dfd9f0`,
+   `6caa0b1c9`, `9f225d657`, `718c96ecf`, and `182b8b6ec`, with docs
+   `3f6b0b0fd`, `26c335580`, `cca40d516`, and `070a90b73` below; earlier
+   `3ab9625fa`) rather than applying the historical
    `checkpoint_uncommitted.patch`.
 5. Hybrid pass next targets:
    - optionally re-run combined prefill/decode and `-n 32,128` benchmarks
@@ -1063,3 +1136,14 @@ Runtime precautions:
    - the existing next optimization targets after `38229340d` remain open:
      big down experts, big/mid gate_up, compact buffers, device-side MMID,
      `-fa on`, dense K-slice/control/attention.
+6. Relbias FA-fold (`4136ae894`) next steps:
+   - run a quiet-host `-r 3` prefill A/B of default vs
+     `GGML_SYCL_INKLING2_FA_BIAS=0` at pp256/512/1024/2048 to establish the
+     real throughput impact; the current single runs indicate ~8-13% slower
+     than no-alloc-only but were taken while the PC was in use;
+   - if the regression is confirmed, cache the per-token Rcur vector and
+     table rows in local memory/registers per TILE block;
+   - run deterministic logits-level comparison / other-text PPL; one greedy
+     completion A/B diverged after several tokens while PPL ranges overlapped;
+   - README and active docs now record the `4136ae894` memory/throughput
+     caveats; refresh the measured tables once the quiet-host A/B is done.

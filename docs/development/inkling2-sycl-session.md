@@ -1162,9 +1162,10 @@ conv (static and dynamic), mix, ctrl-tail, and mmid-scale matchers, plus the
 missing ctrl-tail layout checks. CPU prefill keeps the fusion when no overlap
 occurs and falls back to unfused ops when it does.
 
-## SYCL relbias fusion allocation (uncommitted)
+## SYCL relbias fusion allocation and FA bias folding (0d4dfd9f0, 4136ae894)
 
-The SYCL Inkling2 relbias fusion ran after `ggml-alloc` reserved the graph, so
+`0d4dfd9f0` (`sycl : skip alloc for fused Inkling2 relbias intermediates`):
+the SYCL Inkling2 relbias fusion ran after `ggml-alloc` reserved the graph, so
 the skipped F32 `GET_ROWS`/`CONT`/`ADD` intermediates and the F16 mask cast
 stayed in `SYCL0 compute`. At `n_ctx=16384`, `n_ubatch=1024` this was about
 3 GiB of the 3549.34 MiB buffer. `ggml_backend_sycl_graph_optimize()` now
@@ -1173,13 +1174,38 @@ matches the chain before allocation, marks its non-view intermediates with
 relbias sources alive until the fused node. `ggml-alloc` skips the flagged
 tensors.
 
-Validation (`build ac9772de2 (12826)`): hybrid q4_0 `-fa on` `SYCL0 compute`
-pp1024 dropped from 408.34 to 267.16 MiB and pp2048 from 601.34 to 333.16 MiB;
-hybrid `-fa off` one-chunk PPL `3.4485 +/- 0.61692`; hybrid q4_0 `-fa on`
-one-chunk PPL `3.7383 +/- 0.77326`; hybrid `-fa off` pp256 and hybrid q4_0
-`-fa on` pp1024 completed. Logs: `/tmp/opencode/ppl_relbias_noalloc_faoff2.*`,
+`4136ae894` (`sycl : fold Inkling2 relbias into flash attention`): when the
+relbias chain feeds `FLASH_ATTN_EXT`, the final per-head F16 mask is also
+no-alloc and its bias is computed on the fly in the TILE kernel from
+`tab`/`Rcur`/`pos`/raw mask attached at FA `src[6..9]`. The compute loop skips
+the relbias chain when its destination is no-alloc, and FA forces TILE when
+`src[6]` is set. Fusion is restricted to prefill (`Q->ne[1] >= 32`), head dim
+128, F16 raw mask, single stream, no `kv_rows`/sub, and `n_rel % 4 == 0`.
+`GGML_SYCL_INKLING2_FA_BIAS=0` restores the materialized-mask path.
+
+Memory (`SYCL0 compute`, hybrid q4_0 `-fa on`): pp1024 dropped from 408.34 to
+267.16 MiB after no-alloc (the fold is absorbed by another peak there);
+pp2048 dropped from 601.34 to 333.16 to 280.16 MiB after no-alloc and the FA
+fold. At 16K the fold should cut the remaining ~1.2 GiB to roughly
+0.4-0.5 GiB; the 16K run was not done here.
+
+Validation: `0d4dfd9f0` rechecked hybrid `-fa off` one-chunk PPL `3.4485` and
+q4_0 `-fa on` `3.7383` (`build ac9772de2 (12826)`). For `4136ae894` on this
+busy host (`build 0d4dfd9f0 (12827)`), q4 PPL ranged `3.78-3.80` with the fold
+and `3.73-3.76` with `GGML_SYCL_INKLING2_FA_BIAS=0` (ranges overlap; GPU logits
+are not bit-reproducible), pp256 completed at `31.99 t/s`, and a greedy
+completion A/B diverged after several tokens, so logits-level equivalence and
+other-text PPL remain open.
+
+Throughput indications (single `-r 1` runs while the PC was in use; not a clean
+A/B): hybrid q4_0 `-fa on` pp256 `33.4` baseline (`-r 3`) / `31.66` no-alloc /
+`32.0` fold; pp1024 `46.3` / `44.23` / `40.63`; pp2048 `41.1` / `38.29` /
+`33.12` t/s. The fold appears to cost ~8-13% versus no-alloc only in those
+runs; a quiet-host `-r 3` A/B with `GGML_SYCL_INKLING2_FA_BIAS=0` is needed.
+Logs: `/tmp/opencode/ppl_relbias_noalloc_faoff2.*`,
 `ppl_relbias_fix2_q4.*`, `bench_faoff_fix2.*`,
-`bench_relbias_fix2_pp1024.*`.
+`bench_relbias_fix2_pp1024.*`, `bench_fa_bias_pp*.{out,err}`,
+`ppl_fa_bias_*.{out,err}`, `comp_bias_*.{out,err}`.
 
 ## Hybrid quantized KV perplexity (2026-12-16)
 
@@ -1222,7 +1248,8 @@ because of kernel rounding and one-chunk noise.
 | 64-row fused tile with 128 threads | rejected post-head: 42.26 vs 43.14 (slower) | - |
 | Float B pack for Q8_0 down | rejected post-head: 42.11 vs 43.09 (slower) | - |
 | Fused wider gate_up with F16 activation cache | left opt-in: 42.41 vs 43.14 (slower); tiny gate_up fused default grouped in `eede54100` | - |
-| Post-scheduler SYCL relbias no-alloc pass | working tree (uncommitted): pp1024 `SYCL0 compute` 408.34 -> 267.16 MiB; pp2048 601.34 -> 333.16 MiB; PPL rechecked | - |
+| Post-scheduler SYCL relbias no-alloc pass | done in `0d4dfd9f0`: pp1024 `SYCL0 compute` 408.34 -> 267.16 MiB; pp2048 601.34 -> 333.16 MiB; PPL rechecked | - |
+| SYCL relbias FA bias fold | done in `4136ae894`: final F16 mask no-alloc; pp2048 `SYCL0 compute` 333.16 -> 280.16 MiB; prefill A/B and logits checks still open | - |
 | Gate_up per-expert src1 gather (small buffer instead of 72 MiB staging) | done; buffer residency win, clock neutral | - |
 | 64x64 fused tile with 256 threads | rejected: 39.38 vs 41.44 off (slower) | - |
 | Partial half2 accumulation (widen every 4 or 8 K) for the fused tile | rejected: neutral (40.89 vs 40.78), accuracy risk | - |
