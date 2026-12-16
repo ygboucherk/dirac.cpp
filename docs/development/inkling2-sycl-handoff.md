@@ -412,15 +412,19 @@ Two bugs behind the `llama-cli --jinja` failure were found and fixed on top of
   Hybrid requires streamed host weights and disabled op offload, which are
   the defaults (`common`: `--stream-weights` and `--no-op-offload`;
   `llama-bench`: `--stream-weights 1` and `--no-op-offload 1`); conflicts
-  fail at parse time:
-  - common tools: `error: --hybrid-decode-cpu requires --stream-weights and --no-op-offload`
-  - `llama-bench`: `error: --hybrid-decode-cpu requires --stream-weights 1 and --no-op-offload 1`
+  fail at parse time while hybrid is enabled:
+  - common tools: `error: --hybrid-decode-cpu requires --stream-weights and --no-op-offload (use --no-hybrid-decode-cpu to disable hybrid)`
+  - `llama-bench`: `error: --hybrid-decode-cpu requires --stream-weights 1 and --no-op-offload 1 (use --hybrid-decode-cpu 0 to disable)`
+  - Later default change: `hybrid_decode_cpu` now defaults to true
+    in `common_params` and `llama-bench`, so conflicting stream/op-offload
+    flags require the explicit opt-out (`--no-hybrid-decode-cpu` or
+    `--hybrid-decode-cpu 0`).
 - Context capability validation still disables hybrid with a warning if host
   weights / CPU-writable device buffer are unavailable, and enables
   `offload_kqv` when valid.
-- `tests/test-arg-parser.cpp` covers valid hybrid defaults, conflicting
-  `--no-stream-weights`/`--op-offload` in both orders, and
-  `--stream-weights` + `--op-offload` order independence.
+- `tests/test-arg-parser.cpp` covers the default-on hybrid configuration,
+  explicit hybrid flag, conflicting `--no-stream-weights`/`--op-offload`,
+  and opt-out order independence.
 
 ### Shared cache and backend API
 

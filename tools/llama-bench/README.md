@@ -78,7 +78,7 @@ test parameters:
   -nopo, --no-op-offload <0|1>              (default: 1)
   --no-host <0|1>                           (default: 1)
   --stream-weights <0|1>                    (default: 1)
-  --hybrid-decode-cpu <0|1>                 (default: 0)
+  --hybrid-decode-cpu <0|1>                 (default: 1)
   --repack <0|1>                            (default: 1)
 
 Multiple values can be given for each parameter by separating them with ','

@@ -5,20 +5,20 @@
 Full model (`Inkling-2-Mini-UD-IQ1_S.gguf`, 7.22 GiB, 26.07 B), one
 whole-layer ring (dense + experts), depth 2 (3 slots, 1221.70 MiB
 `SYCL0_shared`), measured at code `182b8b6ec` (the measurement binary reported
-build stamp `182b8b6ec (12808)`), hybrid enabled
+build stamp `182b8b6ec (12808)`), hybrid enabled by default
 (`--stream-weights 1 --hybrid-decode-cpu 1`), with the per-head
 flash-attention patch and the 8-row llama-bench output cap, direct fill:
 
 ```sh
 source /opt/intel/oneapi/setvars.sh
 build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
-  -p <N> -n 0 -ngl 99 --stream-weights 1 --hybrid-decode-cpu 1 -r 3 -fa off
+  -p <N> -n 0 -ngl 99 --stream-weights 1 -r 3 -fa off
 build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
-  -p <N> -n 0 -ngl 99 --stream-weights 1 --hybrid-decode-cpu 1 -r 3 -fa on
+  -p <N> -n 0 -ngl 99 --stream-weights 1 -r 3 -fa on
 build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
-  -p 0 -n 32,128 -ngl 99 --stream-weights 1 --hybrid-decode-cpu 1 -r 3 -fa off
+  -p 0 -n 32,128 -ngl 99 --stream-weights 1 -r 3 -fa off
 build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
-  -p 0 -n 32,128 -ngl 99 --stream-weights 1 --hybrid-decode-cpu 1 -r 3 -fa on
+  -p 0 -n 32,128 -ngl 99 --stream-weights 1 -r 3 -fa on
 ```
 
 The default route is fused down for routed widths up to 128 rows (when an MMID
@@ -123,23 +123,25 @@ pp1024 37.7 vs 29.1.
 `LLAMA_STREAM_O_DIRECT=0` restores the mmap fill. See
 `docs/development/inkling2-streaming.md` for the details.
 
-This is the recommended setup for this host: `--stream-weights` is enabled and
-op offload is disabled by default. `--hybrid-decode-cpu` is an opt-in phase
-split: prefill uses the GPU ring, and token decode runs on the CPU with the
-same KV and recurrent caches in `SYCL0_shared`. The tables above are measured
-with hybrid enabled. Those defaults satisfy the requirement for streamed host
+This is the recommended setup for this host: `--stream-weights`,
+`--hybrid-decode-cpu`, and disabled op offload are enabled by default.
+`--hybrid-decode-cpu` splits the phases: prefill uses the GPU ring, and token
+decode runs on the CPU with the same KV and recurrent caches in
+`SYCL0_shared`. The tables above are measured with hybrid enabled; disable it
+with `--no-hybrid-decode-cpu` in the common tools or `--hybrid-decode-cpu 0` in
+`llama-bench`. Those defaults satisfy the requirement for streamed host
 weights (`--stream-weights`) and disabled op offload (`--no-op-offload`);
-conflicting `--no-stream-weights` or `--op-offload` flags are rejected (also
-by `llama-bench`, e.g. `--stream-weights 0` or `-opo 1`). The initial hybrid
-pass at `569bcbee4` measured pp512 `46.23` t/s (`-r 1 -fa off`), tg128
-`3.68` t/s (`-r 1 -fa off`), and
+conflicting `--no-stream-weights` or `--op-offload` flags are rejected while
+hybrid is enabled (also by `llama-bench`, e.g. `--stream-weights 0` or
+`-opo 1`). The initial hybrid pass at `569bcbee4` measured pp512 `46.23` t/s
+(`-r 1 -fa off`), tg128 `3.68` t/s (`-r 1 -fa off`), and
 one-chunk PPL `3.4515 +/- 0.61841`; the completion check answered
 `The capital of France is Paris.`. The `3ab9625fa` fix keeps shared ring slots
 in raw layout, so short prefills and the server probe no longer corrupt them.
-For `llama-bench`, pass `--stream-weights 0` to load the weights normally and
-`-opo 1` to enable op offload. The SYCL logits are not bit-reproducible;
-`--temp 0` is stable only while the top token has a margin, so use the CPU
-path for strict reproducibility.
+For `llama-bench`, pass `--stream-weights 0 --hybrid-decode-cpu 0` to load the
+weights normally and `-opo 1 --hybrid-decode-cpu 0` to enable op offload. The
+SYCL logits are not bit-reproducible; `--temp 0` is stable only while the top
+token has a margin, so use the CPU path for strict reproducibility.
 
 ### SIMT fused expert GEMM
 
@@ -287,20 +289,21 @@ look hung. During CPU decode the CPU is saturated and disk use is low; during
 GPU ring prefill the disk is busy. Use an explicit `-n`; without it generation
 is unbounded.
 
-Run the SYCL hybrid benchmark (matches the tables above):
+Run the SYCL hybrid benchmark (matches the tables above; hybrid is the
+default):
 
 ```sh
 build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
-  -p 512 -n 0 -ngl 99 --stream-weights 1 --hybrid-decode-cpu 1 -r 3 -fa off
+  -p 512 -n 0 -ngl 99 --stream-weights 1 -r 3 -fa off
 ```
 
 Quick hybrid checks (`-fa off`; separate prefill and decode invocations):
 
 ```sh
 build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
-  -p 512 -n 0 -ngl 99 --stream-weights 1 --hybrid-decode-cpu 1 -r 1 -fa off
+  -p 512 -n 0 -ngl 99 --stream-weights 1 -r 1 -fa off
 build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
-  -p 0 -n 128 -ngl 99 --stream-weights 1 --hybrid-decode-cpu 1 -r 1 -fa off
+  -p 0 -n 128 -ngl 99 --stream-weights 1 -r 1 -fa off
 ```
 
 ## Build (CPU, icx/icpx)
@@ -332,13 +335,13 @@ export LD_LIBRARY_PATH=/opt/intel/oneapi/compiler/<version>/lib:$LD_LIBRARY_PATH
 Run a prompt:
 
 ```sh
-./build-cpu-icx/bin/llama-cli -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf -p "What is the capital of France?" --jinja --no-stream-weights -n 48 -t 10 -ngl 0 -c 1024 -st
+./build-cpu-icx/bin/llama-cli -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf -p "What is the capital of France?" --jinja --no-stream-weights --no-hybrid-decode-cpu -n 48 -t 10 -ngl 0 -c 1024 -st
 ```
 
 Run the CPU prefill benchmark:
 
 ```sh
-./build-cpu-icx/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf -p 512 -n 0 -t 10 -r 1 -ngl 0 --stream-weights 0
+./build-cpu-icx/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf -p 512 -n 0 -t 10 -r 1 -ngl 0 --stream-weights 0 --hybrid-decode-cpu 0
 ```
 
 Notes:

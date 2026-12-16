@@ -252,6 +252,13 @@ static void test(void) {
 
     // hybrid decode needs stream weights and disabled op offload, regardless of argument order
     {
+        common_params default_hybrid_params;
+        argv = {"binary_name", "-m", "model_file.gguf"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), default_hybrid_params, LLAMA_EXAMPLE_COMMON));
+        assert(default_hybrid_params.hybrid_decode_cpu);
+        assert(default_hybrid_params.stream_weights);
+        assert(default_hybrid_params.no_op_offload);
+
         common_params hybrid_params;
         argv = {"binary_name", "-m", "model_file.gguf", "--hybrid-decode-cpu"};
         assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), hybrid_params, LLAMA_EXAMPLE_COMMON));
@@ -264,6 +271,8 @@ static void test(void) {
             {"--no-stream-weights", "--hybrid-decode-cpu"},
             {"--hybrid-decode-cpu", "--op-offload"},
             {"--op-offload", "--hybrid-decode-cpu"},
+            {"--no-stream-weights"},
+            {"--op-offload"},
         };
         for (const auto & args : bad_hybrid) {
             common_params bad_params;
@@ -273,15 +282,22 @@ static void test(void) {
         }
 
         for (const std::vector<std::string> & args : {
-                 std::vector<std::string>{"--stream-weights", "--op-offload"},
-                 std::vector<std::string>{"--op-offload", "--stream-weights"},
+                 std::vector<std::string>{"--stream-weights", "--op-offload", "--no-hybrid-decode-cpu"},
+                 std::vector<std::string>{"--op-offload", "--no-hybrid-decode-cpu", "--stream-weights"},
+                 std::vector<std::string>{"--no-hybrid-decode-cpu", "--no-stream-weights"},
              }) {
             common_params stream_params;
             argv = {"binary_name", "-m", "model_file.gguf"};
             argv.insert(argv.end(), args.begin(), args.end());
             assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), stream_params, LLAMA_EXAMPLE_COMMON));
-            assert(stream_params.stream_weights);
-            assert(!stream_params.no_op_offload);
+            assert(!stream_params.hybrid_decode_cpu);
+            if (args.size() == 3) {
+                assert(stream_params.stream_weights);
+                assert(!stream_params.no_op_offload);
+            } else {
+                assert(!stream_params.stream_weights);
+                assert(stream_params.no_op_offload);
+            }
         }
     }
 

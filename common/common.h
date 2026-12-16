@@ -612,7 +612,7 @@ struct common_params {
     bool no_host           = true;  // bypass host buffer allowing extra buffers to be used
     bool load_mtp          = false; // load MTP/NextN layers
     bool stream_weights    = true;  // keep the weights in the CPU buffer and stream them to the GPU for prefill
-    bool hybrid_decode_cpu = false; // prefill on the GPU and decode on the CPU using shared KV/recurrent caches
+    bool hybrid_decode_cpu = true;  // prefill on the GPU and decode on the CPU using shared KV/recurrent caches
 
     bool single_turn       = false; // single turn chat conversation
 

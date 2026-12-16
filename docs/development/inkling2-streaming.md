@@ -15,12 +15,15 @@ configuration is:
 - op offload disabled (the default): the token embedding, the output norm, the
   output res query and the output head stay on the CPU instead of being copied
   to the device per graph;
+- `--hybrid-decode-cpu` enabled by default: prefill uses the GPU ring and
+  decode runs on the CPU with shared KV/recurrent caches;
 - the default ring depth 2, which is 3 slots and about 1.22 GiB.
 
 That is a memory-first setup: it makes the 7.22 GiB model usable on this host.
 It is not the fastest setup for a machine that can hold the whole model in
 VRAM. There, load the weights normally (`--no-stream-weights` or
-`--stream-weights 0`) and enable op offload (`--op-offload` or `-opo 1`).
+`--stream-weights 0`), disable hybrid (`--no-hybrid-decode-cpu` or
+`--hybrid-decode-cpu 0`), and enable op offload (`--op-offload` or `-opo 1`).
 
 ## Backend choice
 
@@ -43,7 +46,7 @@ configuration remains the fastest Vulkan option.
 | `-lm, --load-mode` | `mmap` | `mmap` |
 | `--no-host` | enabled | enabled |
 | `--stream-weights` | enabled | enabled |
-| `--hybrid-decode-cpu` | disabled (default) | disabled |
+| `--hybrid-decode-cpu` | enabled (default) | enabled (default) |
 | op offload | disabled (default) | disabled |
 
 For `llama-bench`, op offload is controlled by `--op-offload`:
@@ -58,8 +61,10 @@ Use `-opo 1` to enable it. `-nopo` is kept as a compatibility alias. For
 disabled.
 
 The values can still be overridden per run, for example with `-lm auto`,
-`-lm none`, or `--op-offload`. `--no-host` is one-way: there is no CLI flag
-to re-enable backend host buffers once the default is enabled.
+`-lm none`, or `--op-offload` (which needs `--no-hybrid-decode-cpu` in the
+common tools or `--hybrid-decode-cpu 0` in `llama-bench`). `--no-host` is
+one-way: there is no CLI flag to re-enable backend host buffers once the
+default is enabled.
 
 ### Budget
 
@@ -115,8 +120,11 @@ cache keeps the host weights and logs a warning once per graph.
 
 ## Hybrid GPU prefill / CPU decode
 
-`--hybrid-decode-cpu` (also `llama_context_params.hybrid_decode_cpu` and
-`llama-bench --hybrid-decode-cpu <0|1>`) splits the phase work:
+`--hybrid-decode-cpu` is enabled by default (also
+`llama_context_params.hybrid_decode_cpu` and
+`llama-bench --hybrid-decode-cpu <0|1>`; disable with
+`--no-hybrid-decode-cpu` or `--hybrid-decode-cpu 0`). It splits the phase
+work:
 
 - prefill (more than one token per unique sequence, `n_tokens > n_seqs_unq`):
   the existing stream ring runs the layer weights on the GPU;
@@ -137,7 +145,8 @@ The option requires streamed host weights and disabled op offload, which are
 the defaults in both common tools and `llama-bench`. Passing
 `--no-stream-weights` or `--op-offload` (common tools), or `--stream-weights 0`
 or `-opo 1` (`llama-bench`, where hybrid is `--hybrid-decode-cpu <0|1>`), is
-rejected at parse time. The
+rejected at parse time unless hybrid is also disabled with
+`--no-hybrid-decode-cpu` or `--hybrid-decode-cpu 0`. The
 context also checks for a backend with a CPU-writable device buffer and host
 weights; otherwise it logs a warning and disables it. It enables KV offload
 if it was disabled. The initial fit
@@ -214,7 +223,7 @@ Relevant controls:
 ```text
 --stream-weights             keep the weights in the CPU buffer and stream them for prefill (default)
 --no-stream-weights          load the weights normally
---hybrid-decode-cpu          prefill on the GPU ring and decode on the CPU using shared caches (default: off)
+--hybrid-decode-cpu          prefill on the GPU ring and decode on the CPU using shared caches (default: on)
 --no-hybrid-decode-cpu       disable hybrid decode CPU
 LLAMA_ARG_HYBRID_DECODE_CPU=0|1  environment control for common tools
 LLAMA_STREAM_CACHE_MIB=<n>   cap on the whole-layer ring, unset = depth only, 0 disables
@@ -558,8 +567,9 @@ build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
 used for prefill ubatches (more than one token per unique sequence); decode
 reads the host weights. `llama-bench` takes
 `<0|1>`; `llama-cli` and `llama-server` use the bare flag. Use
-`--no-stream-weights` in the common tools or `--stream-weights 0` in
-`llama-bench` to load the weights normally.
+`--no-stream-weights --no-hybrid-decode-cpu` in the common tools or
+`--stream-weights 0 --hybrid-decode-cpu 0` in `llama-bench` to load the weights
+normally.
 
 For a chat prompt, the Inkling 2 template uses its own message tokens. The
 GGUF template omits `add_generation_prompt`; the parser adds the assistant
@@ -577,7 +587,7 @@ build-sycl/bin/llama-completion --no-conversation \
 This runs the GPU ring and the CPU decode path; a short prompt still pays the
 ring fill and can look hung for about a minute before printing (initial-pass
 timing). For a fast interactive run without the ring, use the CPU path:
-`-ngl 0 --no-stream-weights -t 10`.
+`-ngl 0 --no-stream-weights --no-hybrid-decode-cpu -t 10`.
 
 Vulkan op offload test:
 
@@ -587,7 +597,8 @@ build/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
 ```
 
 Op offload is disabled by default, which keeps the CPU experts and the faster
-configuration on Vulkan. Use `--op-offload` only for the GPU expert path.
+configuration on Vulkan. Use `--op-offload --no-hybrid-decode-cpu` (or
+`-opo 1 --hybrid-decode-cpu 0` in `llama-bench`) only for the GPU expert path.
 
 ## Reproducibility
 

@@ -897,7 +897,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     parse_cli_args();
 
     if (!common_params_hybrid_decode_valid(params.hybrid_decode_cpu, params.stream_weights, params.no_op_offload)) {
-        throw std::invalid_argument("error: --hybrid-decode-cpu requires --stream-weights and --no-op-offload\n");
+        throw std::invalid_argument("error: --hybrid-decode-cpu requires --stream-weights and --no-op-offload (use --no-hybrid-decode-cpu to disable hybrid)\n");
     }
 
     const bool n_threads_set       = params.cpuparams.n_threads       >= 0;
@@ -2440,7 +2440,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--hybrid-decode-cpu"},
         {"--no-hybrid-decode-cpu"},
-        "run prefill on the GPU and decode on the CPU using shared KV and recurrent caches (default: disabled)",
+        "run prefill on the GPU and decode on the CPU using shared KV and recurrent caches (default: enabled)",
         [](common_params & params, bool value) {
             params.hybrid_decode_cpu = value;
         }

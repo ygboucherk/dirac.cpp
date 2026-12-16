@@ -429,7 +429,7 @@ static const cmd_params cmd_params_defaults = {
     /* no_op_offload        */ { true },
     /* no_host              */ { true },
     /* stream_weights       */ { true },
-    /* hybrid_decode_cpu    */ { false },
+    /* hybrid_decode_cpu    */ { true },
     /* repack               */ { llama_model_default_params().use_extra_bufts },
     /* fit_params_target    */ { 0 },
     /* fit_params_min_ctx   */ { 0 },
@@ -1264,7 +1264,7 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
     const bool has_stream_disabled = std::find(params.stream_weights.begin(), params.stream_weights.end(), false) != params.stream_weights.end();
     const bool has_op_offload = std::find(params.no_op_offload.begin(), params.no_op_offload.end(), false) != params.no_op_offload.end();
     if (!common_params_hybrid_decode_valid(has_hybrid_decode, !has_stream_disabled, !has_op_offload)) {
-        fprintf(stderr, "error: --hybrid-decode-cpu requires --stream-weights 1 and --no-op-offload 1\n");
+        fprintf(stderr, "error: --hybrid-decode-cpu requires --stream-weights 1 and --no-op-offload 1 (use --hybrid-decode-cpu 0 to disable)\n");
         exit(1);
     }
 
