@@ -10,8 +10,9 @@ the later attention/glue pass. The code details are in `inkling2-sycl.md`; the h
 is in `inkling2-sycl-gemm-audit.md`. This file is the session state, the
 measurements, and the remaining work. Updated 2026-12-16 for the phase/cache
 cleanups (`f471b5924`, `182b8b6ec`), README hybrid benchmark refresh
-(`070a90b73`), the OpenMP main-thread affinity restore (`718c96ecf`), and the
-follow-up docs audit (`26c335580`). Updated 2026-12-15 for the hybrid pass and the
+(`070a90b73`), the OpenMP main-thread affinity restore (`718c96ecf`), the docs
+audits (`26c335580`, `3f6b0b0fd`), and the hybrid decode CPU default-on change
+(`9f225d657`). Updated 2026-12-15 for the hybrid pass and the
 short-prefill/header fix. Updated 2026-12-14: the MoE down
 projection is the default fused route. Later commits add the Q8_0 MMID staging
 fix (`7a2fed4f3`), the opt-in gate_up K-slice (`3194e287a`), its check
@@ -54,8 +55,9 @@ the S/M follow-up pass is `38229340d`.
   docs audit `f58161f53`, hybrid GPU prefill / CPU decode pass `569bcbee4`,
   SYCL short-prefill / Inkling header fix `3ab9625fa`, phase/cache cleanups
   `f471b5924` and `182b8b6ec`, README hybrid benchmark refresh `070a90b73`,
-  the OpenMP main-thread affinity restore `718c96ecf`, and docs audit
-  `26c335580` on branch `hybrid-prefill-decode` (earlier docs refresh
+  the OpenMP main-thread affinity restore `718c96ecf`, docs audits
+  `26c335580` and `3f6b0b0fd`, and the hybrid decode CPU default-on change
+  `9f225d657` on branch `hybrid-prefill-decode` (earlier docs refresh
   `5c067cbf7`).
 - Build `build-sycl`, oneDNN 2026.1, `GGML_SYCL_F16=ON`, `GGML_SYCL_DNNL=on`;
   at `794a8fdd8` the benchmark binary reported build stamp `be38497b7 (12791)`;
@@ -63,8 +65,9 @@ the S/M follow-up pass is `38229340d`.
   `38229340d` working-tree build reported `6c69fc8ab (12798)` because the
   binary was linked before the commit; the `569bcbee4` hybrid build reported
   `f58161f53 (12800)`; at `182b8b6ec` the README benchmark binary reported
-  `182b8b6ec (12808)`; after the `718c96ecf` rebuild the current benchmark
-  binary reports `718c96ecf (12811)`.
+  `182b8b6ec (12808)`; after the `718c96ecf` rebuild the benchmark binary
+  reported `718c96ecf (12811)`; after the `9f225d657` rebuild the current
+  benchmark binary reports `9f225d657 (12814)`.
 
 ## The 350 GFLOPS audit
 
@@ -1121,6 +1124,25 @@ Validation (`-fa off`, hybrid enabled, build stamp `718c96ecf (12811)`):
 Logs: `/tmp/opencode/repro_pn.*`, `repro_nn.*`, `aff.*`, `fix_pn.*`,
 `fix_nn.*`, `fix_nn2.*`.
 
+## Hybrid decode CPU default (2026-12-16, committed as `9f225d657`)
+
+Kept: `common_params::hybrid_decode_cpu` and `llama-bench`'s
+`--hybrid-decode-cpu <0|1>` default to true. Common tools use
+`--no-hybrid-decode-cpu` and `llama-bench` uses `--hybrid-decode-cpu 0` to
+disable it. Hybrid still requires streamed host weights and disabled op
+offload, so conflicting `--no-stream-weights`/`--op-offload` (or
+`--stream-weights 0`/`-opo 1`) flags fail unless hybrid is disabled; the
+parse error messages mention the opt-out. `llama_context_default_params()`
+remains false for direct API callers.
+
+Validation: `test-arg-parser` passes (default-on, explicit flag, conflicts,
+opt-out order independence); `llama-bench --help` reports default 1; a
+minimal `llama-bench -p 8 -n 1 -r 1 -fa off --no-warmup` run without the flag
+used hybrid (`SYCL0_shared context = 1273.36 MiB`); conflict error paths exit
+1 with the opt-out hint. Logs: `/tmp/opencode/default_hybrid.*`,
+`lb_conflict*`, `test_arg_hybrid_default.out`, `build_hybrid_default.log`,
+`build_after_default_commit.log`.
+
 ## Remaining work
 
 | item | potential | effort |
@@ -1161,7 +1183,7 @@ Logs: `/tmp/opencode/repro_pn.*`, `repro_nn.*`, `aff.*`, `fix_pn.*`,
 | RELBIAS head-shared table loads + masked softmax exp skip | done in `38229340d` | - |
 | Dense weight F16 cache trial | rejected: 54.52 vs 56.92 t/s, memory pressure; reverted | - |
 | Compact gate_up F16 | assessed: worse net traffic without F16 GEMM dst; not implemented | - |
-| Hybrid GPU prefill / CPU decode with shared KV/recurrent cache | committed as `569bcbee4`; fixes `3ab9625fa`; cleanups `f471b5924` / `182b8b6ec`; OpenMP main-thread affinity restore `718c96ecf` (combined `-p ... -n ...` and multi-size decode runs now complete); README hybrid `-r 3` table refreshed as `070a90b73` (pp512 46.6 `-fa off` / 39.1 `-fa on`, tg32/tg128 in README); no PPL/logits comparison for FA/quantized KV, multi-turn, or server/parallel decode | - |
+| Hybrid GPU prefill / CPU decode with shared KV/recurrent cache | committed as `569bcbee4`; fixes `3ab9625fa`; cleanups `f471b5924` / `182b8b6ec`; OpenMP main-thread affinity restore `718c96ecf` (combined `-p ... -n ...` and multi-size decode runs now complete); hybrid decode CPU default on in `9f225d657` (conflicting stream/op-offload flags need the explicit opt-out); README hybrid `-r 3` table refreshed as `070a90b73` (pp512 46.6 `-fa off` / 39.1 `-fa on`, tg32/tg128 in README); no PPL/logits comparison for FA/quantized KV, multi-turn, or server/parallel decode | - |
 
 The audit leaves these scalar on purpose: the plain unary ops
 (sigmoid/log/clamp), `scale_f32`, and `k_sum_rows_f32`; `CTRL_NORM` is dead.
@@ -1253,11 +1275,14 @@ reachable without XMX or a better GEMM kernel.
 - In the optimization pass, `--no-stream-weights` was never used; the ring
   and direct fill were active in every run. The later CPU check used
   `--no-stream-weights -ngl 0`.
-- Hybrid CPU decode still pins the full ring; on this 7.5 GiB host the CPU
-  decode speed is below the CPU-only warm-cache range because the pinned ring
-  and model compete for RAM (`tg32`/`tg128` README rows were measured in
-  separate invocations before the `718c96ecf` affinity fix; combined
-  `-p ... -n ...` and `-n 32,128` runs now complete normally). Short prompts
+- Hybrid CPU decode is the default since `9f225d657` and still pins the full
+  ring; on this 7.5 GiB host the CPU decode speed is below the CPU-only
+  warm-cache range because the pinned ring and model compete for RAM
+  (`tg32`/`tg128` README rows were measured in separate invocations before the
+  `718c96ecf` affinity fix; combined `-p ... -n ...` and `-n 32,128` runs now
+  complete normally). Passing `--no-stream-weights` or `--op-offload` (or
+  `--stream-weights 0`/`-opo 1`) requires `--no-hybrid-decode-cpu` or
+  `--hybrid-decode-cpu 0`. Short prompts
   pay the full ring fill (`pp24` 0.35 t/s in the initial pass);
   `-fa on`/`-fa auto` and quantized-KV wiring was checked later at the
   throughput level, but PPL/logits comparisons, `kv_unified` fallback,

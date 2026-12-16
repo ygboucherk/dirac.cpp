@@ -8,11 +8,13 @@ GPU-prefill / CPU-decode pass committed as `569bcbee4`, its docs audit
 `6f370dccc`, the SYCL short-prefill / Inkling header fix `3ab9625fa`, the
 phase/cache/stream cleanups `f471b5924` and `182b8b6ec`, the README hybrid
 benchmark refresh `070a90b73`, the docs reconciliation `cca40d516`, the
-OpenMP main-thread affinity fix `718c96ecf`, and the follow-up docs audit
-`26c335580` on branch `hybrid-prefill-decode`. The kept and reverted changes,
-current cleanup details, FA/quantized-KV validation, affinity-fix validation,
-measurements, logs, snapshots, build commands, and next steps are below. The
-session history is in `docs/development/inkling2-sycl-session.md`; the kernel notes are in
+OpenMP main-thread affinity fix `718c96ecf`, the affinity docs audits
+`26c335580` and `3f6b0b0fd`, and the hybrid default-on change `9f225d657` on
+branch `hybrid-prefill-decode`. The kept and reverted changes, current
+cleanup details, FA/quantized-KV validation, affinity-fix validation,
+default-on validation, measurements, logs, snapshots, build commands, and
+next steps are below. The session history is in
+`docs/development/inkling2-sycl-session.md`; the kernel notes are in
 `docs/development/inkling2-sycl.md`; the streaming notes are in
 `docs/development/inkling2-streaming.md`; README carries the hybrid
 `182b8b6ec` `-r 3` results (including `tg32`/`tg128`), while the kernel notes
@@ -25,22 +27,25 @@ READMEs list the current CLI/bench options. Nothing has been pushed.
 2. Read this file, especially `Hybrid GPU prefill / CPU decode pass`,
    `Follow-up fixes`, `Phase, cache, and stream cleanup`,
    `Flash attention and quantized KV validation`,
-   `Hybrid benchmark refresh`, `CPU affinity fix`, and
-   `Next steps after restart`. Also read
+   `Hybrid benchmark refresh`, `CPU affinity fix`,
+   `Hybrid decode CPU default`, and `Next steps after restart`. Also read
    `docs/development/inkling2-sycl-session.md` sections
    `Working-tree optimization pass (2026-12-15, committed as eede54100)`,
    `Tiny-expert grouped launch (2026-12-15, committed as eede54100)`,
    `S/M follow-up pass (committed as 38229340d)`,
-   `Hybrid GPU prefill / CPU decode pass (committed as 569bcbee4)`, and
-   `CPU affinity fix (2026-12-16, committed as 718c96ecf)`.
-3. Check `git status --short` and `git diff --check`. Current HEAD is
-   `26c335580` (`docs : audit hybrid notes and record affinity fix`); latest
-   code commit is `718c96ecf` (`ggml-cpu : restore main thread affinity after
-   OpenMP compute`), with prior code commit `182b8b6ec` (phase backend
-   policy and stream ring split), cleanup commit `f471b5924`, README refresh
-   `070a90b73`, and docs reconciliation `cca40d516`. The tree is clean unless
-   later edits are uncommitted. Earlier commits include `3ab9625fa` (SYCL
-   short-prefill / Inkling header fix), `6f370dccc` (hybrid docs audit),
+   `Hybrid GPU prefill / CPU decode pass (committed as 569bcbee4)`,
+   `CPU affinity fix (2026-12-16, committed as 718c96ecf)`, and
+   `Hybrid decode CPU default (2026-12-16, committed as 9f225d657)`.
+3. Check `git status --short` and `git diff --check`. Latest code commit is
+   `9f225d657` (`common : enable hybrid decode CPU by default`); check
+   `git log -1` for the current HEAD (docs commits sit on top). Prior code
+   commits are `718c96ecf` (`ggml-cpu : restore main thread affinity after
+   OpenMP compute`) and `182b8b6ec` (phase backend policy and stream ring
+   split), with cleanup `f471b5924`, README refresh `070a90b73`, docs
+   reconciliation `cca40d516`, and docs audits `26c335580` and `3f6b0b0fd`.
+   The tree is clean unless later edits are uncommitted. Earlier commits
+   include `3ab9625fa` (SYCL short-prefill / Inkling header fix), `6f370dccc`
+   (hybrid docs audit),
    `569bcbee4` (hybrid pass), `eede54100`
    (code and checkpoint docs), `43cb3300c` (README and active docs refresh),
    `3482f8f54` and `ad01329df` (docs audits; the latter adds the measured
@@ -52,8 +57,8 @@ READMEs list the current CLI/bench options. Nothing has been pushed.
 5. Rebuild if needed with
    `cmake --build build-sycl --target llama-cli llama-bench llama-completion llama-server`
    (keep one model process at a time).
-6. The current `build-sycl` (rebuilt at `718c96ecf`, build stamp
-   `718c96ecf (12811)`) has:
+6. The current `build-sycl` (rebuilt at `9f225d657`, build stamp
+   `9f225d657 (12814)`) has:
    - `libggml-sycl.so.1.0.0`:
      `bd7341fd4cad3cc2e67b58dab4429b7cba5e30f538db8b7df567b7940a2debf6`
    - `libggml-cpu.so`:
@@ -61,7 +66,7 @@ READMEs list the current CLI/bench options. Nothing has been pushed.
    - `llama-bench`:
      `dda9c676a39a3aed9d2725b24aae01ebde6eecce718f4ab23531d92047b19a8c`
      (`libllama-bench-impl.so`:
-     `f24ce60e7facaf2e741a57e9f377d44c56442e4f777fde76e5146f623ce54e75`)
+     `9df0fb40b2a0a5801a6a8f7c5607edbd4e858469b3c04c12224cc02539280aa2`)
    - `libllama.so.1.0.0`:
      `324510b1ca2bc5b6d34a6fa8dffc7791e2e94448670c5c8a67c3a17bd3bb8ad4`
    - `llama-completion`:
@@ -91,15 +96,17 @@ READMEs list the current CLI/bench options. Nothing has been pushed.
 
 - Repo: `/home/yanis/git-repos/llama.cpp`, branch `hybrid-prefill-decode`.
 - Original base before the first pass: `b3ed093d9` (`docs : fix Inkling SYCL audit wording`).
-- Latest code commit: `718c96ecf` (`ggml-cpu : restore main thread affinity
-  after OpenMP compute`), following `182b8b6ec` (`llama : split stream ring
-  state and phase backend policy`). README refresh is `070a90b73`; docs
-  reconciliation is `cca40d516`; current HEAD is the docs audit
-  `26c335580` (`docs : audit hybrid notes and record affinity fix`).
-- Recent code/docs commits: `26c335580` docs audit, `718c96ecf` OpenMP
-  main-thread affinity restore, `cca40d516` docs reconciliation,
-  `070a90b73` README hybrid benchmark refresh, `182b8b6ec` stream ring /
-  phase backend cleanup, `f471b5924` hybrid phase and cache cleanup,
+- Latest code commit: `9f225d657` (`common : enable hybrid decode CPU by
+  default`), following `718c96ecf` (`ggml-cpu : restore main thread affinity
+  after OpenMP compute`) and `182b8b6ec` (`llama : split stream ring state and
+  phase backend policy`). README refresh is `070a90b73`; docs reconciliation
+  is `cca40d516`; check `git log -1` for the current docs HEAD.
+- Recent code/docs commits: `9f225d657` hybrid decode CPU default-on,
+  `3f6b0b0fd` docs head/session reconciliation, `26c335580` docs audit,
+  `718c96ecf` OpenMP main-thread affinity restore, `cca40d516` docs
+  reconciliation, `070a90b73` README hybrid benchmark refresh, `182b8b6ec`
+  stream ring / phase backend cleanup, `f471b5924` hybrid phase and cache
+  cleanup,
   `3ab9625fa` SYCL short-prefill and Inkling header fix,
   `6f370dccc` hybrid docs audit, `569bcbee4` hybrid GPU
   prefill / CPU decode pass, `f58161f53` docs audit for `38229340d`,
@@ -155,6 +162,16 @@ READMEs list the current CLI/bench options. Nothing has been pushed.
   `docs/development/inkling2-streaming.md`,
   `docs/development/inkling2-sycl-handoff.md`, and
   `docs/development/inkling2-sycl-session.md`.
+- Follow-up docs reconciliation in `3f6b0b0fd`: `README.md`,
+  `docs/development/inkling2-sycl-handoff.md`, and
+  `docs/development/inkling2-sycl-session.md`.
+- Hybrid decode CPU default in `9f225d657`: `common/common.h`,
+  `common/arg.cpp`, `tools/llama-bench/llama-bench.cpp`,
+  `tests/test-arg-parser.cpp`, `README.md`,
+  `docs/development/inkling2-streaming.md`,
+  `docs/development/inkling2-sycl-handoff.md`, `tools/cli/README.md`,
+  `tools/completion/README.md`, `tools/llama-bench/README.md`, and
+  `tools/server/README.md`.
 - No push for this pass.
 - Build: `build-sycl`, oneDNN 2026.1, SYCL compiler 2026.2, Release.
   Build macros in the benchmark log:
@@ -170,8 +187,8 @@ READMEs list the current CLI/bench options. Nothing has been pushed.
   top-8.
 - Ring: 3 slots, depth 2, 1221.70 MiB `SYCL0_shared`, direct fill.
 - Benchmark binary build stamp: the current `build-sycl` reports
-  `718c96ecf (12811)` after the OpenMP affinity-fix rebuild. The README
-  tables were measured at `182b8b6ec` (build stamp `182b8b6ec (12808)`).
+  `9f225d657 (12814)` after the hybrid default-on rebuild. The README tables
+  were measured at `182b8b6ec` (build stamp `182b8b6ec (12808)`).
   Earlier validation builds reported `f58161f53 (12800)` for `569bcbee4`,
   `6c69fc8ab (12798)` for `38229340d`, `eede54100 (12794)` for the
   `eede54100` relinked build, and `b3ed093d9 (12793)` for the `tinygroup`
@@ -415,7 +432,7 @@ Two bugs behind the `llama-cli --jinja` failure were found and fixed on top of
   fail at parse time while hybrid is enabled:
   - common tools: `error: --hybrid-decode-cpu requires --stream-weights and --no-op-offload (use --no-hybrid-decode-cpu to disable hybrid)`
   - `llama-bench`: `error: --hybrid-decode-cpu requires --stream-weights 1 and --no-op-offload 1 (use --hybrid-decode-cpu 0 to disable)`
-  - Later default change: `hybrid_decode_cpu` now defaults to true
+  - Default-on change (`9f225d657`): `hybrid_decode_cpu` defaults to true
     in `common_params` and `llama-bench`, so conflicting stream/op-offload
     flags require the explicit opt-out (`--no-hybrid-decode-cpu` or
     `--hybrid-decode-cpu 0`).
@@ -546,6 +563,27 @@ commands show the equivalent separate `-fa off`/`-fa on` invocations.
   - `-p 16 -n 4`: `pp16` `3.35`, `tg4` `0.77` t/s (before fix `tg4` `0.26`).
 - Logs: `/tmp/opencode/repro_pn.*`, `repro_nn.*`, `aff.*`, `fix_pn.*`,
   `fix_nn.*`, `fix_nn2.*`, `build_fix.log`, `build_stamp.log`.
+
+## Hybrid decode CPU default (2026-12-16; `9f225d657`)
+
+- `hybrid_decode_cpu` defaults to true in `common_params` and in
+  `llama-bench` (`--hybrid-decode-cpu <0|1>` default 1). Common tools default
+  to `--hybrid-decode-cpu` enabled (`--no-hybrid-decode-cpu` disables).
+- Hybrid still requires streamed host weights and disabled op offload; a
+  conflicting `--no-stream-weights`/`--op-offload` (or `--stream-weights 0` /
+  `-opo 1` in `llama-bench`) now fails unless hybrid is explicitly disabled
+  with `--no-hybrid-decode-cpu` or `--hybrid-decode-cpu 0`. The parse error
+  messages include that opt-out hint.
+- `llama_context_default_params()` remains `hybrid_decode_cpu = false`; the
+  default-on change targets the common CLI tools and `llama-bench`.
+- Validation: `test-arg-parser` passes (default-on, explicit flag, conflicts,
+  opt-out order independence); `llama-bench --help` reports default 1;
+  `llama-bench -p 8 -n 1 -r 1 -fa off --no-warmup` completed with hybrid on
+  (`SYCL0_shared context = 1273.36 MiB`); `--stream-weights 0` and
+  `--op-offload 1` exit 1 with the opt-out hint in the error. Logs:
+  `/tmp/opencode/default_hybrid.out`, `default_hybrid.err`, `lb_conflict*`,
+  `test_arg_hybrid_default.out`, `build_hybrid_default.log`,
+  `build_after_default_commit.log`.
 
 ## Routing-skew discovery
 
@@ -747,6 +785,10 @@ Cache root: `~/.cache/llama-bins/`.
 - `/tmp/opencode/repro_pn.*`, `repro_nn.*`, `aff.*`, `fix_pn.*`, `fix_nn.*`,
   `fix_nn2.*`, `build_fix.log`, `build_stamp.log`: affinity-bug reproduction,
   fix validation, and rebuild logs.
+- `/tmp/opencode/default_hybrid.*`, `lb_conflict*`,
+  `test_arg_hybrid_default.out`, `build_hybrid_default.log`,
+  `build_after_default_commit.log`: hybrid default-on validation and rebuild
+  logs.
 - `logs/ab_midgroup.txt`, `logs/ab_bpad_r3.txt`, `logs/midgroup_check.log`,
   `logs/bpad_check.log`: neutral experiments, reverted.
 - `logs/checkpoint_bench_r3.log`, `logs/checkpoint_ppl.log`,
@@ -796,7 +838,8 @@ build-sycl/bin/llama-completion --no-conversation \
   --prompt "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the capital of France?<|end_message|><|message_model|><|content_text|>"
 ```
 
-Hybrid checks (all `-fa off`, one process at a time):
+Hybrid checks (all `-fa off`, one process at a time; hybrid is on by default
+after `9f225d657`, so `--hybrid-decode-cpu` is optional in these commands):
 
 ```sh
 build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
@@ -891,10 +934,11 @@ Runtime precautions:
    - `-fa on` generic TILE path; oneDNN SDPA rejects sinks and per-head masks;
    - remaining dense K-slice/control/attention/compact-buffer items.
 4. If a future experiment regresses, revert only that experiment; use
-   `718c96ecf` (latest code commit; current HEAD is docs audit `26c335580`,
-   with docs refresh `070a90b73`/`cca40d516` below it; the earlier hybrid code
-   baseline is `182b8b6ec`, and earlier `3ab9625fa`) rather than applying the
-   historical `checkpoint_uncommitted.patch`.
+   `9f225d657` (latest code commit; check `git log -1` for the current docs
+   HEAD; the prior code commits are `718c96ecf` and `182b8b6ec`, with docs
+   `3f6b0b0fd`, `26c335580`, `cca40d516`, and `070a90b73` below; earlier
+   `3ab9625fa`) rather than applying the historical
+   `checkpoint_uncommitted.patch`.
 5. Hybrid pass next targets:
    - optionally re-run combined prefill/decode and `-n 32,128` benchmarks
      after `718c96ecf` to refresh the README `tg32`/`tg128` rows; the current
