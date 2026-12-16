@@ -22,9 +22,13 @@ public:
             size_t size, int depth);
     ~llama_stream_cache();
 
+    // begin_use, cancel_use and commit_use are const because they only mutate the per-graph use state
     // bank view of w for this graph, nullptr if w is not streamed
-    // reserves the layer use, the slot follows from its index
+    // reserves the layer use in the per-graph state, the slot follows from its index
     ggml_tensor * begin_use(llama_stream_use & use, const ggml_tensor * w, int32_t & use_idx) const;
+
+    // undo the last reserved use when an op falls back to the host weight
+    void cancel_use(llama_stream_use & use, int32_t use_idx) const;
 
     // the GPU backend that owns the bank, nullptr if the cache is disabled
     ggml_backend_t backend() const;

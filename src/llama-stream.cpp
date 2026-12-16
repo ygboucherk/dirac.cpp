@@ -163,8 +163,6 @@ struct stream_tickets {
     }
 };
 
-}
-
 struct stream_ring {
     struct weight {
         ggml_tensor * src      = nullptr;
@@ -583,6 +581,8 @@ struct stream_ring {
     }
 };
 
+}
+
 struct llama_stream_cache::impl {
     stream_tickets tickets;
     stream_ring ring;
@@ -597,7 +597,8 @@ struct llama_stream_cache::impl {
         if (!ring.init(model, backends, bufts, size, depth)) {
             return;
         }
-        if (!alloc_tickets()) {
+        if (!tickets.alloc(ring.n_layer)) {
+            LLAMA_LOG_WARN("%s: failed to allocate the stream tickets\n", __func__);
             return;
         }
 
@@ -610,12 +611,19 @@ struct llama_stream_cache::impl {
         return ring.enabled();
     }
 
-    bool alloc_tickets() {
-        if (!tickets.alloc(ring.n_layer)) {
-            LLAMA_LOG_WARN("%s: failed to allocate the stream tickets\n", __func__);
-            return false;
+    ggml_backend_t backend() const {
+        return enabled() ? ring.backend : nullptr;
+    }
+
+    std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const {
+        std::map<ggml_backend_buffer_type_t, size_t> res;
+        if (enabled()) {
+            res[ggml_backend_buffer_get_type(ring.buf.get())] += ring.buf_size;
         }
-        return true;
+        if (tickets.buf) {
+            res[ggml_backend_buffer_get_type(tickets.buf.get())] += tickets.buf_size;
+        }
+        return res;
     }
 
     ggml_tensor * begin_use(llama_stream_use & use, const ggml_tensor * w, int32_t & u) const {
@@ -649,6 +657,16 @@ struct llama_stream_cache::impl {
             u = use.last_use;
         }
         return ring.view_for(il, ip, u);
+    }
+
+    void cancel_use(llama_stream_use & use, int32_t u) const {
+        if (u < 0 || u >= (int32_t) use.committed.size() || use.last_use != u ||
+            u != (int32_t) use.layer.size() - 1 || use.committed[u]) {
+            return;
+        }
+        use.committed[u] = false;
+        use.layer.pop_back();
+        use.last_use = (int32_t) use.layer.size() - 1;
     }
 
     void commit_use(const llm_graph_context & g, llama_stream_use & use, int32_t u) const {
@@ -703,8 +721,12 @@ ggml_tensor * llama_stream_cache::begin_use(llama_stream_use & use, const ggml_t
     return pimpl->begin_use(use, w, use_idx);
 }
 
+void llama_stream_cache::cancel_use(llama_stream_use & use, int32_t use_idx) const {
+    pimpl->cancel_use(use, use_idx);
+}
+
 ggml_backend_t llama_stream_cache::backend() const {
-    return pimpl->enabled() ? pimpl->ring.backend : nullptr;
+    return pimpl->backend();
 }
 
 void llama_stream_cache::commit_use(const llm_graph_context & g, llama_stream_use & use, int32_t use_idx) const {
@@ -720,12 +742,5 @@ void llama_stream_cache::reset_prefetch() {
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_stream_cache::memory_breakdown() const {
-    std::map<ggml_backend_buffer_type_t, size_t> res;
-    if (pimpl->enabled()) {
-        res[ggml_backend_buffer_get_type(pimpl->ring.buf.get())] += pimpl->ring.buf_size;
-    }
-    if (pimpl->tickets.buf) {
-        res[ggml_backend_buffer_get_type(pimpl->tickets.buf.get())] += pimpl->tickets.buf_size;
-    }
-    return res;
+    return pimpl->memory_breakdown();
 }

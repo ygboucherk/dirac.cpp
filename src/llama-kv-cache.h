@@ -17,21 +17,6 @@ struct llama_context;
 // llama_kv_cache
 //
 
-struct llama_kv_cache_opts {
-    // a model can hold more than one cache, so the tensor names have to stay unique
-    const char * name_tag = "";
-    // lightning indexer keys are rotated with the indexer RoPE parameters
-    bool is_indexer = false;
-    // keep the cache in a CPU-writable device buffer
-    bool shared = false;
-};
-
-inline llama_kv_cache_opts llama_kv_cache_opts_with_shared(bool shared) {
-    llama_kv_cache_opts opts;
-    opts.shared = shared;
-    return opts;
-}
-
 class llama_kv_cache : public llama_memory_i {
 public:
     struct stream_copy_info {
@@ -128,7 +113,7 @@ public:
         const layer_filter_cb & filter,
         const  layer_reuse_cb & reuse,
         const  layer_share_cb & share,
-                     llama_kv_cache_opts opts = {});
+        const llama_memory_opts & opts = {});
 
     ~llama_kv_cache() = default;
 

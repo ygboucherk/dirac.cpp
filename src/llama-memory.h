@@ -18,6 +18,10 @@ class llama_io_read_i;
 struct llama_memory_opts {
     // keep cache tensors in a CPU-writable device buffer
     bool shared = false;
+    // a model can hold more than one cache, so the tensor names have to stay unique
+    const char * name_tag = "";
+    // lightning indexer keys are rotated with the indexer RoPE parameters
+    bool is_indexer = false;
 };
 
 struct llama_memory_params {

@@ -278,11 +278,12 @@ public:
 
     // returns the result of ggml_backend_sched_graph_compute_async execution
     ggml_status graph_compute(ggml_cgraph * gf, bool use_batch_threads);
+    ggml_status graph_compute(llm_graph_result * res, bool use_batch_threads);
 
     // reserve a graph with a dummy ubatch of the specified size
-    // opt_phase infers the phase from the number of tokens per sequence when empty
     ggml_cgraph * graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr, std::optional<llm_graph_phase> opt_phase = std::nullopt);
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx,
+        llm_graph_phase phase, bool split_only = false, size_t * sizes = nullptr);
 
     // apply the backend policy for the graph phase
     void apply_phase_backend(ggml_cgraph * gf, llm_graph_phase phase) const;
@@ -291,9 +292,6 @@ public:
 
 private:
     llm_graph_result * get_gf_res_prev();
-
-    // stream state of the graph result that owns gf, nullptr if none
-    llama_stream_use * get_stream_use(ggml_cgraph * gf) const;
 
     llm_graph_params graph_params(
                         llm_graph_result * res,
@@ -305,6 +303,8 @@ private:
     ggml_cgraph * build_graph(
             llm_graph_result * res,
                   const llm_graph_params & gparams) const;
+
+    ggml_status graph_compute_impl(ggml_cgraph * gf, llama_stream_use * stream_use, bool use_batch_threads);
 
     llm_graph_cb graph_get_cb() const;
 
@@ -325,8 +325,15 @@ private:
     // create a new backend scheduler with the given parameters, unless the current one can be reused
     void sched_new(const sched_params & params);
 
-    // ggml_backend_sched copy callback, copies the stream tickets and the experts used by MUL_MAT_ID
-    static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
+    // size and create the streamed-weight ring from LLAMA_STREAM_CACHE_* and LLAMA_PINNED_BUDGET_MIB
+    void init_stream_cache();
+
+    // ggml_backend_sched copy callback
+    static bool sched_copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
+
+    // copy a stream-ring ticket, or the experts used by MUL_MAT_ID
+    bool copy_stream_use(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst);
+    bool copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph);
 
     // ggml_backend_sched realloc callback, counts and traces the graph reallocations of this context
     static void sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph * gf, bool backend_ids_changed, bool graph_size_changed, void * user_data);
@@ -423,7 +430,7 @@ private:
     // true until then, because the first output_reserve() runs before any graph is reserved
     bool graph_has_logits = true;
 
-    // state of sched_copy_experts, reset before each graph compute
+    // state of copy_experts, reset before each graph compute
     struct copy_experts_info {
         const ggml_tensor *  ids = nullptr;
         std::vector<int32_t> ids_data;
@@ -436,7 +443,7 @@ private:
         }
     };
 
-    copy_experts_info copy_experts;
+    copy_experts_info copy_experts_state;
 
     // graph reallocations during inference where the backend assignments did not change, split by whether the
     // graph size is the same as the previously scheduled one (unexpected) or different

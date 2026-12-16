@@ -1831,6 +1831,12 @@ ggml_tensor * llm_graph_context::build_stream_weight(
     return w_mm;
 }
 
+void llm_graph_context::build_stream_cancel(int32_t use) const {
+    if (stream_cache && use >= 0) {
+        stream_cache->cancel_use(res->get_stream_use(), use);
+    }
+}
+
 void llm_graph_context::build_stream_commit(
           ggml_tensor * w_mm,
           ggml_tensor * res_mm,
@@ -1849,21 +1855,11 @@ ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * cur,
           ggml_tensor * w_s) const {
     // a streamed weight reads the bank view, but the Hadamard map, LoRA and scale still use the original
-    ggml_backend_t stream_backend = nullptr;
-    int32_t stream_use = -1;
-    ggml_tensor * w_mm = build_stream_weight(w, stream_backend, stream_use);
     // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
-    ggml_tensor * res = ggml_mul_mat(ctx0, w_mm, cur_mm);
-    if (stream_backend != nullptr && !ggml_backend_supports_op(stream_backend, res)) {
-        // the backend cannot consume the raw bank, keep the host weight
-        w_mm = w;
-        res = ggml_mul_mat(ctx0, w_mm, cur_mm);
-        stream_backend = nullptr;
-    }
-    build_stream_commit(w_mm, res, stream_backend, stream_use);
+    ggml_tensor * res = build_stream_op(w, [&](ggml_tensor * w_mm) { return ggml_mul_mat(ctx0, w_mm, cur_mm); });
 
-    if (w_mm != w) {
+    if (res->src[0] != w) {
         prec_policy.apply(res, w);
     } else {
         prec_policy.apply(res);
@@ -1941,19 +1937,9 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * ids,
           ggml_tensor * w_s) const {
     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
-    ggml_backend_t stream_backend = nullptr;
-    int32_t stream_use = -1;
-    ggml_tensor * w_mm = build_stream_weight(w, stream_backend, stream_use);
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
     // the ring holds the whole layer, so the experts are selected by their real ids
-    ggml_tensor * res = ggml_mul_mat_id(ctx0, w_mm, cur_mm, ids);
-    if (stream_backend != nullptr && !ggml_backend_supports_op(stream_backend, res)) {
-        // the backend cannot consume the raw bank, keep the host weight
-        w_mm = w;
-        res = ggml_mul_mat_id(ctx0, w_mm, cur_mm, ids);
-        stream_backend = nullptr;
-    }
-    build_stream_commit(w_mm, res, stream_backend, stream_use);
+    ggml_tensor * res = build_stream_op(w, [&](ggml_tensor * w_mm) { return ggml_mul_mat_id(ctx0, w_mm, cur_mm, ids); });
 
     prec_policy.apply(res);
 
