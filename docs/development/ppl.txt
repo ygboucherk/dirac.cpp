@@ -1,0 +1,73 @@
+# Inkling 2 on the SYCL backend
+
+This note records the SYCL work for Inkling 2 on the Alder Lake GT2 iGPU
+(Iris Xe, 80 EU). The fused chains and the SIMT grouped and per-matmul
+prototypes are current; the earlier per-group MoE cache and the pre-ring
+measurements are historical.
+
+> Historical sections. "Failed expert MMID experiments" and "Streaming the
+> experts from disk" predate the whole-layer ring. The per-group MoE cache and
+> its controls (`--moe-cache-mib`, `LLAMA_MOE_CACHE_*`) were removed; the
+> current streaming path is `inkling2-streaming.md`. The fused chains and the
+> SIMT section are current.
+
+## Fused Inkling 2 chains
+
+`ggml/src/ggml-sycl/inkling2.cpp` implements the GPU side of the glue chains
+that the CPU backend fuses in `ggml-cpu/inkling2.cpp` and the CUDA backend
+fuses in `ggml-cuda/inkling2.cu`.
+
+Fusions:
+
+- `MIX`: `RMS_NORM CONCAT TRANSPOSE CONT REPEAT MUL_MAT SOFT_MAX MUL_MAT`
+- `RELBIAS`: `MUL_MAT [SUB] PERMUTE CONT GET_ROWS RESHAPE PERMUTE CONT [ADD] [CPY]`; the padded bias table is projected and gathered in the kernel, only the gathered bias is written
+- `CONV`: `CONCAT [VIEW] CPY SSM_CONV RESHAPE [dynamic taps] ADD SCALE [ADD]`; the history concat is elided, the residual and scale run in the conv, and the conv state is written directly
+- `CTRL_TAIL`: `TANH MUL SUB TANH MUL ADD`
+
+The `CTRL_NORM` matcher (`RMS_NORM RMS_NORM CONCAT`) is present but unused: the
+controller does two separate down matmuls and the model does not emit this chain.
+
+### Measured effect
+
+The session-to-session spread on this host is about 5-7%, so the speed column
+is the weak one; the traffic and PPL columns are the meaningful ones.
+
+| change | traffic | correctness | speed |
+|---|---:|---|---|
+| relative bias | 44.0 -> 5.1 GB (`-fa off`), 51.5 -> 2.7 (`-fa on`) | PPL `6.0395/6.0406` vs `6.0447/6.0441`; 16-token prefix matches, the 48-token text flips at ~40 | neutral (`31.81` vs `31.96` t/s) |
+| short conv, static + dynamic | 16.5 -> 6.7 GB | PPL `4.503` vs `4.519`; 16-token prefix matches, the 48-token text flips at ~40 | dynamic `+2.6%/+2.3%`; static neutral |
+| NVFP4 F16 route | ~4 GB | PPL `4.5033` vs `4.5027` | neutral |
+| shared F16 activation | ~1-2 GB | same | neutral |
+
+The traffic model behind the numbers is in `inkling2-traffic.md`.
+
+## F16 activation cache and NVFP4 route
+
+The dense projections of a layer read the same activation: `wq`, `attn_rel` and
+`wqkv_gate` all read `inputs[0]`, and on a SWA layer `wk`/`wv` read it too. The
+SYCL backend keeps a small `ggml_sycl_f16_cache` in the context (4 entries,
+LRU), keyed by the tensor and the activation data pointer (the exact `src1`
+slice). The first matmul converts the F32 activation to F16 once per split; the
+later matmuls with the same slice reuse the buffer. The data pointer is in the
+key because one tensor is converted per batch slice and column chunk, and each
+slice starts at a different address; the tensor is in the key so a recycled pool
+address cannot match a different activation. It is cleared at the start of each
+split. A buffer that is too small for a later slice is retired and freed in the
+context destructor, after the queue drains, because a queued command may still
+read it. It is limited to `dst->op == GGML_OP_MUL_MAT` and `src1->type == F32`,
+so the dense cache does not cover the per-expert `MUL_MAT_ID` loop; the host
+per-expert gate_up path has a separate F32-to-F16 activation cache per split
+(below).
+
+The NVFP4 expert downs ask for BF16 accumulation (`ggml_prec_set_acc`). The
+fused down accumulates in F32, which is more precise, and the NVFP4 -> half
+decode is exact, so the request is met. When the fused route declines, the
+library F16 route is the fallback; it also accumulates in F32 and its NVFP4 ->
+F16 conversion is exact.
+
+Both changes are correct (the 16-token prefix matches; PPL `4.5033` vs
+`4.5027`) and speed-neutral within the session noise.
+
+## SIMT grouped GEMM prototype (kept, env-gated)
+
+`ggml/src/ggml-sycl/fused-gemm.cpp` now has a non-XMX

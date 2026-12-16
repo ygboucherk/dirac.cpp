@@ -364,10 +364,12 @@ range on this 7.5 GiB host.
 Known gaps for the hybrid pass:
 
 - `-fa on` / `-fa auto` and quantized KV (`-ctk`/`-ctv q4_0`/`q8_0`) were
-  exercised at the wiring/throughput level, but there is no PPL or logits
-  comparison; `kv_unified` with quantized KV (the `ggml_flash_attn_ext_rows`
-  fallback), multi-turn decode -> prefill, and multi-sequence server/parallel
-  decode tests remain open.
+  exercised at the wiring/throughput level, and quantized-KV PPL on the
+  one-chunk `docs/development/ppl.txt` text is recorded below; logits
+  comparisons, `kv_unified` with quantized KV (the
+  `ggml_flash_attn_ext_rows` fallback), and multi-sequence server/parallel
+  decode tests remain open. llama-cli multi-turn decode -> prefill works,
+  including quantized KV.
 - No full `test-backend-ops` run after marking `SYCL0_shared` host-accessible;
   the prior `SOFT_MAX` pass was not rerun for this change.
 - The hybrid `-r 3` README table was rerun at `182b8b6ec` / `070a90b73`
@@ -493,7 +495,8 @@ Two bugs behind the `llama-cli --jinja` failure were found and fixed on top of
 
 ## Flash attention and quantized KV validation
 
-Wiring/throughput checks only; no PPL/logits comparison yet.
+Wiring/throughput checks plus one-chunk quantized-KV PPL below; no logits
+comparison yet.
 
 - F16 `-fa on` hybrid (`/tmp/opencode/fa_f16.log`): `flash_attn = enabled`,
   `kv_unified = false`; shared KV `16 + 80 MiB` at n_ctx 512 (`8 + 40 MiB` at
@@ -616,6 +619,26 @@ commands show the equivalent separate `-fa off`/`-fa on` invocations.
   `GGML_CPU_DISABLE_FUSION=1` and `GGML_CPU_INKLING2_FUSION=0` isolated the
   CPU Inkling2 fusions during diagnosis. llama-cli multi-turn conversations
   also work, including quantized KV (`-fa on -ctk q4_0 -ctv q4_0`).
+
+## Hybrid quantized KV perplexity (2026-12-16)
+
+One-chunk PPL on `docs/development/ppl.txt` (4000 bytes; sha256
+`8efc8b68eecaba3407a993eb6b77bbb6ea3991e83f54519c830d3081be56812d`),
+`-c 256 --chunks 1 -ngl 99 --stream-weights --hybrid-decode-cpu -t 10`,
+model `Inkling-2-Mini-UD-IQ1_S.gguf`:
+
+| KV / FA | PPL |
+|---|---:|
+| F16, `-fa off` | `3.4485 +/- 0.61709` |
+| F16, `-fa on` | `3.6593 +/- 0.71963` |
+| q4_0, `-fa on` | `3.7401 +/- 0.77308` |
+| q8_0, `-fa on` | `3.7664 +/- 0.77029` |
+
+These values are only comparable on this exact text and command; the q4_0 and
+q8_0 difference is inside the one-chunk uncertainty, and `-fa on` changes the
+attention path as well as `-fa off`. Logs:
+`/tmp/opencode/ppl_hybrid_f16_faon.*`, `ppl_hybrid_q4_0_faon.*`,
+`ppl_hybrid_q8_0_faon.*` (and the earlier `ppl_hybrid_faoff.*`).
 
 ## Routing-skew discovery
 
@@ -834,9 +857,9 @@ Cache root: `~/.cache/llama-bins/`.
   `row14`, `row15`, `row16`, `row9`, `downsmall`, `gateupsmall`,
   `tinywg128`, `wg128all`, `downbig`, `direct_pp1024_r1.log`: experiment
   screens.
-- `~/.cache/llama-bins/ppl.txt` (also `/tmp/opencode/ppl.txt`): 4 KB text
-  used for one-chunk PPL. `~/.cache/llama-bins/verify_prompt.txt` is the other
-  prompt helper. Both are copied into the cache.
+- `docs/development/ppl.txt`: 4 KB text used for one-chunk PPL (previously
+  kept at `~/.cache/llama-bins/ppl.txt` and `/tmp/opencode/ppl.txt`). The
+  older `~/.cache/llama-bins/verify_prompt.txt` is the other prompt helper.
 
 To run a snapshot binary, point `LD_LIBRARY_PATH` at the snapshot directory
 because the binary RUNPATH points at the active build directory:
@@ -857,7 +880,7 @@ cmake --build build-sycl -j2 --target llama-bench
 build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
   -p 512,1024 -n 0 -ngl 99 -r 3 -fa off
 build-sycl/bin/llama-perplexity -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
-  -f /tmp/opencode/ppl.txt -c 256 --chunks 1 -ngl 99 -t 10 -fa off
+  -f docs/development/ppl.txt -c 256 --chunks 1 -ngl 99 -t 10 -fa off
 build-sycl/bin/test-backend-ops test -o SOFT_MAX
 ```
 
@@ -881,7 +904,7 @@ build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
   -p 0 -n 128 -ngl 99 --stream-weights 1 --hybrid-decode-cpu 1 \
   -t 10 -r 1 -fa off
 build-sycl/bin/llama-perplexity -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
-  -f /tmp/opencode/ppl.txt -c 256 --chunks 1 -ngl 99 --stream-weights \
+  -f docs/development/ppl.txt -c 256 --chunks 1 -ngl 99 --stream-weights \
   --hybrid-decode-cpu -fa off -t 10
 build-sycl/bin/llama-completion --no-conversation \
   -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf -c 512 -ngl 99 \
@@ -975,9 +998,10 @@ Runtime precautions:
    - optionally re-run combined prefill/decode and `-n 32,128` benchmarks
      after `718c96ecf` to refresh the README `tg32`/`tg128` rows; the current
      rows were measured in separate invocations before the affinity fix;
-   - add a PPL/logits comparison for quantized KV (`q4_0`/`q8_0`), and test
-     `kv_unified` + quantized KV fallback (server default); llama-cli
-     multi-turn decode -> prefill works, including quantized KV;
+   - add logits comparisons and other-text PPL for quantized KV
+     (`q4_0`/`q8_0`), and test `kv_unified` + quantized KV fallback (server
+     default); llama-cli multi-turn decode -> prefill works, including
+     quantized KV;
    - recover CPU decode speed by shrinking or releasing the pinned ring during
      decode (`LLAMA_STREAM_CACHE_DEPTH=1`, smaller `LLAMA_STREAM_CACHE_MIB`, or
      a free/recreate path);

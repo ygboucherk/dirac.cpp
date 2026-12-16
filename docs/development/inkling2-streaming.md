@@ -175,6 +175,21 @@ mask-fused relbias branch and used the unguarded non-mask fusion, whose output
 aliased a dead input in the hybrid decode compute buffer. CPU prefill keeps the
 fusion when no overlap occurs and falls back to unfused ops when it does.
 
+One-chunk PPL on `docs/development/ppl.txt` (4000 bytes,
+`-c 256 --chunks 1 -ngl 99 --stream-weights --hybrid-decode-cpu -t 10`,
+model `Inkling-2-Mini-UD-IQ1_S.gguf`):
+
+| KV / FA | PPL |
+|---|---:|
+| F16, `-fa off` | `3.4485 +/- 0.61709` |
+| F16, `-fa on` | `3.6593 +/- 0.71963` |
+| q4_0, `-fa on` | `3.7401 +/- 0.77308` |
+| q8_0, `-fa on` | `3.7664 +/- 0.77029` |
+
+These values are only comparable on this exact text and command; the q4_0 and
+q8_0 difference is inside the one-chunk uncertainty, and `-fa on` changes the
+attention path as well as `-fa off`.
+
 The current `-r 3` hybrid tables (including `tg32` and `tg128`) are in the
 [README](../../README.md); they supersede the initial single-run numbers
 below. The initial hybrid pass at commit `569bcbee4` (`-fa off`, `-t 10`; the
@@ -212,9 +227,10 @@ Usage notes:
 - high CPU and low disk activity mean CPU decode, not the GPU ring fill;
 - hybrid `-fa off` decode was fixed and verified at `6caa0b1c9`; `-fa on`/
   `-fa auto` and quantized KV (`q4_0`/`q8_0`) have been run at the
-  wiring/throughput level, but PPL/logits comparisons for quantized KV are
-  still open; `kv_unified` with quantized KV (the `ggml_flash_attn_ext_rows`
-  fallback) is untested;
+  wiring/throughput level, and quantized-KV PPL was measured on
+  `docs/development/ppl.txt` (table above), but logits comparisons and other
+  texts remain open; `kv_unified` with quantized KV (the
+  `ggml_flash_attn_ext_rows` fallback) is untested;
 - llama-cli multi-turn decode -> prefill transitions work, including
   quantized KV (`q4_0`, `-fa on`);
 - multi-sequence decode uses the decode phase, but no server or parallel-client

@@ -1157,6 +1157,23 @@ conv (static and dynamic), mix, ctrl-tail, and mmid-scale matchers, plus the
 missing ctrl-tail layout checks. CPU prefill keeps the fusion when no overlap
 occurs and falls back to unfused ops when it does.
 
+## Hybrid quantized KV perplexity (2026-12-16)
+
+One-chunk PPL on `docs/development/ppl.txt`, `-c 256 --chunks 1 -ngl 99
+--stream-weights --hybrid-decode-cpu -t 10`, model
+`Inkling-2-Mini-UD-IQ1_S.gguf`:
+
+| KV / FA | PPL |
+|---|---:|
+| F16, `-fa off` | `3.4485 +/- 0.61709` |
+| F16, `-fa on` | `3.6593 +/- 0.71963` |
+| q4_0, `-fa on` | `3.7401 +/- 0.77308` |
+| q8_0, `-fa on` | `3.7664 +/- 0.77029` |
+
+These values are only comparable on this exact text and command; the q4_0 and
+q8_0 difference is inside the one-chunk uncertainty, and `-fa on` changes the
+attention path as well as `-fa off`.
+
 ## Remaining work
 
 | item | potential | effort |
@@ -1197,7 +1214,7 @@ occurs and falls back to unfused ops when it does.
 | RELBIAS head-shared table loads + masked softmax exp skip | done in `38229340d` | - |
 | Dense weight F16 cache trial | rejected: 54.52 vs 56.92 t/s, memory pressure; reverted | - |
 | Compact gate_up F16 | assessed: worse net traffic without F16 GEMM dst; not implemented | - |
-| Hybrid GPU prefill / CPU decode with shared KV/recurrent cache | committed as `569bcbee4`; fixes `3ab9625fa`; cleanups `f471b5924` / `182b8b6ec`; OpenMP main-thread affinity restore `718c96ecf` (combined `-p ... -n ...` and multi-size decode runs now complete); hybrid decode CPU default on in `9f225d657` (conflicting stream/op-offload flags need the explicit opt-out); README hybrid `-r 3` table refreshed as `070a90b73` (pp512 46.6 `-fa off` / 39.1 `-fa on`, tg32/tg128 in README); no PPL/logits comparison for FA/quantized KV, multi-turn, or server/parallel decode | - |
+| Hybrid GPU prefill / CPU decode with shared KV/recurrent cache | committed as `569bcbee4`; fixes `3ab9625fa`; cleanups `f471b5924` / `182b8b6ec`; OpenMP main-thread affinity restore `718c96ecf` (combined `-p ... -n ...` and multi-size decode runs now complete); hybrid decode CPU default on in `9f225d657` (conflicting stream/op-offload flags need the explicit opt-out); README hybrid `-r 3` table refreshed as `070a90b73` (pp512 46.6 `-fa off` / 39.1 `-fa on`, tg32/tg128 in README); CPU fusion overlap fix `6caa0b1c9`; one-chunk quantized-KV PPL on `docs/development/ppl.txt` and llama-cli multi-turn work; quantized-KV logits/other texts, `kv_unified` fallback, and server/parallel decode remain open | - |
 
 The audit leaves these scalar on purpose: the plain unary ops
 (sigmoid/log/clamp), `scale_f32`, and `k_sum_rows_f32`; `CTRL_NORM` is dead.
@@ -1300,6 +1317,7 @@ reachable without XMX or a better GEMM kernel.
   pay the full ring fill (`pp24` 0.35 t/s in the initial pass);
   hybrid `-fa off` decode was fixed and verified at `6caa0b1c9`; `-fa on`/
   `-fa auto` and quantized-KV wiring was checked later at the throughput
-  level, but PPL/logits comparisons for quantized KV, `kv_unified` fallback,
-  and server/parallel cases remain open; llama-cli multi-turn (including
+  level; quantized-KV PPL was measured on `docs/development/ppl.txt`, but
+  logits comparisons and other texts, `kv_unified` fallback, and
+  server/parallel cases remain open; llama-cli multi-turn (including
   quantized KV) works.
