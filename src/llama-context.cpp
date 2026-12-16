@@ -46,10 +46,6 @@ static llm_graph_phase ubatch_phase(const llama_ubatch & ubatch) {
     return phase_from_tokens(ubatch.n_tokens, ubatch.n_seqs_unq);
 }
 
-static const char * phase_name(llm_graph_phase phase) {
-    return phase == LLM_GRAPH_PHASE_PREFILL ? "prefill" : "decode";
-}
-
 static bool hybrid_decode_preconditions(const llama_model & model, const llama_hparams & hparams) {
     if (model.no_alloc() || hparams.vocab_only) {
         return false;
@@ -419,15 +415,6 @@ llama_context::llama_context(
         }
     }
 
-    for (auto & fops : fused_ops) {
-        fops.flash_attn = cparams.flash_attn;
-        fops.fused_dsv4_hc_pre = cparams.fused_dsv4_hc_pre;
-        fops.fused_dsv4_hc_comb = cparams.fused_dsv4_hc_comb;
-        fops.fused_dsv4_hc_post = cparams.fused_dsv4_hc_post;
-        fops.fused_top_k_mask = cparams.fused_top_k_mask;
-        fops.fused_kv_rows = cparams.fused_kv_rows;
-    }
-
     // initialized later
     cparams.pipeline_parallel = false;
     cparams.training = false;
@@ -768,15 +755,20 @@ llama_context::~llama_context() {
 
 void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs) {
     const char * func = __func__;
-    auto resolve = [&](const llm_fused_op_probe & probe, llm_graph_phase phase, bool & enabled) {
+    auto resolve = [&](const llm_fused_op_probe & probe, bool & enabled) {
         if (!enabled) {
             return;
         }
 
-        const uint32_t n_tokens_probe = phase == LLM_GRAPH_PHASE_PREFILL ?
-                std::max<uint32_t>(2, probe.n_tokens_per_seq*n_seqs) : n_seqs;
+        uint32_t n_tokens_probe = probe.n_tokens_per_seq*n_seqs;
+        llm_graph_phase probe_phase = probe.n_tokens_per_seq > 1 ? LLM_GRAPH_PHASE_PREFILL : LLM_GRAPH_PHASE_DECODE;
+        if (cparams.hybrid_decode_cpu) {
+            // probe the GPU prefill graph, where the stream ring is active
+            n_tokens_probe = std::max<uint32_t>(2, n_tokens_probe);
+            probe_phase = LLM_GRAPH_PHASE_PREFILL;
+        }
 
-        auto * gf = graph_reserve(n_tokens_probe, n_seqs, n_tokens_probe, mctx, phase, true, nullptr);
+        auto * gf = graph_reserve(n_tokens_probe, n_seqs, n_tokens_probe, mctx, probe_phase, true, nullptr);
         if (!gf) {
             throw std::runtime_error(std::string("failed to reserve graph for ") + probe.name + " check");
         }
@@ -792,25 +784,14 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
             ggml_backend_t backend_fused = ggml_backend_sched_get_tensor_backend(sched.get(), node.tensor);
             ggml_backend_dev_t device_fused = backend_fused ? ggml_backend_get_device(backend_fused) : nullptr;
 
-            if (phase_uses_cpu_backend(phase) &&
-                (backend_cpu == nullptr || !ggml_backend_supports_op(backend_cpu, node.tensor))) {
-                LLAMA_LOG_WARN("%s: %s (%s) not supported by %s\n", func, probe.name, phase_name(phase),
-                        backend_cpu ? ggml_backend_name(backend_cpu) : "no backend");
-                device_mismatch = true;
-                break;
-            }
-
             // TODO: make this descriptor-specific; model.dev_layer() preserves the current behavior,
             // but is still wrong for cases like --no-kv-offload.
             ggml_backend_dev_t device_layer = model.dev_layer(node.il);
-            if (phase_uses_cpu_backend(phase)) {
-                device_layer = backend_cpu ? ggml_backend_get_device(backend_cpu) : nullptr;
-            }
 
             if (device_fused != device_layer) {
-                LLAMA_LOG_WARN("%s: layer %d (%s) is assigned to device %s but %s "
+                LLAMA_LOG_WARN("%s: layer %d is assigned to device %s but %s "
                         "is assigned to device %s (usually due to missing support)\n",
-                        func, node.il, phase_name(phase),
+                        func, node.il,
                         device_layer ? ggml_backend_dev_name(device_layer) : "none",
                         probe.name,
                         device_fused ? ggml_backend_dev_name(device_fused) : "none");
@@ -821,52 +802,36 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
 
         if (device_mismatch) {
             enabled = false;
-            LLAMA_LOG_WARN("%s: %s (%s) not supported, set to disabled\n", func, probe.name, phase_name(phase));
+            LLAMA_LOG_WARN("%s: %s not supported, set to disabled\n", func, probe.name);
         } else {
             enabled = true;
-            LLAMA_LOG_INFO("%s: %s (%s) enabled\n", func, probe.name, phase_name(phase));
+            LLAMA_LOG_INFO("%s: %s enabled\n", func, probe.name);
         }
-    };
-
-    auto resolve_all = [&](const llm_fused_op_probe & probe, bool llama_fused_op_flags::* field, bool & base) {
-        if (cparams.hybrid_decode_cpu) {
-            resolve(probe, LLM_GRAPH_PHASE_PREFILL, fused_ops[LLM_GRAPH_PHASE_PREFILL].*field);
-            resolve(probe, LLM_GRAPH_PHASE_DECODE,  fused_ops[LLM_GRAPH_PHASE_DECODE].*field);
-        } else {
-            const llm_graph_phase phase = probe.n_tokens_per_seq > 1 ? LLM_GRAPH_PHASE_PREFILL : LLM_GRAPH_PHASE_DECODE;
-            bool & enabled = fused_ops[phase].*field;
-            resolve(probe, phase, enabled);
-            fused_ops[LLM_GRAPH_PHASE_PREFILL].*field = enabled;
-            fused_ops[LLM_GRAPH_PHASE_DECODE].*field  = enabled;
-        }
-        base = fused_ops[LLM_GRAPH_PHASE_PREFILL].*field;
     };
 
     if (cparams.auto_fa) {
-        resolve_all(llm_fused_op_flash_attn_probe, &llama_fused_op_flags::flash_attn, cparams.flash_attn);
+        resolve(llm_fused_op_flash_attn_probe, cparams.flash_attn);
         cparams.auto_fa = false;
     }
 
     // the fallback attends to the whole unified cache with a dense mask
     if (cparams.auto_fkvr) {
-        for (auto & fops : fused_ops) {
-            fops.fused_kv_rows = fops.flash_attn;
-        }
-        resolve_all(llm_fused_op_flash_attn_kv_rows_probe, &llama_fused_op_flags::fused_kv_rows, cparams.fused_kv_rows);
+        cparams.fused_kv_rows = cparams.flash_attn;
+        resolve(llm_fused_op_flash_attn_kv_rows_probe, cparams.fused_kv_rows);
         cparams.auto_fkvr = false;
     }
 
     if (cparams.auto_fhc) {
         LLAMA_LOG_INFO("%s: resolving fused DeepSeek V4 HC support:\n", func);
-        resolve_all(llm_fused_op_dsv4_hc_pre_probe,  &llama_fused_op_flags::fused_dsv4_hc_pre,  cparams.fused_dsv4_hc_pre);
-        resolve_all(llm_fused_op_dsv4_hc_comb_probe, &llama_fused_op_flags::fused_dsv4_hc_comb, cparams.fused_dsv4_hc_comb);
-        resolve_all(llm_fused_op_dsv4_hc_post_probe, &llama_fused_op_flags::fused_dsv4_hc_post, cparams.fused_dsv4_hc_post);
+        resolve(llm_fused_op_dsv4_hc_pre_probe,  cparams.fused_dsv4_hc_pre);
+        resolve(llm_fused_op_dsv4_hc_comb_probe, cparams.fused_dsv4_hc_comb);
+        resolve(llm_fused_op_dsv4_hc_post_probe, cparams.fused_dsv4_hc_post);
         cparams.auto_fhc = false;
     }
 
     if (cparams.auto_ftkm) {
         LLAMA_LOG_INFO("%s: resolving fused top-k mask support:\n", func);
-        resolve_all(llm_fused_op_top_k_mask_probe, &llama_fused_op_flags::fused_top_k_mask, cparams.fused_top_k_mask);
+        resolve(llm_fused_op_top_k_mask_probe, cparams.fused_top_k_mask);
         cparams.auto_ftkm = false;
     }
 }
@@ -3204,12 +3169,8 @@ ggml_cgraph * llama_context::graph_reserve(
     return gf;
 }
 
-bool llama_context::phase_uses_cpu_backend(llm_graph_phase phase) const {
-    return cparams.hybrid_decode_cpu && phase == LLM_GRAPH_PHASE_DECODE;
-}
-
-void llama_context::apply_phase_backend(ggml_cgraph * gf, llm_graph_phase phase) {
-    if (!phase_uses_cpu_backend(phase) || backend_cpu == nullptr || gf == nullptr) {
+void llama_context::apply_phase_backend(ggml_cgraph * gf, llm_graph_phase phase) const {
+    if (!cparams.hybrid_decode_cpu || phase != LLM_GRAPH_PHASE_DECODE || backend_cpu == nullptr || gf == nullptr) {
         return;
     }
     for (int i = 0; i < gf->n_leafs; ++i) {
@@ -3221,7 +3182,7 @@ void llama_context::apply_phase_backend(ggml_cgraph * gf, llm_graph_phase phase)
 }
 
 ggml_cgraph * llama_context::build_graph(
-        llm_graph_result * res, const llm_graph_params & gparams) {
+        llm_graph_result * res, const llm_graph_params & gparams) const {
     res->reset();
 
     ggml_cgraph * gf = model.build_graph(gparams);
@@ -3237,18 +3198,9 @@ llm_graph_params llama_context::graph_params(
             const llama_memory_context_i * mctx,
                           llm_graph_type   gtype,
                           llm_graph_phase  phase) const {
-    llama_cparams phase_cparams = cparams;
-    const llama_fused_op_flags & fops = fused_ops[phase];
-    phase_cparams.flash_attn = fops.flash_attn;
-    phase_cparams.fused_dsv4_hc_pre = fops.fused_dsv4_hc_pre;
-    phase_cparams.fused_dsv4_hc_comb = fops.fused_dsv4_hc_comb;
-    phase_cparams.fused_dsv4_hc_post = fops.fused_dsv4_hc_post;
-    phase_cparams.fused_top_k_mask = fops.fused_top_k_mask;
-    phase_cparams.fused_kv_rows = fops.fused_kv_rows;
-
     return {
         /*.model       =*/ &model,
-        /*.cparams     =*/ phase_cparams,
+        /*.cparams     =*/ cparams,
         /*.ubatch      =*/ ubatch,
         /*.gtype       =*/ gtype,
         /*.phase       =*/ phase,
@@ -4371,11 +4323,6 @@ void llama_context::opt_init(struct llama_model * model, struct llama_opt_params
     if (cparams.flash_attn) {
         LLAMA_LOG_INFO("%s: disabling flash attention, FLASH_ATTN_EXT has no backward pass\n", __func__);
         cparams.flash_attn = false;
-        cparams.fused_kv_rows = false;
-        for (auto & fops : fused_ops) {
-            fops.flash_attn = false;
-            fops.fused_kv_rows = false;
-        }
     }
 
     // gradients cannot flow through the KV cache, so the attention reads the K and V of the current ubatch directly

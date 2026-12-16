@@ -285,9 +285,8 @@ public:
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx,
         llm_graph_phase phase, bool split_only = false, size_t * sizes = nullptr);
 
-    // backend policy for the graph phase
-    bool phase_uses_cpu_backend(llm_graph_phase phase) const;
-    void apply_phase_backend(ggml_cgraph * gf, llm_graph_phase phase);
+    // apply the backend policy for the graph phase
+    void apply_phase_backend(ggml_cgraph * gf, llm_graph_phase phase) const;
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
@@ -303,7 +302,7 @@ private:
 
     ggml_cgraph * build_graph(
             llm_graph_result * res,
-                  const llm_graph_params & gparams);
+                  const llm_graph_params & gparams) const;
 
     ggml_status graph_compute_impl(ggml_cgraph * gf, llama_stream_use * stream_use, bool use_batch_threads);
 
@@ -357,9 +356,6 @@ private:
     const llama_model & model;
 
     llama_cparams cparams;
-
-    // fused ops can differ between the prefill and decode graphs
-    std::array<llama_fused_op_flags, 2> fused_ops;
 
     llama_adapter_cvec_ptr  cvec;
     llama_adapter_loras_ptr loras;
