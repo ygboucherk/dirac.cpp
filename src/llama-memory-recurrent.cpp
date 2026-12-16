@@ -27,7 +27,7 @@ llama_memory_recurrent::llama_memory_recurrent(
                  uint32_t   n_seq_max,
                  uint32_t   n_rs_seq,
     const layer_filter_cb & filter,
-    const llama_memory_opts & opts) : hparams(model.hparams), n_seq_max(n_seq_max), ctxs_bufs(no_alloc) {
+                     llama_memory_opts opts) : hparams(model.hparams), n_seq_max(n_seq_max), ctxs_bufs(no_alloc) {
     const int32_t n_layer = hparams.n_layer();
 
     head = 0;

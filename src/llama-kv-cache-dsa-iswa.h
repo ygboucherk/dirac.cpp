@@ -26,8 +26,7 @@ public:
                      uint32_t   n_ubatch,
         const layer_filter_cb & filter_mla,
         const layer_filter_cb & filter_lid,
-        const  layer_reuse_cb & reuse,
-        const llama_memory_opts & opts = {});
+        const  layer_reuse_cb & reuse);
 
     ~llama_kv_cache_dsa_iswa() = default;
 

@@ -859,7 +859,7 @@ struct llm_graph_params {
 
     llm_graph_type gtype;
 
-    llm_graph_phase phase;
+    llm_graph_phase phase = LLM_GRAPH_PHASE_PREFILL;
 
     ggml_backend_sched_t sched;
     ggml_backend_t backend_cpu;
@@ -1200,9 +1200,6 @@ struct llm_graph_context {
               ggml_backend_t & backend,
               int32_t & use) const;
 
-    // release a stream use when an op falls back to the host weight
-    void build_stream_cancel(int32_t use) const;
-
     // send a streamed weight and its result to the bank backend, and add the use ticket
     void build_stream_commit(
               ggml_tensor * w_mm,
@@ -1218,7 +1215,6 @@ struct llm_graph_context {
         ggml_tensor *  w_s     = build_stream_weight(w, backend, use);
         ggml_tensor *  res     = build(w_s);
         if (backend != nullptr && !ggml_backend_supports_op(backend, res)) {
-            build_stream_cancel(use);
             res     = build(w);
             backend = nullptr;
         }

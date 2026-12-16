@@ -26,7 +26,7 @@ public:
                      uint32_t   n_seq_max,
                      uint32_t   n_rs_seq,
         const layer_filter_cb & filter,
-        const llama_memory_opts & opts = {});
+                     llama_memory_opts opts = {});
 
     ~llama_memory_recurrent() = default;
 

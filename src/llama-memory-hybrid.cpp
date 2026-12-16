@@ -51,7 +51,7 @@ llama_memory_hybrid::llama_memory_hybrid(
             : filter_attn,
         nullptr,
         nullptr,
-        opts
+        llama_kv_cache_opts_with_shared(opts.shared)
     )),
     mem_recr(new llama_memory_recurrent(
         model,
