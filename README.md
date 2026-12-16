@@ -4,10 +4,10 @@
 
 Full model (`Inkling-2-Mini-UD-IQ1_S.gguf`, 7.22 GiB, 26.07 B), one
 whole-layer ring (dense + experts), depth 2 (3 slots, 1221.70 MiB
-`SYCL0_shared`), measured at code `182b8b6ec` (the binary build stamp reports
-`182b8b6ec (12808)`), hybrid enabled (`--stream-weights 1 --hybrid-decode-cpu 1`),
-with the per-head flash-attention patch and the 8-row llama-bench output cap,
-direct fill:
+`SYCL0_shared`), measured at code `182b8b6ec` (the measurement binary reported
+build stamp `182b8b6ec (12808)`), hybrid enabled
+(`--stream-weights 1 --hybrid-decode-cpu 1`), with the per-head
+flash-attention patch and the 8-row llama-bench output cap, direct fill:
 
 ```sh
 source /opt/intel/oneapi/setvars.sh
@@ -127,16 +127,19 @@ This is the recommended setup for this host: `--stream-weights` is enabled and
 op offload is disabled by default. `--hybrid-decode-cpu` is an opt-in phase
 split: prefill uses the GPU ring, and token decode runs on the CPU with the
 same KV and recurrent caches in `SYCL0_shared`. The tables above are measured
-with hybrid enabled. It requires `--stream-weights` and `--no-op-offload`;
+with hybrid enabled. Its defaults satisfy the requirement for streamed host
+weights (`--stream-weights`) and disabled op offload (`--no-op-offload`);
 conflicting `--no-stream-weights` or `--op-offload` flags are rejected (also
-by `llama-bench`). The initial hybrid pass at `569bcbee4` measured pp512
+by `llama-bench`, e.g. `--stream-weights 0` or `-opo 1`). The initial hybrid
+pass at `569bcbee4` measured pp512
 `46.23` t/s (`-r 1 -fa off`), tg128 `3.68` t/s (`-r 1 -fa off`), and
 one-chunk PPL `3.4515 +/- 0.61841`; the completion check answered
 `The capital of France is Paris.`. The `3ab9625fa` fix keeps shared ring slots
 in raw layout, so short prefills and the server probe no longer corrupt them.
 For `llama-bench`, pass `--stream-weights 0` to load the weights normally and
-`-opo 1` to enable op offload. The SYCL logits are not bit-reproducible; use
-`--temp 0` or the CPU path for strict reproducibility.
+`-opo 1` to enable op offload. The SYCL logits are not bit-reproducible;
+`--temp 0` is stable only while the top token has a margin, so use the CPU
+path for strict reproducibility.
 
 ### SIMT fused expert GEMM
 
@@ -278,10 +281,11 @@ build-sycl/bin/llama-completion --no-conversation \
   --prompt "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the capital of France?<|end_message|><|message_model|><|content_text|>"
 ```
 `llama-completion` prints the prompt first; the answer appears only after the
-prompt-eval phase. On this host a 24-token prompt took about `64.5 s` to prefill
-and about `14 s` to generate 23 tokens, so it can look hung. During CPU decode
-the CPU is saturated and disk use is low; during GPU ring prefill the disk is
-busy. Use an explicit `-n`; without it generation is unbounded.
+prompt-eval phase. In the initial hybrid pass on this host, a 24-token prompt
+took about `64.5 s` to prefill and about `14 s` to generate 23 tokens, so it can
+look hung. During CPU decode the CPU is saturated and disk use is low; during
+GPU ring prefill the disk is busy. Use an explicit `-n`; without it generation
+is unbounded.
 
 Run the SYCL hybrid benchmark (matches the tables above):
 
@@ -343,7 +347,7 @@ Notes:
 - For Inkling 2, the chat parser adds the `<|message_model|>` assistant header when the GGUF template omits `add_generation_prompt`; `llama-cli --jinja` works with it.
 - The default thread count is the number of physical cores, not the logical CPU count: 10 on this 2 P + 8 E CPU, not 12. An SMT sibling adds little to these quantized GEMM kernels (both threads share the same vector units) and slows its sibling down. Measured pp512 with the IQ1_S model: `-t 10` about 27 t/s, `-t 12` about 22 t/s. Pass `-t 12` to override.
 - The default ubatch size is 1024. A larger ubatch gives each MoE expert more activation rows, which amortizes the weight unpack over more tokens: pp1024 measured about 27 t/s at `-ub 1024` vs about 22 t/s at `-ub 512`. Pass `-ub 512` to override.
-- `-DGGML_OPENMP=OFF` switches from the OpenMP runtime to the internal threadpool, which enables `--poll`, `--prio` and per-thread affinity.
+- `-DGGML_OPENMP=OFF` switches from the OpenMP runtime to the internal threadpool (`--poll` applies only there). Explicit CPU-mask affinity is applied per thread by both builds; the automatic one-thread-per-physical-core placement for an unset mask is OpenMP-only.
 - The IQ1_S model is 7.22 GiB. On a 7.5 GiB machine, mmap page reclaim dominates the run-to-run spread, so use `-r 3` or more when comparing configurations.
 
 > [!NOTE]

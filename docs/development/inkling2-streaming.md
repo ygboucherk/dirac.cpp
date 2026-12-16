@@ -87,9 +87,10 @@ stay in the mmap and can be evicted.
 
 ## How the ring works
 
-The stream cache is one whole-layer ring per device. A slot holds one layer's
-host-resident weights used by GPU ops: the dense tensors (attention, norms,
-short convolutions, clip scales) and the expert tensors (`gate_up`, `down`).
+The stream cache is one whole-layer ring for the first GPU device; layers on
+other devices are left alone. A slot holds one layer's host-resident weights
+used by GPU ops: the dense tensors (attention, norms, short convolutions, clip
+scales) and the expert tensors (`gate_up`, `down`).
 
 For each layer the cache:
 
@@ -132,9 +133,11 @@ graph to the CPU backend, overriding the generic `graph_get_cb` placement.
 The context synchronizes at the prefill/decode transition and joins stream
 prefetch before switching.
 
-The option requires streamed host weights and disabled op offload:
-`--no-stream-weights` or `--op-offload` conflicts are rejected at parse time
-by the common tools and by `llama-bench` (`--hybrid-decode-cpu <0|1>`). The
+The option requires streamed host weights and disabled op offload, which are
+the defaults in both common tools and `llama-bench`. Passing
+`--no-stream-weights` or `--op-offload` (common tools), or `--stream-weights 0`
+or `-opo 1` (`llama-bench`, where hybrid is `--hybrid-decode-cpu <0|1>`), is
+rejected at parse time. The
 context also checks for a backend with a CPU-writable device buffer and host
 weights; otherwise it logs a warning and disables it. It enables KV offload
 if it was disabled. The initial fit
@@ -233,7 +236,7 @@ GGML_SYCL_FG_HALF_DECODE=1   half2 A decode in the fused tile (off by default, a
 GGML_SYCL_GATEUP_KSLICE=0    disable the default K-sliced gate_up dequant for F32/F16-src1 MMID (unset/1 enables)
 GGML_SYCL_GATEUP_KSLICE_MIN_N=<n>  only K-slice gate_up experts wider than n rows (default 256)
 GGML_SYCL_GATEUP_KSLICE_CHECK=1  compare the K-sliced gate_up with the full path
--fa on                       force flash attention (row-list path needs F16 K/V)
+-fa on                       force flash attention (row-list path: kv_unified + F16 K/V)
 ```
 
 `LLAMA_STREAM_FILL_THREADS` splits one layer fill across threads, default 2.
@@ -518,8 +521,8 @@ this file for the design details.
 
 For prefill on this host, the whole-layer ring is the fastest configuration.
 For interactive chat, the CPU path is faster: the ring is prefill-only, the
-mixed GPU/CPU context decodes slowly, and hybrid CPU decode still pins the
-ring. `--hybrid-decode-cpu` uses the GPU ring for prefill and the CPU for
+non-hybrid streamed context decodes slowly, and hybrid CPU decode still pins
+the ring. `--hybrid-decode-cpu` uses the GPU ring for prefill and the CPU for
 decode with one shared KV/recurrent cache; see the hybrid section above and
 the README for the current measurements.
 
@@ -572,8 +575,8 @@ build-sycl/bin/llama-completion --no-conversation \
 ```
 
 This runs the GPU ring and the CPU decode path; a short prompt still pays the
-full ring fill and can look hung for about a minute before printing. For a
-fast interactive run without the ring, use the CPU path:
+ring fill and can look hung for about a minute before printing (initial-pass
+timing). For a fast interactive run without the ring, use the CPU path:
 `-ngl 0 --no-stream-weights -t 10`.
 
 Vulkan op offload test:

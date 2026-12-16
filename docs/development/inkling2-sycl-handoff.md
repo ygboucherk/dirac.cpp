@@ -6,11 +6,14 @@ through `38229340d`: `eede54100` and its follow-up benchmark/docs refresh
 and the S/M follow-up pass `38229340d`. It also records the hybrid
 GPU-prefill / CPU-decode pass committed as `569bcbee4`, its docs audit
 `6f370dccc`, the SYCL short-prefill / Inkling header fix `3ab9625fa`, the
-phase/cache cleanups `f471b5924` and `182b8b6ec`, and the README hybrid
-benchmark refresh `070a90b73` on branch `hybrid-prefill-decode`. The kept and reverted changes,
-measurements, logs, snapshots, build commands, and next steps are below. The
-session history is in `docs/development/inkling2-sycl-session.md`; the kernel
-notes are in `docs/development/inkling2-sycl.md`; the streaming notes are in
+phase/cache/stream cleanups `f471b5924` and `182b8b6ec`, the README hybrid
+benchmark refresh `070a90b73`, the docs reconciliation `cca40d516`, and the
+OpenMP main-thread affinity fix `718c96ecf` on branch `hybrid-prefill-decode`.
+The kept and reverted changes, current cleanup details, FA/quantized-KV
+validation, affinity-fix validation, measurements, logs, snapshots, build
+commands, and next steps are below. The session history is in
+`docs/development/inkling2-sycl-session.md`; the kernel notes are in
+`docs/development/inkling2-sycl.md`; the streaming notes are in
 `docs/development/inkling2-streaming.md`; README carries the hybrid
 `182b8b6ec` `-r 3` results (including `tg32`/`tg128`), while the kernel notes
 and session history retain the eede54100/38229340d measurements; the tool
@@ -23,38 +26,47 @@ READMEs list the current CLI/bench options. Nothing has been pushed.
    `Working-tree optimization pass (2026-12-15, committed as eede54100)`,
    `Tiny-expert grouped launch (2026-12-15, committed as eede54100)`,
    `S/M follow-up pass (committed as 38229340d)`, and
-   `Hybrid GPU prefill / CPU decode pass (committed as 569bcbee4)`, and
-   `Follow-up fixes (committed as 3ab9625fa)`.
-3. Check `git status --short` and `git diff --check`. The latest code commit is
-   `182b8b6ec` (phase backend policy and stream ring split), with cleanup
-   commit `f471b5924` and README/docs refresh `070a90b73` (docs commits may
-   sit on top); the tree is clean unless later edits are uncommitted. The
-   earlier commits include `3ab9625fa` (SYCL short-prefill / Inkling header
-   fix), `6f370dccc` (hybrid docs audit), `569bcbee4` (hybrid pass),
-   `eede54100` (code and checkpoint docs), `43cb3300c` (README and active
-   docs refresh), `3482f8f54` and `ad01329df` (docs audits; the latter adds
-   the measured Build (SYCL) README section), `6c69fc8ab` (SYCL prompt
-   example), `38229340d` (S/M follow-up), and `f58161f53` (docs audit for
+   `Hybrid GPU prefill / CPU decode pass (committed as 569bcbee4)`,
+   `Follow-up fixes (committed as 3ab9625fa)`,
+   `Phase, cache, and stream cleanup (2026-12-16; f471b5924, 182b8b6ec)`,
+   `Flash attention and quantized KV validation`,
+   `Hybrid benchmark refresh (070a90b73)`, and
+   `CPU affinity fix (2026-12-16; 718c96ecf)`. Also read the updated
+   `## Next steps after restart` below.
+3. Check `git status --short` and `git diff --check`. Current HEAD is
+   `718c96ecf` (`ggml-cpu : restore main thread affinity after OpenMP
+   compute`); latest code commit is `718c96ecf`, with prior code commit
+   `182b8b6ec` (phase backend policy and stream ring split), cleanup commit
+   `f471b5924`, README refresh `070a90b73`, and docs reconciliation
+   `cca40d516`. Check `git status` for later edits; the docs audit edits may
+   be uncommitted. Earlier commits include `3ab9625fa` (SYCL short-prefill / Inkling header fix),
+   `6f370dccc` (hybrid docs audit), `569bcbee4` (hybrid pass), `eede54100`
+   (code and checkpoint docs), `43cb3300c` (README and active docs refresh),
+   `3482f8f54` and `ad01329df` (docs audits; the latter adds the measured
+   Build (SYCL) README section), `6c69fc8ab` (SYCL prompt example),
+   `38229340d` (S/M follow-up), and `f58161f53` (docs audit for
    `38229340d`). The original pass base was `b3ed093d9`.
 4. Source the oneAPI environment before running or rebuilding:
    `source /opt/intel/oneapi/setvars.sh`.
 5. Rebuild if needed with
    `cmake --build build-sycl --target llama-cli llama-bench llama-completion llama-server`
    (keep one model process at a time).
-6. The `569bcbee4` validation `build-sycl` has (the build was rebuilt later
-   through `182b8b6ec` with the parser, shared-ring, and cleanup fixes):
+6. The current `build-sycl` (rebuilt at `718c96ecf`, build stamp
+   `718c96ecf (12811)`) has:
    - `libggml-sycl.so.1.0.0`:
-     `afc4ab74ea6b6359fa70d5d62cc845d2f2dc504d36d50b2d7089dc439a2a002f`
+     `bd7341fd4cad3cc2e67b58dab4429b7cba5e30f538db8b7df567b7940a2debf6`
+   - `libggml-cpu.so`:
+     `0dc2369071e6643cb1b14d2557700e353f92f2a00265d14253f157cfddb3004f`
    - `llama-bench`:
      `dda9c676a39a3aed9d2725b24aae01ebde6eecce718f4ab23531d92047b19a8c`
      (`libllama-bench-impl.so`:
-     `2dcaf59a8edf538a98bf5a280e94976e18cc51375807c8aef847895d9975470b`)
+     `f24ce60e7facaf2e741a57e9f377d44c56442e4f777fde76e5146f623ce54e75`)
    - `libllama.so.1.0.0`:
-     `0edb006b487db31c766316a4f51c6eb979bb1892a2806f8c59b32257602d39a4`
+     `324510b1ca2bc5b6d34a6fa8dffc7791e2e94448670c5c8a67c3a17bd3bb8ad4`
    - `llama-completion`:
      `4b2f9bc3f2f6d83ded348b7237bd10e5f59ee66ef95c3c4468346d2b50118d7b`
      (`libllama-completion-impl.so`:
-     `e0135db17b260a2fdc53dc0750e0b41a8cf273095b3aa4fde2c2c33518f8124f`)
+     `ab9671ad85698af05c92d4976b53eb43a31d9fc36865b5150e10830510ac47ca`)
    The pre-hybrid `38229340d` hashes were `libggml-sycl.so.1.0.0`
    `f5d5c41473e8a4985869acc05639cd6df9833c74ea035c432bad790c32937909` and
    `libllama.so.1.0.0`
@@ -78,12 +90,15 @@ READMEs list the current CLI/bench options. Nothing has been pushed.
 
 - Repo: `/home/yanis/git-repos/llama.cpp`, branch `hybrid-prefill-decode`.
 - Original base before the first pass: `b3ed093d9` (`docs : fix Inkling SYCL audit wording`).
-- Latest code commit: `182b8b6ec` (`llama : split stream ring state and phase backend policy`).
-  Follow-up docs commit `070a90b73` refreshed the README benchmarks; check
-  `git log` for the latest docs update.
-- Recent code/docs commits: `070a90b73` README hybrid benchmark refresh,
-  `182b8b6ec` stream ring / phase backend cleanup, `f471b5924` hybrid phase
-  and cache cleanup, `3ab9625fa` SYCL short-prefill and Inkling header fix,
+- Latest code commit: `718c96ecf` (`ggml-cpu : restore main thread affinity
+  after OpenMP compute`), following `182b8b6ec` (`llama : split stream ring
+  state and phase backend policy`). README refresh is `070a90b73`; docs
+  reconciliation is `cca40d516`.
+- Recent code/docs commits: `718c96ecf` OpenMP main-thread affinity restore,
+  `cca40d516` docs reconciliation,
+  `070a90b73` README hybrid benchmark refresh, `182b8b6ec` stream ring /
+  phase backend cleanup, `f471b5924` hybrid phase and cache cleanup,
+  `3ab9625fa` SYCL short-prefill and Inkling header fix,
   `6f370dccc` hybrid docs audit, `569bcbee4` hybrid GPU
   prefill / CPU decode pass, `f58161f53` docs audit for `38229340d`,
   `38229340d` S/M follow-up pass, `6c69fc8ab` docs update
@@ -149,10 +164,11 @@ READMEs list the current CLI/bench options. Nothing has been pushed.
   top-8.
 - Ring: 3 slots, depth 2, 1221.70 MiB `SYCL0_shared`, direct fill.
 - Benchmark binary build stamp: the current `build-sycl` reports
-  `182b8b6ec (12808)` (built after the cleanup commits; `070a90b73` only
-  changes docs). Earlier validation builds reported `f58161f53 (12800)` for
-  `569bcbee4`, `6c69fc8ab (12798)` for `38229340d`, `eede54100 (12794)` for
-  the `eede54100` relinked build, and `b3ed093d9 (12793)` for the `tinygroup`
+  `718c96ecf (12811)` after the OpenMP affinity-fix rebuild. The README
+  tables were measured at `182b8b6ec` (build stamp `182b8b6ec (12808)`).
+  Earlier validation builds reported `f58161f53 (12800)` for `569bcbee4`,
+  `6c69fc8ab (12798)` for `38229340d`, `eede54100 (12794)` for the
+  `eede54100` relinked build, and `b3ed093d9 (12793)` for the `tinygroup`
   snapshot.
 
 ## Kept changes in `eede54100`
@@ -363,6 +379,164 @@ Two bugs behind the `llama-cli --jinja` failure were found and fixed on top of
   `docs/development/inkling2-sycl-session.md`, and this handoff. Docs commit
   `5c067cbf7` refreshed those notes for the fix.
 
+## Phase, cache, and stream cleanup (2026-12-16; `f471b5924`, `182b8b6ec`)
+
+### Phase handling and CLI validation
+
+- `f471b5924` fixed phase classification per ubatch: `ubatch_phase()` returns
+  `LLM_GRAPH_PHASE_PREFILL` when `n_tokens > n_seqs_unq`, else decode. It
+  replaced the batch-wide `n_tokens_all > 1` in `decode()` and removed the
+  `bool prefill` argument from `process_ubatch()`. `encode()` and
+  `opt_epoch_iter()` use the same helper.
+- `llm_graph_phase` enum in `src/llama-graph.h`; `llm_graph_params.phase` and
+  `llm_graph_context.phase`; `graph_reserve()` takes
+  `std::optional<llm_graph_phase>` and infers from the reserve ubatch when
+  empty; `phase_last` is `std::optional<llm_graph_phase>`.
+- `llama_context::build_graph()` resets the graph result, builds via
+  `graph_params()` and applies the phase backend policy; `182b8b6ec` named it
+  `apply_phase_backend()` (was `graph_force_cpu()`). `graph_get_cb()` no
+  longer has a hybrid phase branch; its generic `norm`/`l_last` placement is
+  overridden on decode by the phase policy. `graph_compute()`'s threadpool
+  flag was renamed `use_batch_threads` and is independent of graph phase.
+- `resolve_fused_ops()` still special-cases hybrid: probe graph uses prefill
+  phase and at least 2 tokens so the stream ring is active.
+- CLI validation: removed the auto-mutation of `stream_weights` and
+  `no_op_offload` from option callbacks. `common_params_hybrid_decode_valid()`
+  in `common/common.h/.cpp` is shared by `common/arg.cpp` and `llama-bench`.
+  Hybrid requires streamed host weights and disabled op offload, which are
+  the defaults (`common`: `--stream-weights` and `--no-op-offload`;
+  `llama-bench`: `--stream-weights 1` and `--no-op-offload 1`); conflicts
+  fail at parse time:
+  - common tools: `error: --hybrid-decode-cpu requires --stream-weights and --no-op-offload`
+  - `llama-bench`: `error: --hybrid-decode-cpu requires --stream-weights 1 and --no-op-offload 1`
+- Context capability validation still disables hybrid with a warning if host
+  weights / CPU-writable device buffer are unavailable, and enables
+  `offload_kqv` when valid.
+- `tests/test-arg-parser.cpp` covers valid hybrid defaults, conflicting
+  `--no-stream-weights`/`--op-offload` in both orders, and
+  `--stream-weights` + `--op-offload` order independence.
+
+### Shared cache and backend API
+
+- `f471b5924`: added `llama_memory_opts`, `llama_memory_params::opts`,
+  `llama_kv_cache_opts`, and `llama_memory_buft()`; replaced trailing `shared`
+  bools on kv-cache/recurrent/hybrid/iswa constructors; `llama-model.cpp`
+  passes `params.opts`.
+- Generic backend API: `ggml_backend_dev_shared_buffer_type()` and the
+  proc-address contract `"ggml_backend_dev_shared_buffer_type"` in
+  `ggml-backend.h/.cpp`; SYCL advertises both that name and legacy
+  `"ggml_backend_sycl_shared_buffer_type"`. Removed
+  `llama_backend_dev_shared_buft()` from `src/llama-impl.*`; stream cache
+  and memory allocation use the generic API.
+- `SYCL0_shared` is `is_host = true`;
+  `ggml_backend_sycl_buffer_init_tensor` skips persistent reorder extras for
+  all `ctx->is_shared` buffers (ring slots and shared KV/recurrent state),
+  fixing the short-prefill/server-probe corruption (`3ab9625fa`).
+
+### Stream cache split (`182b8b6ec`)
+
+- `src/llama-stream.cpp` now separates:
+  - `stream_io`: direct I/O and bounce buffers;
+  - `stream_tickets`: ticket pool `8 * (n_layer + 1)`, allocation and lookup;
+  - `stream_ring`: backend selection, bank/views, slots, `pf_threads`,
+    `slot_layer`, fill, prefetch window, and use preparation;
+  - `llama_stream_cache::impl`: owns `stream_tickets tickets; stream_ring ring;`
+    and keeps graph-use/ticket/scheduler-callback/memory-breakdown logic.
+- Removed the dead `copy_tensor()` duplicate. `impl` destruction destroys
+  `ring` before `tickets` so prefetch threads join first.
+- `begin_use()`, `commit_use()`, and `copy()` remain in `impl`; `copy()` calls
+  `ring.prepare_use()` and `ring.start_window()`.
+- Validation after the split: built `llama-cli`, `llama-bench`,
+  `llama-completion`, `llama-server`, `test-arg-parser`, `test-chat`;
+  `test-arg-parser` and `test-chat` passed; hybrid bench runs completed.
+
+## Flash attention and quantized KV validation
+
+Wiring/throughput checks only; no PPL/logits comparison yet.
+
+- F16 `-fa on` hybrid (`/tmp/opencode/fa_f16.log`): `flash_attn = enabled`,
+  `kv_unified = false`; shared KV `16 + 80 MiB` at n_ctx 512 (`8 + 40 MiB` at
+  n_ctx 256), RS `3.66 MiB`; `sched_reserve: graph ... splits = 50 / 1`
+  (prefill multi-backend, decode one CPU split); prefill and decode complete.
+- `-fa on` with quantized K/V (`/tmp/opencode/fa_quant2.log`, `-pg 128,1
+  --no-warmup` for `q8_0/q8_0`, `q8_0/q4_0`, `q4_0/q8_0`, `q4_0/q4_0`):
+  all `flash_attn = enabled`, `kv_unified = false`; shared KV sizes at
+  n_ctx 256: `4.25 + 21.25 MiB` (`q8_0/q8_0`), `3.25 + 16.25 MiB` (mixed),
+  `2.25 + 11.25 MiB` (`q4_0/q4_0`); RS `3.66 MiB`; splits `50 / 1`; no
+  unsupported/mismatch warnings; quantized KV adds attention-rotation nodes
+  (`10980` vs `10404`).
+- `-fa auto -ctk q8_0 -ctv q8_0` (`/tmp/opencode/fa_auto_q8.log`): auto
+  resolved `flash_attn = enabled`, shared KV `25.5 MiB`, splits `50 / 1`.
+- User tested `llama-cli` with FA, FA + `q8_0`, and FA + `q4_0`; all worked.
+- Static limitation: `fused_kv_rows` is only enabled when `kv_unified` is set
+  and the probe succeeds. Default CLI/bench (`kv_unified = false`) use dense
+  `ggml_flash_attn_ext`. On SYCL the row-list path
+  (`ggml_flash_attn_ext_rows`) requires F16 K/V
+  (`ggml/src/ggml-sycl/fattn.cpp:472-480`), so quantized KV with unified cache
+  must fall back to dense-mask attention; that fallback is untested. The
+  server enables `kv_unified = true` when `n_parallel` is auto
+  (`tools/server/server.cpp:130-133`), so server quantized-KV FA exercises
+  that path.
+
+## Hybrid benchmark refresh (`070a90b73`)
+
+README top tables measured at code `182b8b6ec` (`-r 3`, build stamp
+`182b8b6ec (12808)`), hybrid enabled (`--stream-weights 1
+--hybrid-decode-cpu 1`). Prefill rows were run as separate `-p ... -n 0`
+invocations (and `pp2048 -ub 2048` separately); `tg32`/`tg128` were run as
+separate `-p 0 -n ...` invocations, with `tg128 -fa on` rerun on its own.
+Combined `-p`/`-n` and multi-size decode runs were affected by the OpenMP
+main-thread affinity leak fixed later in `718c96ecf`; the separate-invocation
+values here are from before that fix and still match the single-test
+placement. The prefill invocations used `-fa off,on` together; the README
+commands show the equivalent separate `-fa off`/`-fa on` invocations.
+
+- FA off: pp128/256/512/1024/2048 `21.8`/`35.3`/`46.6`/`57.7`/`55.6`,
+  pp2048 `-ub 2048` `59.1`, tg32/tg128 `3.9`/`4.9` t/s.
+- FA on: pp128/256/512/1024/2048 `19.7`/`30.1`/`39.1`/`46.9`/`41.6`,
+  pp2048 `-ub 2048` `45.9`, tg32/tg128 `3.8`/`4.3` t/s.
+- FA on/off deltas: `-9%`, `-15%`, `-16%`, `-19%`, `-25%`, `-22%`.
+- Memory columns in README: e.g. pp512 `1568` non-reclaimable / `8961` total;
+  pp2048 `-ub 2048` `3586`/`10979` (FA off) and `3052`/`10445` (FA on);
+  tg32 `1304`/`8697` (FA off) and `1303`/`8696` (FA on); tg128
+  `1333`/`8726` (FA off) and `1328`/`8721` (FA on) MiB.
+- Logs: `/tmp/opencode/bench_pp_hybrid.*`, `bench_ub_hybrid.*`,
+  `bench_tg_hybrid.out` (`tg32 -fa off 3.85 +/- 1.43`),
+  `bench_tg128_hybrid.out` (`tg128 -fa off 4.94 +/- 0.66`),
+  `bench_tg32_fa_on.*` (`3.78 +/- 0.77`), `bench_tg32_fa_off.*`
+  (`3.59 +/- 0.67`; README keeps the 3.85 file value),
+  `bench_tg128_fa_on.*` (`4.26 +/- 0.28`). Earlier combined/incomplete
+  `/tmp/opencode/bench_hybrid_*` logs were killed and are not valid.
+- The earlier deferred OpenMP CPU0 observation (`Cpus_allowed_list: 0` on
+  `llama-bench` and its workers while the parent shell allowed CPUs 0-11) was
+  the main-thread affinity leak fixed in `718c96ecf`; see the next section.
+
+## CPU affinity fix (2026-12-16; `718c96ecf`)
+
+- Symptom: `llama-bench` with `-p ... -n ...` in one invocation, or
+  `-n 32,128`, ran the first test normally and then stalled on one core at
+  100% for the second test (effectively stuck for larger decode sizes).
+- Root cause: the OpenMP CPU path applied each worker's affinity inside the
+  parallel region, including worker 0 on the calling main thread.
+  `clear_numa_thread_affinity()` is a no-op unless `ggml_is_numa()` is true,
+  so the main thread stayed pinned to CPU 0. The next
+  `ggml_threadpool_new_impl()` built its default mask from
+  `sched_getaffinity(0)`, saw only CPU 0, and pinned every OpenMP worker to
+  CPU 0.
+- Fix (`ggml/src/ggml-cpu/ggml-cpu.c`): save the main thread affinity before
+  the OpenMP parallel region and restore it after
+  `clear_numa_thread_affinity()` on gnu/Linux, so the placement does not leak
+  into later threadpool creation.
+- Validation (`-fa off`, hybrid enabled, rebuilt binary build stamp
+  `718c96ecf (12811)`):
+  - `-n 8,16 --no-warmup`: `tg8` `1.28` and `tg16` `2.75` t/s (before fix:
+    `tg8` `1.32`, `tg16` `0.31` with all workers on CPU 0); monitored
+    main/worker affinity stayed `0-11` across both tests.
+  - `-n 16,32`: `tg16` `2.50`, `tg32` `3.37` t/s, both complete.
+  - `-p 16 -n 4`: `pp16` `3.35`, `tg4` `0.77` t/s (before fix `tg4` `0.26`).
+- Logs: `/tmp/opencode/repro_pn.*`, `repro_nn.*`, `aff.*`, `fix_pn.*`,
+  `fix_nn.*`, `fix_nn2.*`, `build_fix.log`, `build_stamp.log`.
+
 ## Routing-skew discovery
 
 A temporary debug log from the host MMID prepare step showed strong skew in
@@ -552,6 +726,17 @@ Cache root: `~/.cache/llama-bins/`.
 - `/tmp/opencode/hybrid_*.log`: `569bcbee4` hybrid validation logs
   (`hybrid_pp512.log`, `hybrid_pp24.log`, `hybrid_tg128.log`,
   `hybrid_ppl.log`, `hybrid_completion3.log`).
+- `/tmp/opencode/fa_f16.log`, `fa_quant2.log`, `fa_auto_q8.log`: hybrid FA
+  and quantized-KV wiring/throughput logs. `kvu_q8.log` is a failed CLI flag
+  attempt; `kvu_q8_server.log` is server startup only (no request/context
+  logs, since context creation is lazy).
+- `/tmp/opencode/bench_pp_hybrid.*`, `bench_ub_hybrid.*`,
+  `bench_tg_hybrid.*`, `bench_tg128_hybrid.*`, `bench_tg32_fa_on.*`,
+  `bench_tg32_fa_off.*`, `bench_tg128_fa_on.*`: README hybrid benchmark
+  logs (stdout table plus stderr memory blocks and wall times).
+- `/tmp/opencode/repro_pn.*`, `repro_nn.*`, `aff.*`, `fix_pn.*`, `fix_nn.*`,
+  `fix_nn2.*`, `build_fix.log`, `build_stamp.log`: affinity-bug reproduction,
+  fix validation, and rebuild logs.
 - `logs/ab_midgroup.txt`, `logs/ab_bpad_r3.txt`, `logs/midgroup_check.log`,
   `logs/bpad_check.log`: neutral experiments, reverted.
 - `logs/checkpoint_bench_r3.log`, `logs/checkpoint_ppl.log`,
@@ -624,13 +809,49 @@ Hybrid logs from the validation runs are in `/tmp/opencode/hybrid_*.log`
 (`hybrid_pp512.log`, `hybrid_pp24.log`, `hybrid_tg128.log`, `hybrid_ppl.log`,
 `hybrid_completion3.log`).
 
+Hybrid README benchmark commands (separate prefill/decode and separate FA
+settings; run one process at a time):
+
+```sh
+build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
+  -p 128,256,512,1024,2048 -n 0 -ngl 99 --stream-weights 1 --hybrid-decode-cpu 1 -r 3 -fa off
+build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
+  -p 128,256,512,1024,2048 -n 0 -ngl 99 --stream-weights 1 --hybrid-decode-cpu 1 -r 3 -fa on
+build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
+  -p 2048 -n 0 -ub 2048 -ngl 99 --stream-weights 1 --hybrid-decode-cpu 1 -r 3 -fa off
+build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
+  -p 2048 -n 0 -ub 2048 -ngl 99 --stream-weights 1 --hybrid-decode-cpu 1 -r 3 -fa on
+build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
+  -p 0 -n 32,128 -ngl 99 --stream-weights 1 --hybrid-decode-cpu 1 -r 3 -fa off
+build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
+  -p 0 -n 32,128 -ngl 99 --stream-weights 1 --hybrid-decode-cpu 1 -r 3 -fa on
+```
+
+Hybrid FA/quantized wiring smoke checks:
+
+```sh
+build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
+  -p 0 -n 0 -pg 128,1 -ngl 99 --stream-weights 1 --hybrid-decode-cpu 1 \
+  -r 1 -fa on -ctk q8_0,q4_0 -ctv q8_0,q4_0 --no-warmup
+build-sycl/bin/llama-bench -m ~/models/Inkling-2-Mini-UD-IQ1_S.gguf \
+  -p 0 -n 0 -pg 64,1 -ngl 99 --stream-weights 1 --hybrid-decode-cpu 1 \
+  -r 1 -fa auto -ctk q8_0 -ctv q8_0 --no-warmup
+build-sycl/bin/test-arg-parser
+build-sycl/bin/test-chat
+```
+
+Note: `-fa auto` is the default; `-fa on` was forced in the README tables.
+Server requests default to `kv_unified=true` when `n_parallel` is auto; test
+that quantized-KV/FA fallback path explicitly before relying on it.
+
 Runtime precautions:
 
 - Run only one model process at a time; concurrent/heavy runs have OOMed on
   this 7.5 GiB host.
 - Check `cpu0` scaling max before trusting a slow run; a 400 MHz CPU0 cap
   earlier produced 22-23.5 t/s. `intel_pstate` max_perf_pct 100 and
-  performance profile are expected.
+  performance profile are expected. OpenMP placement restores the main
+  thread affinity after each graph compute as of `718c96ecf`.
 - GPU starts near 1.2 GHz / 12-13 W and settles near 1.0 GHz / 8 W at PL1;
   longer pp2048 runs are the most sustained. Use `-r 3` and alternating pairs.
 - Do not run `git push` or open a PR. Commit only when the user explicitly asks;
@@ -660,18 +881,23 @@ Runtime precautions:
    - `-fa on` generic TILE path; oneDNN SDPA rejects sinks and per-head masks;
    - remaining dense K-slice/control/attention/compact-buffer items.
 4. If a future experiment regresses, revert only that experiment; use
-   `182b8b6ec` (latest code commit, with docs refresh `070a90b73` on top; the
-   earlier code baseline is `3ab9625fa`) rather than applying the historical
+   `718c96ecf` (latest code commit, with docs refresh `070a90b73`/`cca40d516`
+   below it; the earlier hybrid code baseline is `182b8b6ec`, and earlier
+   `3ab9625fa`) rather than applying the historical
    `checkpoint_uncommitted.patch`.
 5. Hybrid pass next targets:
-   - add a PPL/logits comparison for `-fa on`/`-fa auto` and quantized KV,
-     test `kv_unified` + quantized KV fallback, and test multi-turn
-     decode -> prefill transitions;
+   - optionally re-run combined prefill/decode and `-n 32,128` benchmarks
+     after `718c96ecf` to refresh the README `tg32`/`tg128` rows; the current
+     rows were measured in separate invocations before the affinity fix;
+   - add a PPL/logits comparison for `-fa on`/`-fa auto` and quantized KV
+     (`q4_0`/`q8_0`), test `kv_unified` + quantized KV fallback (server
+     default), and test multi-turn decode -> prefill transitions;
    - recover CPU decode speed by shrinking or releasing the pinned ring during
      decode (`LLAMA_STREAM_CACHE_DEPTH=1`, smaller `LLAMA_STREAM_CACHE_MIB`, or
      a free/recreate path);
    - test multi-sequence decode with the server or a parallel client; it now
      maps to the decode phase (`n_tokens > n_seqs_unq` is prefill);
+   - run a full `test-backend-ops` after marking `SYCL0_shared` host-accessible;
    - consider caching the graph topology across phase switches if the rebuild
      becomes measurable;
    - fix the noisy fit `no_alloc` warning if desired;

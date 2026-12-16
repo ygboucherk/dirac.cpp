@@ -9,8 +9,9 @@ fused, the CTRL_NORM matcher is dead, the down + weighted sum is fused), and
 the later attention/glue pass. The code details are in `inkling2-sycl.md`; the historical GEMM audit
 is in `inkling2-sycl-gemm-audit.md`. This file is the session state, the
 measurements, and the remaining work. Updated 2026-12-16 for the phase/cache
-cleanups (`f471b5924`, `182b8b6ec`) and README hybrid benchmark refresh
-(`070a90b73`). Updated 2026-12-15 for the hybrid pass and the
+cleanups (`f471b5924`, `182b8b6ec`), README hybrid benchmark refresh
+(`070a90b73`), and the OpenMP main-thread affinity restore (`718c96ecf`).
+Updated 2026-12-15 for the hybrid pass and the
 short-prefill/header fix. Updated 2026-12-14: the MoE down
 projection is the default fused route. Later commits add the Q8_0 MMID staging
 fix (`7a2fed4f3`), the opt-in gate_up K-slice (`3194e287a`), its check
@@ -51,15 +52,17 @@ the S/M follow-up pass is `38229340d`.
   section `ad01329df`, docs update `6c69fc8ab`, S/M follow-up pass `38229340d`,
   docs audit `f58161f53`, hybrid GPU prefill / CPU decode pass `569bcbee4`,
   SYCL short-prefill / Inkling header fix `3ab9625fa`, phase/cache cleanups
-  `f471b5924` and `182b8b6ec`, and README hybrid benchmark refresh `070a90b73`
-  on branch `hybrid-prefill-decode` (earlier docs refresh `5c067cbf7`).
+  `f471b5924` and `182b8b6ec`, README hybrid benchmark refresh `070a90b73`,
+  and the OpenMP main-thread affinity restore `718c96ecf` on branch
+  `hybrid-prefill-decode` (earlier docs refresh `5c067cbf7`).
 - Build `build-sycl`, oneDNN 2026.1, `GGML_SYCL_F16=ON`, `GGML_SYCL_DNNL=on`;
   at `794a8fdd8` the benchmark binary reported build stamp `be38497b7 (12791)`;
   after the `eede54100` rebuild it reported `eede54100 (12794)`; the
   `38229340d` working-tree build reported `6c69fc8ab (12798)` because the
   binary was linked before the commit; the `569bcbee4` hybrid build reported
-  `f58161f53 (12800)`; the current benchmark binary reports `182b8b6ec (12808)`
-  after the cleanup commits (`070a90b73` is docs-only).
+  `f58161f53 (12800)`; at `182b8b6ec` the README benchmark binary reported
+  `182b8b6ec (12808)`; after the `718c96ecf` rebuild the current benchmark
+  binary reports `718c96ecf (12811)`.
 
 ## The 350 GFLOPS audit
 
@@ -1092,6 +1095,30 @@ Observed caveats:
 - `SYCL0_shared` is now `is_host = true`; this was tested for the hybrid path
   and ring prefill, but not with the full backend test suite.
 
+## CPU affinity fix (2026-12-16, committed as `718c96ecf`)
+
+`llama-bench` with `-p ... -n ...` in one invocation, or `-n 32,128`, ran the
+first test normally and then stalled on one core at 100% for the second test.
+Root cause: `ggml_graph_compute` applied the OpenMP per-worker affinity to the
+calling main thread (worker 0); `clear_numa_thread_affinity()` is a no-op
+unless NUMA is enabled, so the main thread stayed pinned to CPU 0. The next
+`ggml_threadpool_new_impl` built its default mask from `sched_getaffinity(0)`,
+saw only CPU 0, and pinned every OpenMP worker to CPU 0.
+
+Kept: `ggml/src/ggml-cpu/ggml-cpu.c` saves the main thread affinity before the
+OpenMP parallel region and restores it after `clear_numa_thread_affinity()`.
+
+Validation (`-fa off`, hybrid enabled, build stamp `718c96ecf (12811)`):
+
+- `-n 8,16 --no-warmup`: `tg8` `1.28`, `tg16` `2.75` t/s (before: `1.32`,
+  `0.31`; all workers moved to CPU 0); main/worker affinity stays `0-11`
+  across tests.
+- `-n 16,32`: `tg16` `2.50`, `tg32` `3.37` t/s, both complete.
+- `-p 16 -n 4`: `pp16` `3.35`, `tg4` `0.77` t/s (before `tg4` `0.26`).
+
+Logs: `/tmp/opencode/repro_pn.*`, `repro_nn.*`, `aff.*`, `fix_pn.*`,
+`fix_nn.*`, `fix_nn2.*`.
+
 ## Remaining work
 
 | item | potential | effort |
@@ -1132,7 +1159,7 @@ Observed caveats:
 | RELBIAS head-shared table loads + masked softmax exp skip | done in `38229340d` | - |
 | Dense weight F16 cache trial | rejected: 54.52 vs 56.92 t/s, memory pressure; reverted | - |
 | Compact gate_up F16 | assessed: worse net traffic without F16 GEMM dst; not implemented | - |
-| Hybrid GPU prefill / CPU decode with shared KV/recurrent cache | committed as `569bcbee4`; fixes `3ab9625fa`; cleanups `f471b5924` / `182b8b6ec`; README hybrid `-r 3` table refreshed as `070a90b73` (pp512 46.6 `-fa off` / 39.1 `-fa on`, tg32/tg128 in README); no PPL/logits comparison for FA/quantized KV, multi-turn, or server/parallel decode | - |
+| Hybrid GPU prefill / CPU decode with shared KV/recurrent cache | committed as `569bcbee4`; fixes `3ab9625fa`; cleanups `f471b5924` / `182b8b6ec`; OpenMP main-thread affinity restore `718c96ecf` (combined `-p ... -n ...` and multi-size decode runs now complete); README hybrid `-r 3` table refreshed as `070a90b73` (pp512 46.6 `-fa off` / 39.1 `-fa on`, tg32/tg128 in README); no PPL/logits comparison for FA/quantized KV, multi-turn, or server/parallel decode | - |
 
 The audit leaves these scalar on purpose: the plain unary ops
 (sigmoid/log/clamp), `scale_f32`, and `k_sum_rows_f32`; `CTRL_NORM` is dead.
@@ -1226,8 +1253,10 @@ reachable without XMX or a better GEMM kernel.
   `--no-stream-weights -ngl 0`.
 - Hybrid CPU decode still pins the full ring; on this 7.5 GiB host the CPU
   decode speed is below the CPU-only warm-cache range because the pinned ring
-  and model compete for RAM (current noisy README `tg32`/`tg128` rows). Short
-  prompts pay the full ring fill (`pp24` 0.35 t/s in the initial pass);
+  and model compete for RAM (`tg32`/`tg128` README rows were measured in
+  separate invocations before the `718c96ecf` affinity fix; combined
+  `-p ... -n ...` and `-n 32,128` runs now complete normally). Short prompts
+  pay the full ring fill (`pp24` 0.35 t/s in the initial pass);
   `-fa on`/`-fa auto` and quantized-KV wiring was checked later at the
   throughput level, but PPL/logits comparisons, `kv_unified` fallback,
   multi-turn, and server/parallel cases remain open.
