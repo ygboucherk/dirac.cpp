@@ -33,6 +33,27 @@ static bool inkling2_overlap(const struct ggml_tensor * a, const struct ggml_ten
     return a0 < b1 && b0 < a1;
 }
 
+static bool inkling2_conv_overlap(const struct ggml_tensor * dst,
+                                  const struct ggml_tensor * past,
+                                  const struct ggml_tensor * cur,
+                                  const struct ggml_tensor * w,
+                                  const struct ggml_tensor * cell,
+                                  const struct ggml_tensor * dynamic,
+                                  const struct ggml_tensor * residual) {
+    if (inkling2_overlap(dst, past) || inkling2_overlap(dst, cur) ||
+        inkling2_overlap(dst, w) || inkling2_overlap(dst, cell) ||
+        (dynamic && inkling2_overlap(dst, dynamic)) ||
+        (residual && inkling2_overlap(dst, residual))) {
+        return true;
+    }
+    if (inkling2_overlap(cell, past) || inkling2_overlap(cell, cur) ||
+        inkling2_overlap(cell, w) || (dynamic && inkling2_overlap(cell, dynamic)) ||
+        (residual && inkling2_overlap(cell, residual))) {
+        return true;
+    }
+    return false;
+}
+
 #if defined(__AVX2__) && defined(__FMA__)
 static inline float inkling2_hsum8(__m256 v) {
     __m128 lo = _mm256_castps256_ps128(v);
@@ -176,6 +197,14 @@ static bool inkling2_match_relbias(const struct ggml_cgraph * cgraph, int i, int
             !inkling2_overlap(out, m)) {
             mask    = m;
             out_idx = has_cast ? mask_idx + 2 : mask_idx + 1;
+        }
+    }
+
+    if (mask == nullptr) {
+        const struct ggml_tensor * out = cgraph->nodes[out_idx];
+        if (inkling2_overlap(out, tab) || inkling2_overlap(out, cur) ||
+            inkling2_overlap(out, pos) || (s && inkling2_overlap(out, s))) {
+            return false;
         }
     }
 
@@ -427,6 +456,9 @@ static bool inkling2_match_conv(const struct ggml_cgraph * cgraph, int i,
     if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, count, ops, &out, 1)) {
         return false;
     }
+    if (inkling2_conv_overlap(dst, past, cur, w, cell, nullptr, residual)) {
+        return false;
+    }
 
     n_nodes = out - i;
     return true;
@@ -590,6 +622,9 @@ static bool inkling2_match_conv_dynamic(const struct ggml_cgraph * cgraph, int i
     }
 
     if (!ggml_can_fuse_subgraph_ext(cgraph, idxs.data(), (int) idxs.size(), ops.data(), &out, 1)) {
+        return false;
+    }
+    if (inkling2_conv_overlap(dst, past, cur, w, cell, dyn3, residual)) {
         return false;
     }
 
@@ -793,6 +828,9 @@ static bool inkling2_match_mix(const struct ggml_cgraph * cgraph, int i) {
         dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) ||
         dst->ne[0] != x->ne[0] || dst->ne[1] != q->ne[1] || dst->ne[2] != x->ne[2] || dst->ne[3] != 1 ||
         x->ne[2] < 32 || x->ne[0] % 8 != 0 || x->ne[0] > INT_MAX) {
+        return false;
+    }
+    if (inkling2_overlap(dst, x) || inkling2_overlap(dst, p) || inkling2_overlap(dst, q)) {
         return false;
     }
 
@@ -1181,9 +1219,16 @@ static bool inkling2_match_ctrl_tail(const struct ggml_cgraph * cgraph, int i) {
     if (cur->type != GGML_TYPE_F32 || message->type != GGML_TYPE_F32 ||
         gain->type != GGML_TYPE_F32 || forget->type != GGML_TYPE_F32 ||
         add->type != GGML_TYPE_F32 || !ggml_is_contiguous(add) ||
+        add->ne[2] != 1 || add->ne[3] != 1 ||
+        cur->nb[0] != sizeof(float) || message->nb[0] != sizeof(float) ||
+        gain->nb[0] != sizeof(float) || forget->nb[0] != sizeof(float) ||
         !ggml_are_same_shape(cur, message) || !ggml_are_same_shape(cur, gain) ||
         !ggml_are_same_shape(cur, forget) || !ggml_are_same_shape(cur, add) ||
         cur->ne[1] < 32 || cur->ne[0] % 8 != 0 || cur->ne[0] > INT_MAX) {
+        return false;
+    }
+    if (inkling2_overlap(add, gain) || inkling2_overlap(add, forget) ||
+        inkling2_overlap(add, cur) || inkling2_overlap(add, message)) {
         return false;
     }
 
@@ -1280,8 +1325,9 @@ static bool inkling2_match_mmid_scale(const struct ggml_cgraph * cgraph, int i, 
         return false;
     }
 
-    // the fused GEMM writes dst while reading the routed activations; reject aliasing
-    if (inkling2_overlap(dst, mm_node->src[1])) {
+    // the fused GEMM writes dst while reading the weights, activations, ids and scale; reject aliasing
+    if (inkling2_overlap(dst, mm_node->src[0]) || inkling2_overlap(dst, mm_node->src[1]) ||
+        inkling2_overlap(dst, mm_node->src[2]) || inkling2_overlap(dst, w_s_raw)) {
         return false;
     }
 
