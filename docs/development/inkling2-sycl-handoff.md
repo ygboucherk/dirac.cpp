@@ -460,8 +460,8 @@ Two bugs behind the `llama-cli --jinja` failure were found and fixed on top of
   - `llama-bench`: `error: --hybrid-decode-cpu requires --stream-weights 1 and --no-op-offload 1 (use --hybrid-decode-cpu 0 to disable)`
   - Default-on change (`9f225d657`): `hybrid_decode_cpu` defaults to true
     in `common_params` and `llama-bench`, so conflicting stream/op-offload
-    flags require the explicit opt-out (`--no-hybrid-decode-cpu` or
-    `--hybrid-decode-cpu 0`).
+    flags require the explicit opt-out (common tools: `--no-hybrid-decode-cpu`;
+    `llama-bench`: `--hybrid-decode-cpu 0`).
 - Context capability validation still disables hybrid with a warning if host
   weights / CPU-writable device buffer are unavailable, and enables
   `offload_kqv` when valid.
@@ -599,8 +599,9 @@ commands show the equivalent separate `-fa off`/`-fa on` invocations.
 - Hybrid still requires streamed host weights and disabled op offload; a
   conflicting `--no-stream-weights`/`--op-offload` (or `--stream-weights 0` /
   `-opo 1` in `llama-bench`) now fails unless hybrid is explicitly disabled
-  with `--no-hybrid-decode-cpu` or `--hybrid-decode-cpu 0`. The parse error
-  messages include that opt-out hint.
+  (common tools: `--no-hybrid-decode-cpu`; `llama-bench`:
+  `--hybrid-decode-cpu 0`). The parse error messages include that opt-out
+  hint.
 - `llama_context_default_params()` remains `hybrid_decode_cpu = false`; the
   default-on change targets the common CLI tools and `llama-bench`.
 - Validation: `test-arg-parser` passes (default-on, explicit flag, conflicts,
@@ -637,12 +638,12 @@ One-chunk PPL on the frozen 4000-byte excerpt `docs/development/ppl.txt`
 `-c 256 --chunks 1 -ngl 99 --stream-weights --hybrid-decode-cpu -t 10`,
 model `Inkling-2-Mini-UD-IQ1_S.gguf`:
 
-| KV / FA | extra flags | PPL |
+| KV type | extra flags | PPL |
 |---|---|---:|
-| F16, `-fa off` | none | `3.4485 +/- 0.61709` |
-| F16, `-fa on` | none | `3.6593 +/- 0.71963` |
-| q4_0, `-fa on` | `-ctk q4_0 -ctv q4_0` | `3.7401 +/- 0.77308` |
-| q8_0, `-fa on` | `-ctk q8_0 -ctv q8_0` | `3.7664 +/- 0.77029` |
+| F16 | `-fa off` | `3.4485 +/- 0.61709` |
+| F16 | `-fa on` | `3.6593 +/- 0.71963` |
+| q4_0 | `-fa on -ctk q4_0 -ctv q4_0` | `3.7401 +/- 0.77308` |
+| q8_0 | `-fa on -ctk q8_0 -ctv q8_0` | `3.7664 +/- 0.77029` |
 
 These values are only comparable on this exact text and command; quantized V
 requires `-fa on`. The q4_0 and q8_0 difference is inside the one-chunk

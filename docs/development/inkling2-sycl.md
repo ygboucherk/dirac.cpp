@@ -891,11 +891,13 @@ The current defaults differ from this historical measurement:
   (`ggml/src/ggml-sycl/fattn.cpp:472-480`), so quantized KV falls back to
   dense-mask FA. Use `-fa off` for prefill speed and `-fa on` only when
   memory is tight (the FA path is slower here; see README).
-- `--hybrid-decode-cpu` (default enabled; disable with
-  `--no-hybrid-decode-cpu` or `--hybrid-decode-cpu 0`) puts the attention KV
-  and recurrent caches in `SYCL0_shared` and runs prefill on the GPU ring and
-  decode on the CPU with the same cache buffers; see `inkling2-streaming.md`
-  for the measurements and caveats.
+- `--hybrid-decode-cpu` (enabled by default in the common tools and
+  `llama-bench`; common tools disable with `--no-hybrid-decode-cpu`,
+  `llama-bench` disables with `--hybrid-decode-cpu 0`; the direct API field
+  `llama_context_params.hybrid_decode_cpu` defaults to `false`) puts the
+  attention KV and recurrent caches in `SYCL0_shared` and runs prefill on the
+  GPU ring and decode on the CPU with the same cache buffers; see
+  `inkling2-streaming.md` for the measurements and caveats.
 - Shared buffers skip persistent reorder extras (`3ab9625fa`), so shared ring
   slots and shared KV/recurrent buffers stay in raw layout; short prefills
   were the observed corruption case; see `inkling2-streaming.md`.

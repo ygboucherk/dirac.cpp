@@ -1167,12 +1167,12 @@ One-chunk PPL on the frozen 4000-byte excerpt `docs/development/ppl.txt`,
 `-c 256 --chunks 1 -ngl 99 --stream-weights --hybrid-decode-cpu -t 10`, model
 `Inkling-2-Mini-UD-IQ1_S.gguf`:
 
-| KV / FA | extra flags | PPL |
+| KV type | extra flags | PPL |
 |---|---|---:|
-| F16, `-fa off` | none | `3.4485 +/- 0.61709` |
-| F16, `-fa on` | none | `3.6593 +/- 0.71963` |
-| q4_0, `-fa on` | `-ctk q4_0 -ctv q4_0` | `3.7401 +/- 0.77308` |
-| q8_0, `-fa on` | `-ctk q8_0 -ctv q8_0` | `3.7664 +/- 0.77029` |
+| F16 | `-fa off` | `3.4485 +/- 0.61709` |
+| F16 | `-fa on` | `3.6593 +/- 0.71963` |
+| q4_0 | `-fa on -ctk q4_0 -ctv q4_0` | `3.7401 +/- 0.77308` |
+| q8_0 | `-fa on -ctk q8_0 -ctv q8_0` | `3.7664 +/- 0.77029` |
 
 These values are only comparable on this exact text and command; quantized V
 requires `-fa on`. The q4_0 and q8_0 difference is inside the one-chunk
@@ -1318,8 +1318,8 @@ reachable without XMX or a better GEMM kernel.
   (`tg32`/`tg128` README rows were measured in separate invocations before the
   `718c96ecf` affinity fix; combined `-p ... -n ...` and `-n 32,128` runs now
   complete normally). Passing `--no-stream-weights` or `--op-offload` (or
-  `--stream-weights 0`/`-opo 1`) requires `--no-hybrid-decode-cpu` or
-  `--hybrid-decode-cpu 0`. Short prompts
+  `--stream-weights 0`/`-opo 1`) requires `--no-hybrid-decode-cpu` in common
+  tools or `--hybrid-decode-cpu 0` in `llama-bench`. Short prompts
   pay the full ring fill (`pp24` 0.35 t/s in the initial pass);
   hybrid `-fa off` decode was fixed and verified at `6caa0b1c9`; `-fa on`/
   `-fa auto` and quantized-KV wiring was checked later at the throughput

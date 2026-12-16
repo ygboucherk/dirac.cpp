@@ -15,15 +15,18 @@ configuration is:
 - op offload disabled (the default): the token embedding, the output norm, the
   output res query and the output head stay on the CPU instead of being copied
   to the device per graph;
-- `--hybrid-decode-cpu` enabled by default: prefill uses the GPU ring and
-  decode runs on the CPU with shared KV/recurrent caches;
+- `--hybrid-decode-cpu` enabled by default (common tools disable with
+  `--no-hybrid-decode-cpu`; `llama-bench` disables with `--hybrid-decode-cpu 0`):
+  prefill uses the GPU ring and decode runs on the CPU with shared
+  KV/recurrent caches;
 - the default ring depth 2, which is 3 slots and about 1.22 GiB.
 
 That is a memory-first setup: it makes the 7.22 GiB model usable on this host.
 It is not the fastest setup for a machine that can hold the whole model in
 VRAM. There, load the weights normally (`--no-stream-weights` or
-`--stream-weights 0`), disable hybrid (`--no-hybrid-decode-cpu` or
-`--hybrid-decode-cpu 0`), and enable op offload (`--op-offload` or `-opo 1`).
+`--stream-weights 0`), disable hybrid (`--no-hybrid-decode-cpu` in common
+tools; `--hybrid-decode-cpu 0` in `llama-bench`), and enable op offload
+(`--op-offload` or `-opo 1`).
 
 ## Backend choice
 
@@ -120,11 +123,11 @@ cache keeps the host weights and logs a warning once per graph.
 
 ## Hybrid GPU prefill / CPU decode
 
-`--hybrid-decode-cpu` is enabled by default (also
-`llama_context_params.hybrid_decode_cpu` and
-`llama-bench --hybrid-decode-cpu <0|1>`; disable with
-`--no-hybrid-decode-cpu` or `--hybrid-decode-cpu 0`). It splits the phase
-work:
+Hybrid decode CPU is enabled by default in the common tools and `llama-bench`
+(common tools: `--hybrid-decode-cpu` / `--no-hybrid-decode-cpu`; `llama-bench`:
+`--hybrid-decode-cpu <0|1>`). The direct API field
+`llama_context_params.hybrid_decode_cpu` defaults to `false`. It splits the
+phase work:
 
 - prefill (more than one token per unique sequence, `n_tokens > n_seqs_unq`):
   the existing stream ring runs the layer weights on the GPU;
@@ -145,8 +148,8 @@ The option requires streamed host weights and disabled op offload, which are
 the defaults in both common tools and `llama-bench`. Passing
 `--no-stream-weights` or `--op-offload` (common tools), or `--stream-weights 0`
 or `-opo 1` (`llama-bench`, where hybrid is `--hybrid-decode-cpu <0|1>`), is
-rejected at parse time unless hybrid is also disabled with
-`--no-hybrid-decode-cpu` or `--hybrid-decode-cpu 0`. The
+rejected at parse time unless hybrid is also disabled (`--no-hybrid-decode-cpu`
+in common tools; `--hybrid-decode-cpu 0` in `llama-bench`). The
 context also checks for a backend with a CPU-writable device buffer and host
 weights; otherwise it logs a warning and disables it. It enables KV offload
 if it was disabled. The initial fit
@@ -179,12 +182,12 @@ One-chunk PPL on the frozen 4000-byte excerpt `docs/development/ppl.txt`
 (`-c 256 --chunks 1 -ngl 99 --stream-weights --hybrid-decode-cpu -t 10`,
 model `Inkling-2-Mini-UD-IQ1_S.gguf`):
 
-| KV / FA | extra flags | PPL |
+| KV type | extra flags | PPL |
 |---|---|---:|
-| F16, `-fa off` | none | `3.4485 +/- 0.61709` |
-| F16, `-fa on` | none | `3.6593 +/- 0.71963` |
-| q4_0, `-fa on` | `-ctk q4_0 -ctv q4_0` | `3.7401 +/- 0.77308` |
-| q8_0, `-fa on` | `-ctk q8_0 -ctv q8_0` | `3.7664 +/- 0.77029` |
+| F16 | `-fa off` | `3.4485 +/- 0.61709` |
+| F16 | `-fa on` | `3.6593 +/- 0.71963` |
+| q4_0 | `-fa on -ctk q4_0 -ctv q4_0` | `3.7401 +/- 0.77308` |
+| q8_0 | `-fa on -ctk q8_0 -ctv q8_0` | `3.7664 +/- 0.77029` |
 
 These values are only comparable on this exact text and command; quantized V
 requires `-fa on`. The q4_0 and q8_0 difference is inside the one-chunk
