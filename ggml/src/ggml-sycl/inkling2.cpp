@@ -547,19 +547,79 @@ bool ggml_sycl_inkling2_match(const ggml_cgraph * cgraph, int i, ggml_sycl_inkli
     }
 }
 
+static bool inkling2_is_view_or_noop(const ggml_tensor * t) {
+    return ggml_is_empty(t) || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_TRANSPOSE ||
+           t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_NONE;
+}
+
+static bool inkling2_can_fuse_fa(const ggml_cgraph * cgraph, const ggml_sycl_inkling2_args & args, int fa_idx) {
+    const ggml_tensor * fa = cgraph->nodes[fa_idx];
+    if (fa->op != GGML_OP_FLASH_ATTN_EXT || fa->src[3] != args.dst ||
+        fa->src[5] != nullptr || args.rel_sub != nullptr) {
+        return false;
+    }
+    if (fa->src[6] && (fa->src[6] != args.rel_tab || fa->src[7] != args.rel_cur ||
+                       fa->src[8] != args.rel_pos || fa->src[9] != args.rel_mask)) {
+        return false;
+    }
+    const ggml_tensor * raw = args.rel_mask;
+    const ggml_tensor * Q   = fa->src[0];
+    const ggml_tensor * K   = fa->src[1];
+    const ggml_tensor * V   = fa->src[2];
+    if (!raw || raw->type != GGML_TYPE_F16 || !ggml_is_contiguous(raw) ||
+        !Q || !K || !V || Q->ne[0] != 128 || K->ne[0] != Q->ne[0] || V->ne[0] != Q->ne[0] ||
+        Q->ne[1] < 32 || Q->ne[3] != 1 ||
+        args.rel_cur->ne[0] % 4 != 0 ||
+        Q->ne[2] != args.rel_cur->ne[1] || Q->ne[1] != args.rel_cur->ne[2] ||
+        K->ne[1] != args.rel_pos->ne[0] ||
+        raw->ne[0] != args.rel_pos->ne[0] || raw->ne[1] != args.rel_pos->ne[1]) {
+        return false;
+    }
+    for (int k = 0; k < cgraph->n_nodes; k++) {
+        const ggml_tensor * node = cgraph->nodes[k];
+        if (node == fa || node == args.dst) {
+            continue;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; s++) {
+            if (node->src[s] == args.dst) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 void ggml_sycl_inkling2_graph_optimize(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    const bool allow_fa_bias = getenv("GGML_SYCL_INKLING2_FA_BIAS") == nullptr ||
+                               atoi(getenv("GGML_SYCL_INKLING2_FA_BIAS")) != 0;
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_sycl_inkling2_args args;
         if (!ggml_sycl_inkling2_match(cgraph, i, args) || args.type != GGML_SYCL_INKLING2_RELBIAS) {
             continue;
         }
 
-        ggml_tensor * last = cgraph->nodes[i + args.n_nodes - 1];
-        for (int k = i; k < i + args.n_nodes - 1; k++) {
+        int last_idx = i + args.n_nodes - 1;
+        int fa_idx = last_idx + 1;
+        while (fa_idx < cgraph->n_nodes && inkling2_is_view_or_noop(cgraph->nodes[fa_idx])) {
+            ++fa_idx;
+        }
+        const bool fuse_fa = allow_fa_bias && fa_idx < cgraph->n_nodes && inkling2_can_fuse_fa(cgraph, args, fa_idx);
+        ggml_tensor * last = fuse_fa ? cgraph->nodes[fa_idx] : cgraph->nodes[last_idx];
+
+        const int mark_end = fuse_fa ? last_idx + 1 : last_idx;
+        for (int k = i; k < mark_end; k++) {
             ggml_tensor * t = cgraph->nodes[k];
             if (!ggml_impl_is_view(t)) {
                 t->flags |= GGML_TENSOR_FLAG_NO_ALLOC;
             }
+        }
+
+        if (fuse_fa) {
+            ggml_tensor * fa = cgraph->nodes[fa_idx];
+            fa->src[6] = const_cast<ggml_tensor *>(args.rel_tab);
+            fa->src[7] = const_cast<ggml_tensor *>(args.rel_cur);
+            fa->src[8] = const_cast<ggml_tensor *>(args.rel_pos);
+            fa->src[9] = const_cast<ggml_tensor *>(args.rel_mask);
         }
 
         // the kernel reads the external sources at the last node, keep them alive until then
@@ -570,7 +630,7 @@ void ggml_sycl_inkling2_graph_optimize(ggml_cgraph * cgraph, ggml_backend_graph_
                 }
             }
         }
-        i += args.n_nodes - 1;
+        i = fuse_fa ? fa_idx : last_idx;
     }
 }
 

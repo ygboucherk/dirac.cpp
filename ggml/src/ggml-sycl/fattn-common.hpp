@@ -25,6 +25,20 @@ static inline bool fattn_gqa_mask_ok(const ggml_tensor * mask, float max_bias, i
 #define SOFTMAX_FTZ_THRESHOLD -20.0f                   // Softmax exp. of values smaller than this are flushed to zero to avoid NaNs.
 #define FATTN_KQ_MAX_OFFSET (3.0f*0.6931f)
 
+struct ggml_sycl_fattn_bias {
+    const float      * tab;
+    const float      * cur;
+    const int32_t    * pos;
+    const sycl::half * mask;
+    int     n_rel;
+    int     n_rows;
+    int64_t tab_s1;
+    int64_t cur_s1;
+    int64_t cur_s2;
+    int64_t pos_s1;
+    int64_t mask_s1;
+};
+
 typedef void (*fattn_kernel_t)(
     const char* Q,
     const char* K,
@@ -62,7 +76,8 @@ typedef void (*fattn_kernel_t)(
     const int32_t ne33,
     const int32_t nb31,
     const int32_t nb32,
-    const int64_t nb33);
+    const int64_t nb33,
+    const ggml_sycl_fattn_bias bias);
 
 typedef float (*vec_dot_KQ_t)(
     const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8 , const void * __restrict__ Q_ds);
@@ -902,7 +917,8 @@ static void lauch_kernel(
     const int32_t ne33,
     const int32_t nb31,
     const int32_t nb32,
-    const int64_t nb33) {
+    const int64_t nb33,
+    const ggml_sycl_fattn_bias bias) {
     GGML_UNUSED(local_mem_size);
 
     const auto rng = sycl::nd_range<3>(
@@ -915,7 +931,7 @@ static void lauch_kernel(
                      max_bias, m0, m1, n_head_log2, logit_softcap, ne00,
                      ne01, ne02, ne03, nb01, nb02, nb03, ne10, ne11,
                      ne12, ne13, nb11, nb12, nb13, nb21, nb22, nb23,
-                     ne31, ne32, ne33, nb31, nb32, nb33);
+                     ne31, ne32, ne33, nb31, nb32, nb33, bias);
     };
 
     q->submit([&](sycl::handler &cgh) {
@@ -940,6 +956,31 @@ void launch_fattn(
 
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
+
+    ggml_sycl_fattn_bias bias = {};
+    const bool has_bias = dst->src[6] != nullptr;
+    if (has_bias) {
+        const ggml_tensor * tab  = dst->src[6];
+        const ggml_tensor * cur  = dst->src[7];
+        const ggml_tensor * pos  = dst->src[8];
+        const ggml_tensor * mask_raw = dst->src[9];
+        GGML_ASSERT(cur && pos && mask_raw && mask_raw->type == GGML_TYPE_F16);
+
+        bias.tab     = (const float *) tab->data;
+        bias.cur     = (const float *) cur->data;
+        bias.pos     = (const int32_t *) pos->data;
+        bias.mask    = (const sycl::half *) mask_raw->data;
+        bias.n_rel   = (int) tab->ne[0];
+        bias.n_rows  = (int) tab->ne[1];
+        bias.tab_s1  = tab->nb[1] / sizeof(float);
+        bias.cur_s1  = cur->nb[1] / sizeof(float);
+        bias.cur_s2  = cur->nb[2] / sizeof(float);
+        bias.pos_s1  = pos->nb[1] / sizeof(int32_t);
+        bias.mask_s1 = mask_raw->nb[1] / sizeof(sycl::half);
+    }
+
+    const ggml_tensor * mask_scan = has_bias ? dst->src[9] : mask;
+    const char * mask_data = has_bias ? nullptr : (mask ? (const char *) mask->data : nullptr);
 
     ggml_tensor * KQV = dst;
 
@@ -1044,9 +1085,9 @@ void launch_fattn(
     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths.
-    if (mask && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1)) {
-        const int s31 = mask->nb[1] / sizeof(sycl::half2);
-        const int s33 = mask->nb[3] / sizeof(sycl::half2);
+    if (mask_scan && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1)) {
+        const int s31 = mask_scan->nb[1] / sizeof(sycl::half2);
+        const int s33 = mask_scan->nb[3] / sizeof(sycl::half2);
 
         const dpct::dim3 blocks_num_KV_max(ntiles_x, Q->ne[3], 1);
         const dpct::dim3 block_dim_KV_max(FATTN_KQ_STRIDE / 2, 1, 1);
@@ -1061,7 +1102,7 @@ void launch_fattn(
             main_stream->submit([&](sycl::handler & cgh) {
                 sycl::local_accessor<int, 1> buf_iw_acc_ct1(sycl::range<1>(warp_size), cgh);
 
-                auto mask_data_ct0  = (const sycl::half2 *) mask->data;
+                auto mask_data_ct0  = (const sycl::half2 *) mask_scan->data;
                 auto KV_max_ptr_ct1 = KV_max.ptr;
 
                 cgh.parallel_for(sycl::nd_range<3>(blocks_num_KV_max * block_dim_KV_max, block_dim_KV_max),
@@ -1160,12 +1201,12 @@ void launch_fattn(
 
     lauch_kernel<fattn_kernel, warp_size, use_large_grf>(
         blocks_num, block_dim, main_stream, (unsigned int) nbytes_shared, (const char *) Q->data, K_data, V_data,
-        mask ? ((const char *) mask->data) : nullptr, sinks ? ((const char *) sinks->data) : nullptr, KV_max.ptr,
+        mask_data, sinks ? ((const char *) sinks->data) : nullptr, KV_max.ptr,
         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, (sycl::float2 *)dst_tmp_meta.ptr, scale, max_bias, m0, m1,
         n_head_log2, logit_softcap, Q->ne[0], ne01, Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3], K->ne[0],
         K->ne[1], K->ne[2], K->ne[3], nb11, nb12, nb13, nb21, nb22, nb23, mask ? mask->ne[1] : 0,
         mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0, mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0,
-        mask ? mask->nb[3] : 0);
+        mask ? mask->nb[3] : 0, bias);
     SYCL_CHECK(0);
 
     if (stream_k) {

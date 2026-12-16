@@ -7708,6 +7708,11 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
 
         ggml_sycl_inkling2_args inkling2;
         if (ggml_sycl_inkling2_match(cgraph, i, inkling2)) {
+            if (inkling2.type == GGML_SYCL_INKLING2_RELBIAS &&
+                (inkling2.dst->flags & GGML_TENSOR_FLAG_NO_ALLOC)) {
+                i += inkling2.n_nodes - 1;
+                continue;
+            }
             ggml_sycl_inkling2_fused(*sycl_ctx, inkling2);
             i += inkling2.n_nodes - 1;
             continue;

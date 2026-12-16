@@ -314,6 +314,11 @@ static void ggml_sycl_flash_attn_ext_impl(ggml_backend_sycl_context & ctx, ggml_
         return;
     }
 
+    if (dst->src[6] != nullptr) {
+        ggml_sycl_flash_attn_ext_tile(ctx, dst);
+        return;
+    }
+
     // n_kv watchdog: log when n_kv differs from the last FA call with
     // the same D — helps detect cache-truncation issues.
     static int nkv_debug = ggml_sycl_get_env("GGML_SYCL_MKL_FA_DEBUG", 0);
