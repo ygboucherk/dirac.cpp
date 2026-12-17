@@ -235,8 +235,10 @@ previous README head table at `722a43d4c` (pp1024 43.0 t/s; 42.4 at
 K-slice default (+1.2-1.3% in pp512/pp1024 pairs). The README head table was
 refreshed at `eede54100` (`-r 3`, `-fa off` pp128/256/512/1024/2048/
 `-ub 2048` `22.4`/`34.8`/`45.7`/`56.7`/`54.5`/`58.0` t/s; `-fa on`
-`21.3`/`32.3`/`39.5`/`46.4`/`41.3`/`44.6` t/s; the current README table is the
-hybrid `182b8b6ec` rerun). The previous `794a8fdd8`
+`21.3`/`32.3`/`39.5`/`46.4`/`41.3`/`44.6` t/s; the current README table is
+the `fa1803724` hybrid rerun with `-fa off` pp128/256/512/1024/2048/`-ub 2048`
+`24.5`/`37.8`/`49.1`/`59.8`/`58.2`/`63.2` and `-fa on`
+`23.8`/`34.0`/`40.6`/`46.8`/`40.8`/`44.5` t/s). The previous `794a8fdd8`
 table was `-fa off` pp512/1024/2048/`-ub 2048` `39.1`/`49.5`/`45.9`/`48.0`
 t/s and `-fa on` `34.6`/`42.5`/`37.3`/`40.7` t/s. The `-r 1` reference
 after `794a8fdd8` is pp512/pp1024 `39.48`/`49.78` t/s `-fa off`, pp1024
@@ -261,7 +263,7 @@ stores, vec4 wide-row softmax sizing, one routed-row pre-gather per MMID,
 fused tiny/mid down and tiny gate_up routes with f32 accumulation and
 128-thread tiny tiles, and one grouped BN=16 SIMT launch for all tiny experts.
 Its `-r 3` table was in the README before the hybrid refresh (current table:
-`182b8b6ec`); one-chunk PPL is `3.4664` against `3.4652` at `794a8fdd8`
+`fa1803724`); one-chunk PPL is `3.4664` against `3.4652` at `794a8fdd8`
 (CPU `3.4505`), and the p32 down check has `rms_rel=4.6e-7`.
 Fast SITU math (`3.4827` PPL), exact MIX state buckets, fused max-N 256/1024,
 the direct down epilogue, grouped mid experts, and packed-B padding skip were
@@ -308,11 +310,12 @@ also no-alloc and its bias is computed on the fly in the TILE kernel from
 restores the materialized-mask path. TILE caches per-column `Rcur` in
 registers, prefetches table rows and caches raw mask offsets before KQ
 compute, and for fused `gqa_ratio % 3 == 0` head-dim-128 calls groups 3 Q
-heads (`ncols=6`) to share the folded bias inputs. This saves the 768 MiB
-mask at 16K/ub1024; paired pp1024 `-r 3` runs now put the fold at 46.2-47.5
-t/s versus 44.5-46.4 t/s with `GGML_SYCL_INKLING2_FA_BIAS=0` and unchanged
-267.16 MiB `SYCL0 compute`; other sizes were not re-measured. See the
-no-alloc/FA-fold section in `inkling2-sycl-handoff.md`. The
+heads (`ncols=6`) to share the folded bias inputs (`fa1803724`). This saves
+the 768 MiB mask at 16K/ub1024; paired pp1024 `-r 3` runs put the fold at
+46.2-47.5 t/s versus 44.5-46.4 t/s with `GGML_SYCL_INKLING2_FA_BIAS=0` and
+unchanged 267.16 MiB `SYCL0 compute`; other sizes were not A/B-tested against
+the disabled path. The README tables were refreshed at `fa1803724` in
+`eb38046ad`. See the no-alloc/FA-fold section in `inkling2-sycl-handoff.md`. The
 SYCL topk-moe fusion now fires for the Inkling
 router, including the `exp_probs_b` routing bias: `SIGMOID -> RESHAPE ->
 ADD(bias) -> ARGSORT -> VIEW -> GET_ROWS` runs as one kernel that stores the
@@ -903,9 +906,10 @@ The current defaults differ from this historical measurement:
   library/K-slice route with the width gate default 256 rows.
 - FA row lists (`ggml_flash_attn_ext_rows`) are used only when `kv_unified`
   enables `fused_kv_rows`; the SYCL row-list path requires F16 K/V
-  (`ggml/src/ggml-sycl/fattn.cpp:472-480`), so quantized KV falls back to
-  dense-mask FA. Use `-fa off` for prefill speed and `-fa on` only when
-  memory is tight (the FA path is slower here; see README).
+  (`ggml_sycl_flash_attn_ext` / `ggml_sycl_flash_attn_ext_supported` in
+  `ggml/src/ggml-sycl/fattn.cpp`), so quantized KV falls back to dense-mask
+  FA. Use `-fa off` for prefill speed and `-fa on` only when memory is tight
+  (the FA path is slower here; see README).
 - `--hybrid-decode-cpu` (enabled by default in the common tools and
   `llama-bench`; common tools disable with `--no-hybrid-decode-cpu`,
   `llama-bench` disables with `--hybrid-decode-cpu 0`; the direct API field

@@ -198,14 +198,15 @@ disabled path (`3.78-3.80` vs `3.73-3.76` while the host was busy), and a
 greedy completion A/B diverged after several tokens, so logits-level
 equivalence and other-text PPL remain open. Single `-r 1` runs first indicated
 a possible ~8-13% prefill-throughput cost versus no-alloc only. The TILE bias
-path now caches per-column `Rcur` in registers, prefetches table rows and
-caches raw mask offsets before KQ compute, and for fused head-dim-128
+path (`fa1803724`) caches per-column `Rcur` in registers, prefetches table
+rows and caches raw mask offsets before KQ compute, and for fused head-dim-128
 `gqa_ratio % 3 == 0` calls groups 3 Q heads (`ncols=6`) to share the table/raw
 mask inputs. Paired `-r 3` hybrid q4_0 `-fa on` pp1024 runs measured 46.2-47.5
 t/s with the fold versus 44.5-46.4 t/s with `GGML_SYCL_INKLING2_FA_BIAS=0`,
-with `SYCL0 compute` unchanged at 267.16 MiB; other sizes were not
-re-measured. The fold is retained because it removes the 768 MiB mask and its
-attention traffic.
+with `SYCL0 compute` unchanged at 267.16 MiB. The README tables were refreshed
+at `fa1803724` in `eb38046ad`; other sizes were not A/B-tested against the
+disabled path. The fold is retained because it removes the 768 MiB mask and
+its attention traffic.
 
 One-chunk PPL on the frozen 4000-byte excerpt `docs/development/ppl.txt`
 (`-c 256 --chunks 1 -ngl 99 --stream-weights --hybrid-decode-cpu -t 10`,
@@ -219,7 +220,8 @@ model `Inkling-2-Mini-UD-IQ1_S.gguf`):
 | q8_0 | `-fa on -ctk q8_0 -ctv q8_0` | `3.7664 +/- 0.77029` |
 
 These values are only comparable on this exact text and command; quantized V
-requires `-fa on`. The q4_0 and q8_0 difference is inside the one-chunk
+requires `-fa on`. The table predates the relbias no-alloc/fold passes; the
+later checks are below. The q4_0 and q8_0 difference is inside the one-chunk
 uncertainty, and `-fa on` changes the attention path relative to `-fa off`.
 Earlier one-chunk PPL values in this file or the handoff from other builds
 differ by about 0.01-0.02 because of kernel rounding and one-chunk noise.
@@ -364,15 +366,17 @@ The row-list path (`ggml_flash_attn_ext_rows`) is gated by `fused_kv_rows`,
 which is enabled only when `kv_unified` is set and the probe succeeds; the
 default CLI/bench runs use dense `ggml_flash_attn_ext`. On SYCL the row-list
 path gathers K/V rows into contiguous F16 buffers and requires F16 K/V
-(`ggml/src/ggml-sycl/fattn.cpp:472-480`), so quantized KV with unified cache
-must fall back to dense-mask attention. The per-head mask patch makes
-`-fa auto` enable FA for this model; the gather is correct, but FA is slower
-than the manual oneDNN attention path at pp1024: the current README hybrid
-table at `182b8b6ec` has `57.7` vs `46.9` t/s (about -19%); the previous
-`794a8fdd8` table had `49.5` vs `42.5` (about -14%), the earlier `722a43d4c`
-table showed -12% (`43.0` vs `37.7`), and the `-r 1` reference after
-`794a8fdd8` is `49.78` vs `41.99` (about -16%). Use `-fa off` for prefill
-speed and `-fa on` only when memory is tight.
+(`ggml_sycl_flash_attn_ext` / `ggml_sycl_flash_attn_ext_supported` in
+`ggml/src/ggml-sycl/fattn.cpp`), so quantized KV with unified cache must fall
+back to dense-mask attention. The per-head mask patch makes `-fa auto` enable
+FA for this model; the gather is correct, but FA is slower than the manual
+oneDNN attention path at pp1024: the current README hybrid table at
+`fa1803724` has `59.8` vs `46.8` t/s (about -22%); the previous `182b8b6ec`
+table had `57.7` vs `46.9` (about -19%); the `794a8fdd8` table had `49.5` vs
+`42.5` (about -14%), the earlier `722a43d4c` table showed -12% (`43.0` vs
+`37.7`), and the `-r 1` reference after `794a8fdd8` is `49.78` vs `41.99`
+(about -16%). Use `-fa off` for prefill speed and `-fa on` only when memory is
+tight.
 
 ## Parallel prefetch
 

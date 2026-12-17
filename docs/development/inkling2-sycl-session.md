@@ -1,4 +1,4 @@
-# Inkling 2 SYCL session, 2026-12-11/16
+# Inkling 2 SYCL session, 2026-12-11/17
 
 This note records the session and follow-up passes: it started with the
 350 GFLOPS audit and covers the SIMT fused expert GEMM, the vectorized B stage,
@@ -14,6 +14,9 @@ cleanups (`f471b5924`, `182b8b6ec`), README hybrid benchmark refresh
 audits (`26c335580`, `3f6b0b0fd`), the hybrid decode CPU default-on change
 (`9f225d657`), the CPU Inkling2 fusion overlap fix (`6caa0b1c9`), and the
 multi-turn/quantized-PPL docs (`8b1c53eb0`, `2f74b3593`). Updated
+2026-12-17 for the SYCL relbias no-alloc pass (`0d4dfd9f0`), FA bias fold
+(`4136ae894`), TILE bias throughput fix (`fa1803724`), and README benchmark
+refresh (`eb38046ad`, build `fa1803724 (12830)`). Updated
 2026-12-15 for the hybrid pass and the
 short-prefill/header fix. Updated 2026-12-14: the MoE down
 projection is the default fused route. Later commits add the Q8_0 MMID staging
@@ -42,7 +45,7 @@ the S/M follow-up pass is `38229340d`.
   loop over 6..17 x3, 128 experts, top-8.
 - Ring: 3 slots, depth 2, 1221.70 MiB `SYCL0_shared`, direct fill.
 - Start-of-session branch `chasing-gigaflops`, base `ba8a6f5b3` (current
-  branch `hybrid-prefill-decode`; see the commit list).
+  branch `longer-contexts`; see the commit list).
 - Commits: `49c9286c2`, `7812c380b`, `71b443476`, `f7e2fcbda`,
   `dec301eba`, `f60000c50`, `f62e40cab`, `5669e96fc`, `40934b1cf`; the docs
   `c3de699e2`, `730ce1c9a`, `e11ae151d`, `4437e788a`; later `7a2fed4f3`,
@@ -58,9 +61,10 @@ the S/M follow-up pass is `38229340d`.
   SYCL short-prefill / Inkling header fix `3ab9625fa`, phase/cache cleanups
   `f471b5924` and `182b8b6ec`, README hybrid benchmark refresh `070a90b73`,
   the OpenMP main-thread affinity restore `718c96ecf`, docs audits
-  `26c335580` and `3f6b0b0fd`, and the hybrid decode CPU default-on change
-  `9f225d657` on branch `hybrid-prefill-decode` (earlier docs refresh
-  `5c067cbf7`).
+  `26c335580` and `3f6b0b0fd`, the hybrid decode CPU default-on change
+  `9f225d657`, the SYCL relbias no-alloc/fold/fix commits
+  `0d4dfd9f0`/`4136ae894`/`fa1803724`, and the README refresh `eb38046ad`
+  on branch `longer-contexts` (earlier docs refresh `5c067cbf7`).
 - Build `build-sycl`, oneDNN 2026.1, `GGML_SYCL_F16=ON`, `GGML_SYCL_DNNL=on`;
   at `794a8fdd8` the benchmark binary reported build stamp `be38497b7 (12791)`;
   after the `eede54100` rebuild it reported `eede54100 (12794)`; the
@@ -69,8 +73,9 @@ the S/M follow-up pass is `38229340d`.
   `f58161f53 (12800)`; at `182b8b6ec` the README benchmark binary reported
   `182b8b6ec (12808)`; after the `718c96ecf` rebuild the benchmark binary
   reported `718c96ecf (12811)`; the `9f225d657` rebuild reported
-  `9f225d657 (12814)`, and the later quantized-KV benchmark rebuild reports
-  `03f428f6d (12825)` for `llama-bench`, `llama-cli`, and
+  `9f225d657 (12814)`, and the later quantized-KV benchmark rebuild reported
+  `03f428f6d (12825)`. The current build after the relbias fix and README
+  refresh reports `fa1803724 (12830)` for `llama-bench`, `llama-cli`, and
   `llama-perplexity`.
 
 ## The 350 GFLOPS audit
@@ -1162,7 +1167,7 @@ conv (static and dynamic), mix, ctrl-tail, and mmid-scale matchers, plus the
 missing ctrl-tail layout checks. CPU prefill keeps the fusion when no overlap
 occurs and falls back to unfused ops when it does.
 
-## SYCL relbias fusion allocation and FA bias folding (0d4dfd9f0, 4136ae894)
+## SYCL relbias fusion allocation, FA bias folding, and throughput fix (0d4dfd9f0, 4136ae894, fa1803724)
 
 `0d4dfd9f0` (`sycl : skip alloc for fused Inkling2 relbias intermediates`):
 the SYCL Inkling2 relbias fusion ran after `ggml-alloc` reserved the graph, so
@@ -1203,7 +1208,7 @@ A/B): hybrid q4_0 `-fa on` pp256 `33.4` baseline (`-r 3`) / `31.66` no-alloc /
 `33.12` t/s. The fold appeared to cost ~8-13% versus no-alloc only in those
 runs.
 
-Working tree follow-up (uncommitted, `ggml/src/ggml-sycl/fattn-tile.hpp`):
+`fa1803724` (`sycl : optimize Inkling2 folded relbias in flash attention`):
 `flash_attn_tile_iter` now caches per-column `Rcur` in registers for
 `n_rel == 16`, prefetches table rows and caches raw mask offsets before KQ
 compute, and has a dedicated `cpw == 1` path for both KV positions.
@@ -1212,7 +1217,10 @@ compute, and has a dedicated `cpw == 1` path for both KV positions.
 the folded bias inputs. Paired `-r 3` hybrid q4_0 `-fa on` pp1024 runs
 measured 46.2-47.5 t/s with the fold versus 44.5-46.4 t/s with
 `GGML_SYCL_INKLING2_FA_BIAS=0`; `SYCL0 compute` stayed 267.16 MiB. Paired
-one-chunk q4 PPL measured `3.7708` vs `3.7403`. Logs:
+one-chunk q4 PPL measured `3.7708` vs `3.7403`. Other sizes were not
+A/B-tested against `GGML_SYCL_INKLING2_FA_BIAS=0`; the README tables were
+refreshed at `fa1803724` in `eb38046ad` (logs
+`/tmp/opencode/readme_refresh_*`). Logs:
 `/tmp/opencode/ab_pp1024_*`, `ppl_final_*`, `ppl_ncols6_*`,
 `ppl_relbias_noalloc_faoff2.*`, `ppl_relbias_fix2_q4.*`,
 `bench_faoff_fix2.*`, `bench_relbias_fix2_pp1024.*`,
@@ -1261,7 +1269,7 @@ because of kernel rounding and one-chunk noise.
 | Float B pack for Q8_0 down | rejected post-head: 42.11 vs 43.09 (slower) | - |
 | Fused wider gate_up with F16 activation cache | left opt-in: 42.41 vs 43.14 (slower); tiny gate_up fused default grouped in `eede54100` | - |
 | Post-scheduler SYCL relbias no-alloc pass | done in `0d4dfd9f0`: pp1024 `SYCL0 compute` 408.34 -> 267.16 MiB; pp2048 601.34 -> 333.16 MiB; PPL rechecked | - |
-| SYCL relbias FA bias fold | done in `4136ae894`: final F16 mask no-alloc; pp2048 `SYCL0 compute` 333.16 -> 280.16 MiB; working-tree TILE prefetch/cache + 3-head GQA fix made pp1024 A/B faster than disabled with unchanged memory; other sizes and logits checks still open | - |
+| SYCL relbias FA bias fold | done in `4136ae894`: final F16 mask no-alloc; pp2048 `SYCL0 compute` 333.16 -> 280.16 MiB; `fa1803724` TILE prefetch/cache + 3-head GQA grouping made pp1024 A/B faster than disabled with unchanged memory; README refreshed in `eb38046ad`; other sizes A/B and logits checks still open | - |
 | Gate_up per-expert src1 gather (small buffer instead of 72 MiB staging) | done; buffer residency win, clock neutral | - |
 | 64x64 fused tile with 256 threads | rejected: 39.38 vs 41.44 off (slower) | - |
 | Partial half2 accumulation (widen every 4 or 8 K) for the fused tile | rejected: neutral (40.89 vs 40.78), accuracy risk | - |
@@ -1280,7 +1288,7 @@ because of kernel rounding and one-chunk noise.
 | RELBIAS head-shared table loads + masked softmax exp skip | done in `38229340d` | - |
 | Dense weight F16 cache trial | rejected: 54.52 vs 56.92 t/s, memory pressure; reverted | - |
 | Compact gate_up F16 | assessed: worse net traffic without F16 GEMM dst; not implemented | - |
-| Hybrid GPU prefill / CPU decode with shared KV/recurrent cache | committed as `569bcbee4`; fixes `3ab9625fa`; cleanups `f471b5924` / `182b8b6ec`; OpenMP main-thread affinity restore `718c96ecf` (combined `-p ... -n ...` and multi-size decode runs now complete); hybrid decode CPU default on in `9f225d657` (conflicting stream/op-offload flags need the explicit opt-out); README hybrid `-r 3` table refreshed as `070a90b73` (pp512 46.6 `-fa off` / 39.1 `-fa on`, tg32/tg128 in README); CPU fusion overlap fix `6caa0b1c9`; one-chunk quantized-KV PPL on `docs/development/ppl.txt` and llama-cli multi-turn work; quantized-KV logits/other texts, `kv_unified` fallback, and server/parallel decode remain open | - |
+| Hybrid GPU prefill / CPU decode with shared KV/recurrent cache | committed as `569bcbee4`; fixes `3ab9625fa`; cleanups `f471b5924` / `182b8b6ec`; OpenMP main-thread affinity restore `718c96ecf` (combined `-p ... -n ...` and multi-size decode runs now complete); hybrid decode CPU default on in `9f225d657` (conflicting stream/op-offload flags need the explicit opt-out); current README hybrid `-r 3` tables refreshed at `fa1803724` in `eb38046ad` (pp512 49.1 `-fa off` / 40.6 `-fa on`, q4_0 table and tg32/tg128 in README); CPU fusion overlap fix `6caa0b1c9`; one-chunk quantized-KV PPL on `docs/development/ppl.txt` and llama-cli multi-turn work; quantized-KV logits/other texts, `kv_unified` fallback, and server/parallel decode remain open | - |
 
 The audit leaves these scalar on purpose: the plain unary ops
 (sigmoid/log/clamp), `scale_f32`, and `k_sum_rows_f32`; `CTRL_NORM` is dead.
@@ -1313,14 +1321,18 @@ reachable without XMX or a better GEMM kernel.
   `f339f9823` did not change the default path (`7a2fed4f3` gave one pp1024 at
   40.58 t/s). The K-slice is now default with F32/F16 src1 for experts above
   `GGML_SYCL_GATEUP_KSLICE_MIN_N` (default 256 in `38229340d`;
-  `GGML_SYCL_GATEUP_KSLICE=0` disables it); the README hybrid table was
-  refreshed at `182b8b6ec` / `070a90b73` (`-r 3`, `-fa off` pp128/256/512/1024/2048/
-  `-ub 2048` `21.8`/`35.3`/`46.6`/`57.7`/`55.6`/`59.1`, `-fa on`
-  `19.7`/`30.1`/`39.1`/`46.9`/`41.6`/`45.9` t/s plus `tg32`/`tg128`; the
-  previous `eede54100` table was `22.4`/`34.8`/`45.7`/`56.7`/`54.5`/`58.0`
-  and `21.3`/`32.3`/`39.5`/`46.4`/`41.3`/`44.6`; the previous `794a8fdd8`
-  table was `39.1`/`49.5`/`45.9`/`48.0` and `34.6`/`42.5`/`37.3`/`40.7`),
-  and the K-slice pair adds +1.2-1.3% at pp512/pp1024. The follow-up
+  `GGML_SYCL_GATEUP_KSLICE=0` disables it); the current README hybrid tables
+  were refreshed at `fa1803724` / `eb38046ad` (`-r 3`, `-fa off`
+  pp128/256/512/1024/2048/`-ub 2048`
+  `24.5`/`37.8`/`49.1`/`59.8`/`58.2`/`63.2`, `-fa on`
+  `23.8`/`34.0`/`40.6`/`46.8`/`40.8`/`44.5` t/s, plus q4_0 KV and
+  `tg32`/`tg128`). The previous `182b8b6ec` table was
+  `21.8`/`35.3`/`46.6`/`57.7`/`55.6`/`59.1` and
+  `19.7`/`30.1`/`39.1`/`46.9`/`41.6`/`45.9`; the earlier `eede54100` table
+  was `22.4`/`34.8`/`45.7`/`56.7`/`54.5`/`58.0` and
+  `21.3`/`32.3`/`39.5`/`46.4`/`41.3`/`44.6`; the previous `794a8fdd8` table
+  was `39.1`/`49.5`/`45.9`/`48.0` and `34.6`/`42.5`/`37.3`/`40.7`. The
+  K-slice pair adds +1.2-1.3% at pp512/pp1024. The follow-up
   `38229340d` measured `-r 3 -fa off` pp512/pp1024 `46.67`/`58.38` t/s
   before the hybrid table refresh. The `794a8fdd8` `-r 1`
   reference is pp512/pp1024 `39.48`/`49.78` t/s `-fa off` and pp1024 `41.99`
@@ -1331,7 +1343,7 @@ reachable without XMX or a better GEMM kernel.
   README head run at that commit measured `42.96 +/- 0.17` t/s at pp1024 (`-r 3 -fa off`)
   and `38.08 +/- 0.17` t/s at pp512. An earlier cleaned-build run during host
   drift measured `41.74 +/- 0.12` t/s at pp1024.
-- Same pp512 FA off has ranged 31.4-46.7 t/s across sessions. The pp1024
+- Same pp512 FA off has ranged 31.4-49.1 t/s across sessions. The pp1024
   numbers drift by 1-2 t/s between sessions.
 - The GPU starts near 1.2 GHz / 12-13 W and settles around 1.0 GHz / 8 W at
   the package PL1. The first rep is a boost sample, the longer pp2048 rows
@@ -1375,9 +1387,10 @@ reachable without XMX or a better GEMM kernel.
 - Hybrid CPU decode is the default since `9f225d657` and still pins the full
   ring; on this 7.5 GiB host the CPU decode speed is below the CPU-only
   warm-cache range because the pinned ring and model compete for RAM
-  (`tg32`/`tg128` README rows were measured in separate invocations before the
-  `718c96ecf` affinity fix; combined `-p ... -n ...` and `-n 32,128` runs now
-  complete normally). Passing `--no-stream-weights` or `--op-offload` (or
+  (the current `tg32`/`tg128` README rows were measured in combined
+  `-p 0 -n 32,128` runs at `fa1803724`; before the `718c96ecf` affinity fix
+  they had been measured in separate invocations). Passing
+  `--no-stream-weights` or `--op-offload` (or
   `--stream-weights 0`/`-opo 1`) requires `--no-hybrid-decode-cpu` in common
   tools or `--hybrid-decode-cpu 0` in `llama-bench`. Short prompts
   pay the full ring fill (`pp24` 0.35 t/s in the initial pass);

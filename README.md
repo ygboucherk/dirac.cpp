@@ -139,9 +139,8 @@ The ring is 1221.70 MiB in every run; the total grows with the compute
 buffers. Non-reclaimable is the ring plus the pinned host and device compute and
 context buffers, excluding the mmap model (`CPU_Mapped`). The host has 7.5 GiB
 of RAM, so the model stays mmap-backed and the runs remain sensitive to memory
-pressure. Repeat runs spread by up to about +/-1.3 t/s for prefill in this set
-(pp2048 FA off is the noisiest); hybrid CPU decode is more variable (tg32
-reached +/-1.4 t/s).
+pressure. Repeat runs spread by up to about +/-0.8 t/s for prefill in this
+refreshed set; hybrid CPU decode is more variable (tg32 reached +/-1.2 t/s).
 Across sessions the same pp512 FA off test has ranged 31.4-49.1 t/s, so
 compare configurations back to back. The first rep of a run is a boost sample;
 airflow/fan and the package power limit set the sustained clock, so prefer
