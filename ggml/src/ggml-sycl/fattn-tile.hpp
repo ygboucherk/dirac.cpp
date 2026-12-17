@@ -57,6 +57,7 @@ static constexpr uint32_t ggml_sycl_fattn_tile_get_config_fp16(const int DKQ, co
 
     GGML_SYCL_FATTN_TILE_CONFIG_CASE(128, 128,  2,  64, 2,  64,  64)
     GGML_SYCL_FATTN_TILE_CONFIG_CASE(128, 128,  4, 128, 2,  64,  64)
+    GGML_SYCL_FATTN_TILE_CONFIG_CASE(128, 128,  6, 192, 2,  64,  64)
     GGML_SYCL_FATTN_TILE_CONFIG_CASE(128, 128,  8, 256, 2,  64,  64)
     GGML_SYCL_FATTN_TILE_CONFIG_CASE(128, 128, 16, 256, 2,  64,  64)
     GGML_SYCL_FATTN_TILE_CONFIG_CASE(128, 128, 32, 256, 2,  64,  64)
@@ -120,6 +121,7 @@ static constexpr uint32_t ggml_sycl_fattn_tile_get_config_fp32(const int DKQ, co
 
     GGML_SYCL_FATTN_TILE_CONFIG_CASE(128, 128,  2, 128, 3,  64,  64)
     GGML_SYCL_FATTN_TILE_CONFIG_CASE(128, 128,  4, 128, 3,  32, 128)
+    GGML_SYCL_FATTN_TILE_CONFIG_CASE(128, 128,  6, 192, 2,  64,  64)
     GGML_SYCL_FATTN_TILE_CONFIG_CASE(128, 128,  8, 128, 3,  64, 128)
     GGML_SYCL_FATTN_TILE_CONFIG_CASE(128, 128, 16, 128, 3,  32, 128)
     GGML_SYCL_FATTN_TILE_CONFIG_CASE(128, 128, 32, 256, 2,  64,  64)
@@ -431,6 +433,7 @@ static __dpct_inline__ void flash_attn_tile_iter(T_vec_dot * const Q_tmp,
                                                  const int         col_Q_0,
                                                  const int         head0,
                                                  const ggml_sycl_fattn_bias bias,
+                                                 const sycl::float4 * cur_cache,
                                                  float *           KQ_max_new_shared) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     constexpr int cpy_nb   = ggml_sycl_get_max_cpy_bytes();
@@ -458,6 +461,36 @@ static __dpct_inline__ void flash_attn_tile_iter(T_vec_dot * const Q_tmp,
 
     float KQ_acc[nbatch_fa/(np*warp_size) * cpw] = {0.0f}; // Accumulators for KQ matrix multiplication.
 
+    // prefetch the folded bias table rows before KQ compute
+    constexpr int n_iKQ = nbatch_fa / (np * warp_size);
+    int off_cache[(cpw == 1) ? n_iKQ : 1];
+    sycl::half raw_cache[(cpw == 1) ? n_iKQ : 1];
+    if constexpr (cpw == 1) {
+        if (bias.tab) {
+            const int jc = item_ct1.get_local_id(1) / np;
+            const int j = fastmodulo(col_Q_0 + jc / ncols2, ne01);
+            const int32_t * pos_row = bias.pos + (int64_t) j * bias.pos_s1;
+            const sycl::half * mask_row = bias.mask + (int64_t) j * bias.mask_s1;
+#pragma unroll
+            for (int k = 0; k < n_iKQ; ++k) {
+                const int i_KQ = k * np * warp_size + (item_ct1.get_local_id(1) % np) * warp_size +
+                                 item_ct1.get_local_id(2);
+                if (!oob_check || i_KQ < k_VKQ_sup) {
+                    const int kv = k_VKQ_0 + i_KQ;
+                    const int off = sycl::min(sycl::max(pos_row[kv], 0), bias.n_rows - 1);
+                    off_cache[k] = off;
+                    raw_cache[k] = mask_row[kv];
+                    const char * p = (const char *) (bias.tab + (int64_t) off * bias.tab_s1);
+                    sycl::ext::oneapi::experimental::prefetch(p,
+                        sycl::ext::oneapi::experimental::properties{ sycl::ext::oneapi::experimental::prefetch_hint_L1 });
+                } else {
+                    off_cache[k] = 0;
+                    raw_cache[k] = sycl::half(0.0f);
+                }
+            }
+        }
+    }
+
     // KQ = K @ Q matrix multiplication:
     constexpr int nbatch_K_last = DKQ % nbatch_K;
 #pragma unroll
@@ -474,57 +507,104 @@ static __dpct_inline__ void flash_attn_tile_iter(T_vec_dot * const Q_tmp,
     // Apply logit softcap + mask, update KQ_max:
 #pragma unroll
     for (int jc0 = 0; jc0 < cpw; ++jc0) {
-        const int j = fastmodulo(col_Q_0 + (jc0 + (item_ct1.get_local_id(1) / np) * cpw) / ncols2, ne01);
+        const int jc = jc0 + (item_ct1.get_local_id(1) / np) * cpw;
+        const int j = fastmodulo(col_Q_0 + jc / ncols2, ne01);
+        const int head = head0 + jc % ncols2;
+        const int32_t * pos_row = bias.tab ? bias.pos + (int64_t) j * bias.pos_s1 : nullptr;
+        const float * cur_col = bias.tab && !(cpw == 1 && bias.n_rel == 16)
+            ? bias.cur + (int64_t) head * bias.cur_s1 + (int64_t) j * bias.cur_s2 : nullptr;
 
+        if (bias.tab && cpw == 1 && bias.n_rel == 16) {
+            float mask_vals[n_iKQ];
 #pragma unroll
-        for (int i_KQ_0 = 0; i_KQ_0 < nbatch_fa; i_KQ_0 += np*warp_size) {
-            const int i_KQ = i_KQ_0 + (item_ct1.get_local_id(1) % np) * warp_size + item_ct1.get_local_id(2);
+            for (int k = 0; k < n_iKQ; ++k) {
+                const int i_KQ = k * np * warp_size + (item_ct1.get_local_id(1) % np) * warp_size +
+                                 item_ct1.get_local_id(2);
+#if defined(SYCL_FAST_FP16) && !defined(GGML_SYCL_F16)
+                KQ_acc[k] *= 4.0f;
+#endif
+                if (use_logit_softcap) {
+                    KQ_acc[k] = logit_softcap * sycl::tanh((float) KQ_acc[k]);
+                }
+                if (!oob_check || i_KQ < k_VKQ_sup) {
+                    const float * tab_row = bias.tab + (int64_t) off_cache[k] * bias.tab_s1;
+                    sycl::float4 b4 = *reinterpret_cast<const sycl::float4 *>(tab_row + 0) * cur_cache[0];
+                    b4 += *reinterpret_cast<const sycl::float4 *>(tab_row +  4) * cur_cache[1];
+                    b4 += *reinterpret_cast<const sycl::float4 *>(tab_row +  8) * cur_cache[2];
+                    b4 += *reinterpret_cast<const sycl::float4 *>(tab_row + 12) * cur_cache[3];
+                    const float sum = b4.x() + b4.y() + b4.z() + b4.w();
+                    const float raw = static_cast<float>(raw_cache[k]);
+                    mask_vals[k] = static_cast<float>(static_cast<sycl::half>(sum + raw));
+                } else {
+                    mask_vals[k] = 0.0f;
+                }
+            }
+#pragma unroll
+            for (int k = 0; k < n_iKQ; ++k) {
+                const int i_KQ = k * np * warp_size + (item_ct1.get_local_id(1) % np) * warp_size +
+                                 item_ct1.get_local_id(2);
+                if (!oob_check || i_KQ < k_VKQ_sup) {
+                    KQ_acc[k] += slope * mask_vals[k];
+                    KQ_max_new[jc0] =
+                        sycl::fmax((float) KQ_max_new[jc0],
+                                   (float) (KQ_acc[k] + FATTN_KQ_MAX_OFFSET));
+                }
+            }
+        } else {
+#pragma unroll
+            for (int i_KQ_0 = 0; i_KQ_0 < nbatch_fa; i_KQ_0 += np*warp_size) {
+                const int i_KQ = i_KQ_0 + (item_ct1.get_local_id(1) % np) * warp_size + item_ct1.get_local_id(2);
 
 #if defined(SYCL_FAST_FP16) && !defined(GGML_SYCL_F16)
-            // Without the v_dot2_f32_f16 instruction there is a higher risk of numerical overflow in the KQ calculation.
-            // Therefore, scale down Q values and apply the inverse scale the FP32 KQ values afterwards again.
-            KQ_acc[i_KQ_0/(np*warp_size)*cpw + jc0] *= 4.0f;
+                // Without the v_dot2_f32_f16 instruction there is a higher risk of numerical overflow in the KQ calculation.
+                // Therefore, scale down Q values and apply the inverse scale the FP32 KQ values afterwards again.
+                KQ_acc[i_KQ_0/(np*warp_size)*cpw + jc0] *= 4.0f;
 #endif // defined(SYCL_FAST_FP16) && !defined(GGML_SYCL_F16)
 
-            if (use_logit_softcap) {
-                KQ_acc[(i_KQ_0 / (np * warp_size)) * cpw + jc0] =
-                    logit_softcap * sycl::tanh((float) KQ_acc[(i_KQ_0 / (np * warp_size)) * cpw + jc0]);
-            }
-
-            if (!oob_check || i_KQ < k_VKQ_sup) {
-                float mask_val = 0.0f;
-                if (bias.tab) {
-                    const int kv = k_VKQ_0 + i_KQ;
-                    const int32_t * pos_row = bias.pos + (int64_t) j * bias.pos_s1;
-                    const int off = sycl::min(sycl::max(pos_row[kv], 0), bias.n_rows - 1);
-                    const float * tab_row = bias.tab + (int64_t) off * bias.tab_s1;
-                    const float * cur_col = bias.cur + (int64_t) head0 * bias.cur_s1 + (int64_t) j * bias.cur_s2;
-                    sycl::float4 b4(0.0f);
-                    int r = 0;
-                    for (; r + 4 <= bias.n_rel; r += 4) {
-                        b4 += *reinterpret_cast<const sycl::float4 *>(tab_row + r) *
-                              *reinterpret_cast<const sycl::float4 *>(cur_col + r);
-                    }
-                    float sum = b4.x() + b4.y() + b4.z() + b4.w();
-                    for (; r < bias.n_rel; ++r) {
-                        sum += tab_row[r] * cur_col[r];
-                    }
-                    const float raw = sycl::vec<sycl::half, 1>(bias.mask[(int64_t) j * bias.mask_s1 + kv])
-                                          .convert<float, sycl::rounding_mode::automatic>()[0];
-                    mask_val = sycl::vec<sycl::half, 1>(sum + raw)
-                                   .convert<float, sycl::rounding_mode::automatic>()[0];
-                } else if (ncols2 > 1 || mask) {
-                    mask_val = sycl::vec<sycl::half, 1>(mask[j * stride_mask + k_VKQ_0 + i_KQ])
-                                   .convert<float, sycl::rounding_mode::automatic>()[0];
+                if (use_logit_softcap) {
+                    KQ_acc[(i_KQ_0 / (np * warp_size)) * cpw + jc0] =
+                        logit_softcap * sycl::tanh((float) KQ_acc[(i_KQ_0 / (np * warp_size)) * cpw + jc0]);
                 }
-                KQ_acc[(i_KQ_0 / (np * warp_size)) * cpw + jc0] += slope * mask_val;
 
-                KQ_max_new[jc0] =
-                    sycl::fmax((float) KQ_max_new[jc0],
-                               (float) (KQ_acc[(i_KQ_0 / (np * warp_size)) * cpw + jc0] + FATTN_KQ_MAX_OFFSET));
+                if (!oob_check || i_KQ < k_VKQ_sup) {
+                    float mask_val = 0.0f;
+                    if (bias.tab) {
+                        const int kv = k_VKQ_0 + i_KQ;
+                        int off;
+                        sycl::half raw_h;
+                        if constexpr (cpw == 1) {
+                            const int k = i_KQ_0 / (np * warp_size);
+                            off = off_cache[k];
+                            raw_h = raw_cache[k];
+                        } else {
+                            off = sycl::min(sycl::max(pos_row[kv], 0), bias.n_rows - 1);
+                            raw_h = bias.mask[(int64_t) j * bias.mask_s1 + kv];
+                        }
+                        const float * tab_row = bias.tab + (int64_t) off * bias.tab_s1;
+                        sycl::float4 b4(0.0f);
+                        int r = 0;
+                        for (; r + 4 <= bias.n_rel; r += 4) {
+                            b4 += *reinterpret_cast<const sycl::float4 *>(tab_row + r) *
+                                  *reinterpret_cast<const sycl::float4 *>(cur_col + r);
+                        }
+                        float sum = b4.x() + b4.y() + b4.z() + b4.w();
+                        for (; r < bias.n_rel; ++r) {
+                            sum += tab_row[r] * cur_col[r];
+                        }
+                        const float raw = static_cast<float>(raw_h);
+                        mask_val = static_cast<float>(static_cast<sycl::half>(sum + raw));
+                    } else if (ncols2 > 1 || mask) {
+                        mask_val = sycl::vec<sycl::half, 1>(mask[j * stride_mask + k_VKQ_0 + i_KQ])
+                                       .convert<float, sycl::rounding_mode::automatic>()[0];
+                    }
+                    KQ_acc[(i_KQ_0 / (np * warp_size)) * cpw + jc0] += slope * mask_val;
+
+                    KQ_max_new[jc0] =
+                        sycl::fmax((float) KQ_max_new[jc0],
+                                   (float) (KQ_acc[(i_KQ_0 / (np * warp_size)) * cpw + jc0] + FATTN_KQ_MAX_OFFSET));
+                }
             }
         }
-
         KQ_max_new[jc0] = warp_reduce_max<warp_size>(KQ_max_new[jc0]);
     }
 
@@ -882,6 +962,18 @@ static void flash_attn_tile(const char *  Q,
         }
     }
 
+    sycl::float4 cur_cache[4];
+    if (bias.tab && cpw == 1 && bias.n_rel == 16) {
+        const int jc = item_ct1.get_local_id(1) / np;
+        const int j = fastmodulo(col_Q_0 + jc / ncols2, ne01);
+        const int c = jc % ncols2;
+        const float * cur_col = bias.cur + (int64_t) (head0 + c) * bias.cur_s1 + (int64_t) j * bias.cur_s2;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            cur_cache[r] = *reinterpret_cast<const sycl::float4 *>(cur_col + 4 * r);
+        }
+    }
+
     item_ct1.barrier(sycl::access::fence_space::local_space);
 
     // Main loop over KV cache:
@@ -894,7 +986,7 @@ static void flash_attn_tile(const char *  Q,
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap,
                                  oob_check>(Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K2,
                                             stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
-                                            head0, bias, KQ_max_new_shared);
+                                            head0, bias, cur_cache, KQ_max_new_shared);
             k_VKQ_0 += item_ct1.get_group_range(1) * nbatch_fa;
         }
         if (k_VKQ_0 < k_VKQ_max) {
@@ -902,7 +994,7 @@ static void flash_attn_tile(const char *  Q,
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap,
                                  oob_check>(Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K2,
                                             stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
-                                            head0, bias, KQ_max_new_shared);
+                                            head0, bias, cur_cache, KQ_max_new_shared);
         }
     } else {
         // Branch without out-of-bounds checks.
@@ -913,7 +1005,7 @@ static void flash_attn_tile(const char *  Q,
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap,
                                  oob_check>(Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K2,
                                             stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
-                                            head0, bias, KQ_max_new_shared);
+                                            head0, bias, cur_cache, KQ_max_new_shared);
         }
     }
 
@@ -1219,6 +1311,21 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_sycl_context & ctx, ggm
     }
 
     if constexpr (DV <= 256) {
+        if constexpr (DKQ == 128 && DV == 128 && !use_logit_softcap) {
+            // group the 3 GQA heads of Inkling2 so they share the folded bias inputs
+            if (dst->src[6] != nullptr && Q->ne[1] >= 32 && gqa_ratio % 3 == 0) {
+                const int id        = ggml_sycl_get_device();
+                const int cc        = ggml_sycl_info().devices[id].cc;
+                const int warp_size = WARP_32_SIZE;
+                constexpr int cols_per_block = 6;
+                const int nwarps    = ggml_sycl_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
+                const int nbatch_fa = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
+                launch_fattn<DV, cols_per_block / 3, 3,
+                    flash_attn_tile<DKQ, DV, cols_per_block / 3, 3, false, warp_size>, warp_size>
+                    (ctx, dst, nwarps, 0, nbatch_fa, true, true, false);
+                return;
+            }
+        }
         if (use_gqa_opt && gqa_ratio % 8 == 0) {
             launch_fattn_tile_switch_ncols1<DKQ, DV, 8, use_logit_softcap>(ctx, dst);
             return;

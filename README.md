@@ -103,9 +103,11 @@ also removes the final per-head F16 mask. Hybrid q4_0 `-fa on` `SYCL0 compute`
 went from 408.34 to 267.16 MiB at pp1024 (the fold is absorbed by another
 peak there) and from 601.34 to 333.16 to 280.16 MiB at pp2048. The memory
 columns are therefore upper bounds for the current build; the throughput
-columns were not refreshed, and single `-r 1` runs on a busy host indicated
-the FA fold may reduce prefill throughput by roughly 8-13% versus no-alloc
-only. See `docs/development/inkling2-sycl-handoff.md` for the A/B caveat.
+columns were not refreshed. After the TILE bias prefetch/cache and 3-head GQA
+grouping fix, paired `-r 3` hybrid q4_0 `-fa on` pp1024 runs measured the fold
+at 46.2-47.5 t/s versus 44.5-46.4 t/s with `GGML_SYCL_INKLING2_FA_BIAS=0`,
+with `SYCL0 compute` unchanged at 267.16 MiB; other sizes were not
+re-measured. See `docs/development/inkling2-sycl-handoff.md` for details.
 
 The `38229340d` pass adds byte-balanced chunked ring fill, narrow tiny-expert
 tile buckets, gate_up K-slice default `> 256` rows, one 4D GQA matmul, shared

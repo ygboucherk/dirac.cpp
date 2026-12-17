@@ -12,7 +12,8 @@ OpenMP main-thread affinity fix `718c96ecf`, the affinity docs audits
 `26c335580` and `3f6b0b0fd`, the hybrid default-on change `9f225d657`, the
 reverts `457e6144a` and `a101581db`, the CPU Inkling2 fusion overlap fix
 `6caa0b1c9`, the SYCL relbias no-alloc pass `0d4dfd9f0`, and the SYCL
-relbias FA fold `4136ae894` on branch `longer-contexts`. The kept and
+relbias FA fold `4136ae894` on branch `longer-contexts`, plus an uncommitted
+TILE bias throughput fix in `ggml/src/ggml-sycl/fattn-tile.hpp`. The kept and
 reverted changes, current cleanup details, FA/quantized-KV validation,
 affinity-fix validation, default-on validation, measurements, logs,
 snapshots, build commands, and next steps are below. The session history is in
@@ -101,9 +102,12 @@ READMEs list the current CLI/bench options. Nothing has been pushed.
    The relbias no-alloc rebuild (`ac9772de2 (12826)`) changed
    `libggml-sycl.so.1.0.0` to
    `58068b82c5ca0c0885d850e4b567e94507186823e0b207b4ccd98e71e99219cf`.
-   The current relbias FA-fold build (linked before `4136ae894`, reporting
-   `0d4dfd9f0 (12827)`) changes `libggml-sycl.so.1.0.0` to
-   `cba402652731576e7339660e4b66214640985f507d70fbf31307e7f0bd8ae4d2`;
+   The relbias FA-fold build (linked before `4136ae894`, reporting
+   `0d4dfd9f0 (12827)`) changed `libggml-sycl.so.1.0.0` to
+   `cba402652731576e7339660e4b66214640985f507d70fbf31307e7f0bd8ae4d2`.
+   The current working-tree TILE bias fix build reports `5be73d458 (12829)`
+   and changes `libggml-sycl.so.1.0.0` to
+   `8bc0408c8529613c50cd95d17ec5cd65678a9452772e3fb84d1e936d6fe21700`;
    `libggml-cpu.so.1.0.0` and `libllama.so.1.0.0` remain
    `9c654278a044ec7515ddfd0e4ae02888832b43bcb0c7fdce0abd3c0383a8c4c3`
    and `324510b1ca2bc5b6d34a6fa8dffc7791e2e94448670c5c8a67c3a17bd3bb8ad4`.
@@ -228,9 +232,9 @@ READMEs list the current CLI/bench options. Nothing has been pushed.
 - Ring: 3 slots, depth 2, 1221.70 MiB `SYCL0_shared`, direct fill.
 - The quantized-KV benchmark build reported `03f428f6d (12825)`;
   the subsequent relbias no-alloc build reported `ac9772de2 (12826)`, and
-  the current relbias FA-fold build reports `0d4dfd9f0 (12827)` for
-  `llama-bench`, `llama-cli`, and `llama-perplexity` (linked before
-  `4136ae894` was committed).
+  the relbias FA-fold build reported `0d4dfd9f0 (12827)`; the current
+  working-tree TILE bias fix build reports `5be73d458 (12829)` for
+  `llama-bench` and `llama-perplexity`.
   The original hybrid benchmark tables in README were measured at
   `182b8b6ec` (build stamp `182b8b6ec (12808)`); the quantized-KV README table
   was measured at `03f428f6d (12825)`. Earlier validation builds reported
@@ -713,13 +717,27 @@ commands show the equivalent separate `-fa off`/`-fa on` invocations.
   | pp1024 | 46.3 | 44.23 | 40.63 |
   | pp2048 | 41.1 | 38.29 | 33.12 |
 
-  The fold appears to cost roughly 8-13% versus no-alloc-only in those noisy
+  The fold appeared to cost roughly 8-13% versus no-alloc-only in those noisy
   single runs, likely from doing the 16-term table/Rcur dot per attention
-  score inside TILE instead of reading one F16 mask value. Require a quiet-host
-  `-r 3` A/B with `GGML_SYCL_INKLING2_FA_BIAS=0` before treating that as final.
-- Docs updated for `4136ae894`: README memory caveat, streaming notes,
-  SYCL kernel notes, session history/remaining-work table, and this handoff.
-  Logs: `/tmp/opencode/bench_fa_bias_pp*.{out,err}`,
+  score inside TILE instead of reading one F16 mask value.
+- Working-tree throughput fix (uncommitted, `ggml/src/ggml-sycl/fattn-tile.hpp`):
+  the first paired `-r 3` pp1024 check still showed ~4% slower than
+  `GGML_SYCL_INKLING2_FA_BIAS=0` (`40.98/41.70` vs `43.16/43.06` t/s).
+  TILE now caches per-column `Rcur` in registers when `n_rel == 16`,
+  prefetches table rows and caches raw mask offsets before KQ compute, and
+  uses a dedicated `cpw == 1` path for both KV positions.
+  `launch_fattn_tile_switch_ncols2` groups the 3 GQA heads of Inkling2
+  (`ncols=6`, 2 tokens x 3 heads) for fused head-dim-128
+  `gqa_ratio % 3 == 0` calls so they share the folded bias inputs.
+  Final paired `-r 3` pp1024 runs: `46.73` t/s fold vs `44.45` t/s disabled;
+  earlier fix pairs `47.06/47.52` vs `46.16/46.39` t/s (host load varied).
+  `SYCL0 compute` stayed `267.16 MiB` at pp1024. Paired one-chunk q4 PPL:
+  `3.7708` fold vs `3.7403` disabled (same ~0.03 offset as before).
+  Logs: `/tmp/opencode/ab_pp1024_*`, `ppl_final_*`, `ppl_ncols6_*`,
+  `build_final_*`.
+- Docs updated for `4136ae894` and the throughput fix: README caveat,
+  streaming notes, SYCL kernel notes, session history/remaining-work table,
+  and this handoff. Logs: `/tmp/opencode/bench_fa_bias_pp*.{out,err}`,
   `ppl_fa_bias_*.{out,err}`, `comp_bias_*.{out,err}`,
   `build_fa_bias_final*.log`.
 
@@ -734,9 +752,9 @@ commands show the equivalent separate `-fa off`/`-fa on` invocations.
 3. q4_0 FA TILE K/V F16 staging scratch is 64 MiB at 16K; a native q4_0 TILE
    path could remove it.
 4. SYCL MoE compact expert-major buffers (~0.1-0.2 GiB estimated).
-5. If the FA-fold throughput regression is real, cache the per-token Rcur
-   vector and table rows in local memory/registers per TILE block rather than
-   recomputing/loading per score.
+5. FA-fold TILE bias prefetch/cache and 3-head GQA grouping are done in the
+   working tree (pp1024 faster than disabled with unchanged memory); other
+   sizes and deterministic logits equivalence remain open.
 
 ## Hybrid quantized KV perplexity (2026-12-16)
 
@@ -1137,13 +1155,9 @@ Runtime precautions:
      big down experts, big/mid gate_up, compact buffers, device-side MMID,
      `-fa on`, dense K-slice/control/attention.
 6. Relbias FA-fold (`4136ae894`) next steps:
-   - run a quiet-host `-r 3` prefill A/B of default vs
-     `GGML_SYCL_INKLING2_FA_BIAS=0` at pp256/512/1024/2048 to establish the
-     real throughput impact; the current single runs indicate ~8-13% slower
-     than no-alloc-only but were taken while the PC was in use;
-   - if the regression is confirmed, cache the per-token Rcur vector and
-     table rows in local memory/registers per TILE block;
+   - pp1024 is fixed in the working tree and now runs faster than
+     `GGML_SYCL_INKLING2_FA_BIAS=0` with unchanged memory; run pp256/512/2048
+     A/B next and refresh the measured tables;
    - run deterministic logits-level comparison / other-text PPL; one greedy
      completion A/B diverged after several tokens while PPL ranges overlapped;
-   - README and active docs now record the `4136ae894` memory/throughput
-     caveats; refresh the measured tables once the quiet-host A/B is done.
+   - commit the working-tree TILE bias fix and docs when approved.

@@ -1200,12 +1200,24 @@ other-text PPL remain open.
 Throughput indications (single `-r 1` runs while the PC was in use; not a clean
 A/B): hybrid q4_0 `-fa on` pp256 `33.4` baseline (`-r 3`) / `31.66` no-alloc /
 `32.0` fold; pp1024 `46.3` / `44.23` / `40.63`; pp2048 `41.1` / `38.29` /
-`33.12` t/s. The fold appears to cost ~8-13% versus no-alloc only in those
-runs; a quiet-host `-r 3` A/B with `GGML_SYCL_INKLING2_FA_BIAS=0` is needed.
-Logs: `/tmp/opencode/ppl_relbias_noalloc_faoff2.*`,
-`ppl_relbias_fix2_q4.*`, `bench_faoff_fix2.*`,
-`bench_relbias_fix2_pp1024.*`, `bench_fa_bias_pp*.{out,err}`,
-`ppl_fa_bias_*.{out,err}`, `comp_bias_*.{out,err}`.
+`33.12` t/s. The fold appeared to cost ~8-13% versus no-alloc only in those
+runs.
+
+Working tree follow-up (uncommitted, `ggml/src/ggml-sycl/fattn-tile.hpp`):
+`flash_attn_tile_iter` now caches per-column `Rcur` in registers for
+`n_rel == 16`, prefetches table rows and caches raw mask offsets before KQ
+compute, and has a dedicated `cpw == 1` path for both KV positions.
+`launch_fattn_tile_switch_ncols2` groups 3 GQA heads (`ncols=6`, 2 tokens x
+3 heads) for fused head-dim-128 `gqa_ratio % 3 == 0` calls so the heads share
+the folded bias inputs. Paired `-r 3` hybrid q4_0 `-fa on` pp1024 runs
+measured 46.2-47.5 t/s with the fold versus 44.5-46.4 t/s with
+`GGML_SYCL_INKLING2_FA_BIAS=0`; `SYCL0 compute` stayed 267.16 MiB. Paired
+one-chunk q4 PPL measured `3.7708` vs `3.7403`. Logs:
+`/tmp/opencode/ab_pp1024_*`, `ppl_final_*`, `ppl_ncols6_*`,
+`ppl_relbias_noalloc_faoff2.*`, `ppl_relbias_fix2_q4.*`,
+`bench_faoff_fix2.*`, `bench_relbias_fix2_pp1024.*`,
+`bench_fa_bias_pp*.{out,err}`, `ppl_fa_bias_*.{out,err}`,
+`comp_bias_*.{out,err}`.
 
 ## Hybrid quantized KV perplexity (2026-12-16)
 
@@ -1249,7 +1261,7 @@ because of kernel rounding and one-chunk noise.
 | Float B pack for Q8_0 down | rejected post-head: 42.11 vs 43.09 (slower) | - |
 | Fused wider gate_up with F16 activation cache | left opt-in: 42.41 vs 43.14 (slower); tiny gate_up fused default grouped in `eede54100` | - |
 | Post-scheduler SYCL relbias no-alloc pass | done in `0d4dfd9f0`: pp1024 `SYCL0 compute` 408.34 -> 267.16 MiB; pp2048 601.34 -> 333.16 MiB; PPL rechecked | - |
-| SYCL relbias FA bias fold | done in `4136ae894`: final F16 mask no-alloc; pp2048 `SYCL0 compute` 333.16 -> 280.16 MiB; prefill A/B and logits checks still open | - |
+| SYCL relbias FA bias fold | done in `4136ae894`: final F16 mask no-alloc; pp2048 `SYCL0 compute` 333.16 -> 280.16 MiB; working-tree TILE prefetch/cache + 3-head GQA fix made pp1024 A/B faster than disabled with unchanged memory; other sizes and logits checks still open | - |
 | Gate_up per-expert src1 gather (small buffer instead of 72 MiB staging) | done; buffer residency win, clock neutral | - |
 | 64x64 fused tile with 256 threads | rejected: 39.38 vs 41.44 off (slower) | - |
 | Partial half2 accumulation (widen every 4 or 8 K) for the fused tile | rejected: neutral (40.89 vs 40.78), accuracy risk | - |

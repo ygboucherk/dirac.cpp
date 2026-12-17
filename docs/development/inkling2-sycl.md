@@ -305,9 +305,14 @@ while `add_alloc_dep` keeps the external relbias sources alive until the fused
 node. When the chain feeds `FLASH_ATTN_EXT`, the final per-head F16 mask is
 also no-alloc and its bias is computed on the fly in the TILE kernel from
 `tab`/`Rcur`/`pos`/raw mask attached at FA `src[6..9]`; `GGML_SYCL_INKLING2_FA_BIAS=0`
-restores the materialized-mask path. This saves the 768 MiB mask at
-16K/ub1024 but may cost prefill throughput; see the no-alloc/FA-fold section
-in `inkling2-sycl-handoff.md`. The
+restores the materialized-mask path. TILE caches per-column `Rcur` in
+registers, prefetches table rows and caches raw mask offsets before KQ
+compute, and for fused `gqa_ratio % 3 == 0` head-dim-128 calls groups 3 Q
+heads (`ncols=6`) to share the folded bias inputs. This saves the 768 MiB
+mask at 16K/ub1024; paired pp1024 `-r 3` runs now put the fold at 46.2-47.5
+t/s versus 44.5-46.4 t/s with `GGML_SYCL_INKLING2_FA_BIAS=0` and unchanged
+267.16 MiB `SYCL0 compute`; other sizes were not re-measured. See the
+no-alloc/FA-fold section in `inkling2-sycl-handoff.md`. The
 SYCL topk-moe fusion now fires for the Inkling
 router, including the `exp_probs_b` routing bias: `SIGMOID -> RESHAPE ->
 ADD(bias) -> ARGSORT -> VIEW -> GET_ROWS` runs as one kernel that stores the

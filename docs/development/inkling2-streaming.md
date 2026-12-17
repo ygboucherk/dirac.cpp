@@ -196,10 +196,16 @@ The no-alloc pass rechecked hybrid `-fa off` one-chunk PPL at `3.4485` and
 q4_0 `-fa on` at `3.7383`; the FA fold's q4 PPL ranges overlapped with the
 disabled path (`3.78-3.80` vs `3.73-3.76` while the host was busy), and a
 greedy completion A/B diverged after several tokens, so logits-level
-equivalence and other-text PPL remain open. Single `-r 1` runs indicated a
-possible ~8-13% prefill-throughput cost versus no-alloc only; a quiet-host
-`-r 3` A/B with `GGML_SYCL_INKLING2_FA_BIAS=0` is still needed. The fold is
-retained because it removes the 768 MiB mask and its attention traffic.
+equivalence and other-text PPL remain open. Single `-r 1` runs first indicated
+a possible ~8-13% prefill-throughput cost versus no-alloc only. The TILE bias
+path now caches per-column `Rcur` in registers, prefetches table rows and
+caches raw mask offsets before KQ compute, and for fused head-dim-128
+`gqa_ratio % 3 == 0` calls groups 3 Q heads (`ncols=6`) to share the table/raw
+mask inputs. Paired `-r 3` hybrid q4_0 `-fa on` pp1024 runs measured 46.2-47.5
+t/s with the fold versus 44.5-46.4 t/s with `GGML_SYCL_INKLING2_FA_BIAS=0`,
+with `SYCL0 compute` unchanged at 267.16 MiB; other sizes were not
+re-measured. The fold is retained because it removes the 768 MiB mask and its
+attention traffic.
 
 One-chunk PPL on the frozen 4000-byte excerpt `docs/development/ppl.txt`
 (`-c 256 --chunks 1 -ngl 99 --stream-weights --hybrid-decode-cpu -t 10`,
@@ -220,7 +226,8 @@ differ by about 0.01-0.02 because of kernel rounding and one-chunk noise.
 The SYCL relbias no-alloc pass rechecked `-fa off` at `3.4485` and q4_0
 `-fa on` at `3.7383` (within the same variance). The FA-fold q4 runs ranged
 `3.78-3.80` with the fold and `3.73-3.76` with `GGML_SYCL_INKLING2_FA_BIAS=0`
-on a busy host; both ranges overlap and GPU logits are not bit-reproducible.
+on a busy host; the throughput-fix build measured `3.7708` vs `3.7403` in a
+paired run. Both ranges overlap and GPU logits are not bit-reproducible.
 Greedy and logits-level equivalence checks remain open.
 
 The current `-r 3` hybrid tables (including `tg32` and `tg128`) are in the
