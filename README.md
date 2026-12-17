@@ -4,8 +4,8 @@
 
 Full model (`Inkling-2-Mini-UD-IQ1_S.gguf`, 7.22 GiB, 26.07 B), one
 whole-layer ring (dense + experts), depth 2 (3 slots, 1221.70 MiB
-`SYCL0_shared`), measured at code `182b8b6ec` (the measurement binary reported
-build stamp `182b8b6ec (12808)`) with hybrid enabled
+`SYCL0_shared`), measured at code `fa1803724` (the measurement binary reported
+build stamp `fa1803724 (12830)`) with hybrid enabled
 (`--stream-weights 1 --hybrid-decode-cpu 1`; hybrid is default-on since
 `9f225d657`), the per-head flash-attention patch, and the 8-row llama-bench
 output cap, direct fill:
@@ -31,13 +31,15 @@ default when the width and type gates pass (`GGML_SYCL_GATEUP_KSLICE=0`
 disables it; unset or `=1` enables it; `GGML_SYCL_GATEUP_KSLICE_MIN_N`
 defaults to 256 rows); it supports F32 and F16 src1, so it
 engages with the F16 activation cache. The tables below are measured at code
-`182b8b6ec` (`-r 3`, hybrid enabled) and include the K-slice default (`4969c2a5a`), the attention/glue pass
+`fa1803724` (`-r 3`, hybrid enabled) and include the K-slice default (`4969c2a5a`), the attention/glue pass
 (`794a8fdd8`), the post-head gate_up F16 activation cache and compact MMID
-output folds (`722a43d4c`), and the `eede54100` pass: plain
+output folds (`722a43d4c`), the `eede54100` pass (plain
 `SOFT_MAX -> MUL_MAT` F16 fusion for `-fa off`, F16 relative-bias masks,
 RELBIAS `KV_TILE=16` with mask-tile skipping and vector stores, vec4 wide-row
 softmax sizing, one routed-row pre-gather per MMID, fused tiny/mid expert
-routes, and the grouped BN=16 tiny-expert launch. Rejected experiments
+routes, and the grouped BN=16 tiny-expert launch), and the SYCL relbias
+no-alloc pass (`0d4dfd9f0`), FA bias fold (`4136ae894`), and TILE bias
+prefetch/cache and 3-head GQA grouping fix (`fa1803724`). Rejected experiments
 (64x64/128x64/64-row tiles, K-split partial-buffer tile, float B pack, partial
 half2, direct row-map dst writes, batched oneDNN, 128x64/256 fused tile,
 128x64 f32 down tile, fast SITU math, exact MIX buckets, fused max-N 256/1024,
@@ -48,66 +50,65 @@ Flash attention off (`-fa off`):
 
 | test | t/s | non-reclaimable | total memory |
 |---|---:|---:|---:|
-| pp128 | 21.8 | 1333 MiB | 8726 MiB |
-| pp256 | 35.3 | 1382 MiB | 8775 MiB |
-| pp512 | 46.6 | 1568 MiB | 8961 MiB |
-| pp1024 | 57.7 | 2062 MiB | 9455 MiB |
-| pp2048 | 55.6 | 2598 MiB | 9991 MiB |
-| pp2048 -ub 2048 | 59.1 | 3586 MiB | 10979 MiB |
-| tg32 | 3.9 | 1304 MiB | 8697 MiB |
-| tg128 | 4.9 | 1333 MiB | 8726 MiB |
+| pp128 | 24.5 | 1333 MiB | 8726 MiB |
+| pp256 | 37.8 | 1379 MiB | 8772 MiB |
+| pp512 | 49.1 | 1532 MiB | 8925 MiB |
+| pp1024 | 59.8 | 1918 MiB | 9311 MiB |
+| pp2048 | 58.2 | 2250 MiB | 9643 MiB |
+| pp2048 -ub 2048 | 63.2 | 2890 MiB | 10283 MiB |
+| tg32 | 3.8 | 1304 MiB | 8697 MiB |
+| tg128 | 5.0 | 1333 MiB | 8726 MiB |
 
 Flash attention on (`-fa on`):
 
 | test | t/s | non-reclaimable | total memory |
 |---|---:|---:|---:|
-| pp128 | 19.7 | 1328 MiB | 8721 MiB |
-| pp256 | 30.1 | 1374 MiB | 8767 MiB |
-| pp512 | 39.1 | 1534 MiB | 8927 MiB |
-| pp1024 | 46.9 | 1925 MiB | 9318 MiB |
-| pp2048 | 41.6 | 2331 MiB | 9724 MiB |
-| pp2048 -ub 2048 | 45.9 | 3052 MiB | 10445 MiB |
-| tg32 | 3.8 | 1303 MiB | 8696 MiB |
-| tg128 | 4.3 | 1328 MiB | 8721 MiB |
+| pp128 | 23.8 | 1328 MiB | 8721 MiB |
+| pp256 | 34.0 | 1374 MiB | 8767 MiB |
+| pp512 | 40.6 | 1517 MiB | 8910 MiB |
+| pp1024 | 46.8 | 1796 MiB | 9189 MiB |
+| pp2048 | 40.8 | 2010 MiB | 9403 MiB |
+| pp2048 -ub 2048 | 44.5 | 2410 MiB | 9803 MiB |
+| tg32 | 4.1 | 1303 MiB | 8696 MiB |
+| tg128 | 5.5 | 1328 MiB | 8721 MiB |
 
-Compared with the earlier `eede54100` table (non-hybrid), the hybrid prefill
-rows are in the same range: `-fa off` pp512-1024 are 46.6/57.7 t/s (pp2048/
-`-ub 2048` 55.6/59.1), and `-fa on` pp512/1024 are 39.1/46.9 t/s (pp2048/
-`-ub 2048` 41.6/45.9). The remaining spread is consistent with the session
-thermal/power state, not a footprint change: the iGPU starts near 1.2 GHz /
-12-13 W and settles around 1.0 GHz / 8 W once the package reaches PL1. A
+Compared with the earlier `eede54100` table (non-hybrid), the refreshed
+hybrid prefill rows remain in the same range: `-fa off` pp512/1024 are
+49.1/59.8 t/s (pp2048/`-ub 2048` 58.2/63.2), and `-fa on` pp512/1024 are
+40.6/46.8 t/s (pp2048/`-ub 2048` 40.8/44.5). The remaining spread is
+consistent with the session thermal/power state, not a footprint change: the
+iGPU starts near 1.2 GHz / 12-13 W and settles around 1.0 GHz / 8 W once the
+package reaches PL1. A
 first run is a boost sample, a `-r 3` run mixes boost and sustained, and the
 longer pp2048 rows are the most sustained.
 
 Flash attention on with q4_0 KV (`-fa on -ctk q4_0 -ctv q4_0`, measured at
-build `03f428f6d (12825)`; same hybrid setup and `-r 3`):
+build `fa1803724 (12830)`; same hybrid setup and `-r 3`):
 
 | test | t/s | non-reclaimable | total memory |
 |---|---:|---:|---:|
-| pp128 | 23.0 | 1299 MiB | 8692 MiB |
-| pp256 | 33.4 | 1343 MiB | 8736 MiB |
-| pp512 | 39.9 | 1469 MiB | 8862 MiB |
-| pp1024 | 46.3 | 1803 MiB | 9196 MiB |
-| pp2048 | 41.1 | 2062 MiB | 9455 MiB |
-| pp2048 -ub 2048 | 44.4 | 2804 MiB | 10197 MiB |
-| tg32 | 3.4 | 1273 MiB | 8666 MiB |
-| tg128 | 4.7 | 1299 MiB | 8692 MiB |
+| pp128 | 23.8 | 1299 MiB | 8692 MiB |
+| pp256 | 34.2 | 1343 MiB | 8736 MiB |
+| pp512 | 40.5 | 1452 MiB | 8845 MiB |
+| pp1024 | 46.7 | 1661 MiB | 9054 MiB |
+| pp2048 | 40.6 | 1740 MiB | 9133 MiB |
+| pp2048 -ub 2048 | 44.2 | 2137 MiB | 9531 MiB |
+| tg32 | 4.2 | 1273 MiB | 8666 MiB |
+| tg128 | 5.6 | 1299 MiB | 8692 MiB |
 
 Quantized V requires `-fa on`; the table adds `-ctk q4_0 -ctv q4_0` to the
 hybrid commands above.
 
-The memory columns in the three tables above were measured before the SYCL
-relbias no-alloc and FA-fold passes. The no-alloc pass removes the skipped F32
+These three tables are refreshed at `fa1803724` with the SYCL relbias
+no-alloc and folded-bias passes. The no-alloc pass removes the skipped F32
 relbias gather/transpose/add intermediates from `SYCL0 compute`; the FA fold
 also removes the final per-head F16 mask. Hybrid q4_0 `-fa on` `SYCL0 compute`
 went from 408.34 to 267.16 MiB at pp1024 (the fold is absorbed by another
-peak there) and from 601.34 to 333.16 to 280.16 MiB at pp2048. The memory
-columns are therefore upper bounds for the current build; the throughput
-columns were not refreshed. After the TILE bias prefetch/cache and 3-head GQA
-grouping fix, paired `-r 3` hybrid q4_0 `-fa on` pp1024 runs measured the fold
-at 46.2-47.5 t/s versus 44.5-46.4 t/s with `GGML_SYCL_INKLING2_FA_BIAS=0`,
-with `SYCL0 compute` unchanged at 267.16 MiB; other sizes were not
-re-measured. See `docs/development/inkling2-sycl-handoff.md` for details.
+peak there) and from 601.34 to 333.16 to 280.16 MiB at pp2048. The TILE bias
+prefetch/cache and 3-head GQA grouping fix keep that memory while making the
+fold faster prefill than `GGML_SYCL_INKLING2_FA_BIAS=0` at pp1024 in paired
+`-r 3` runs (46.2-47.5 vs 44.5-46.4 t/s). See
+`docs/development/inkling2-sycl-handoff.md` for details.
 
 The `38229340d` pass adds byte-balanced chunked ring fill, narrow tiny-expert
 tile buckets, gate_up K-slice default `> 256` rows, one 4D GQA matmul, shared
@@ -118,8 +119,8 @@ history is recorded in `docs/development/inkling2-sycl-session.md`.
 its relative-position bias into a per-head F16 mask, which the SYCL TILE and
 VEC kernels now support. FA drops the materialized score matrix, so it saves
 memory, but on this iGPU the single-sequence prefill is slower than the oneDNN
-GEMM attention: -9% at pp128, -15% at pp256, -16% at pp512, -19% at pp1024,
--25% at pp2048, and -22% at pp2048 `-ub 2048`. Use `-fa off` for prefill speed
+GEMM attention: -3% at pp128, -10% at pp256, -17% at pp512, -22% at pp1024,
+-30% at pp2048, and -30% at pp2048 `-ub 2048`. Use `-fa off` for prefill speed
 and `-fa on` when memory is tight. The FA percentages compare on/off within
 this session.
 
@@ -131,7 +132,7 @@ the cap changes.
 
 The `pp2048 -ub 2048` row processes the prompt as one ubatch instead of two; it
 fits only with the output cap. On this build it is faster than the default
-with both FA off (59.1 vs 55.6 t/s) and FA on (45.9 vs 41.6 t/s); the larger
+with both FA off (63.2 vs 58.2 t/s) and FA on (44.5 vs 40.8 t/s); the larger
 compute buffer makes it the most memory-sensitive row.
 
 The ring is 1221.70 MiB in every run; the total grows with the compute
@@ -141,7 +142,7 @@ of RAM, so the model stays mmap-backed and the runs remain sensitive to memory
 pressure. Repeat runs spread by up to about +/-1.3 t/s for prefill in this set
 (pp2048 FA off is the noisiest); hybrid CPU decode is more variable (tg32
 reached +/-1.4 t/s).
-Across sessions the same pp512 FA off test has ranged 31.4-46.6 t/s, so
+Across sessions the same pp512 FA off test has ranged 31.4-49.1 t/s, so
 compare configurations back to back. The first rep of a run is a boost sample;
 airflow/fan and the package power limit set the sustained clock, so prefer
 `-r 3` and compare at the same thermal state.
@@ -250,7 +251,7 @@ activation cache (`722a43d4c`) the whole-width route measured slower (42.41 vs
 43.14 t/s), so wider gate_up stays opt-in and off by default; tiny gate_up
 (`N <= 16`) is now fused by default. The `-r 3` rows here are from an older
 session and lower than the current head table at pp1024 and pp2048 (35.66/
-31.03 against 57.7/55.6); the session is slower, and an earlier full-table
+31.03 against 59.8/58.2); the session is slower, and an earlier full-table
 session measured the default path at 36.32/30.85, also below the head table.
 The down projection is the default fused route for 1-128 rows now: the head
 table above includes it, it avoids the F16 weight temp for those experts (the
