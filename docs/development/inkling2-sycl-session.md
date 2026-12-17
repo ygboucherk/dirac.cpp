@@ -1227,6 +1227,15 @@ refreshed at `fa1803724` in `eb38046ad` (logs
 `bench_fa_bias_pp*.{out,err}`, `ppl_fa_bias_*.{out,err}`,
 `comp_bias_*.{out,err}`.
 
+64K context memory footprint (q4_0, dropped-run memory print; stopped before
+timing row): at build `fa1803724 (12830)` with `-p 65536 -n 0 -ub 1024
+--stream-weights 1 --hybrid-decode-cpu 1 -fa on -ctk q4_0 -ctv q4_0`,
+`SYCL0_shared context = 1895.11 MiB` (`1221.70` ring + `673.41` q4_0
+KV/RS), `SYCL0 compute = 841.16 MiB`, `SYCL_Host compute = 414.04 MiB`,
+non-reclaimable `3150.31 MiB`, `CPU_Mapped = 7393.18 MiB`, total
+`10543.49 MiB`. Long-context peaks are the q4_0 K/V F16 staging and the
+host mask/position inputs; no throughput was measured.
+
 ## Hybrid quantized KV perplexity (2026-12-16)
 
 One-chunk PPL on the frozen 4000-byte excerpt `docs/development/ppl.txt`,

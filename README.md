@@ -110,6 +110,14 @@ fold faster prefill than `GGML_SYCL_INKLING2_FA_BIAS=0` at pp1024 in paired
 `-r 3` runs (46.2-47.5 vs 44.5-46.4 t/s). See
 `docs/development/inkling2-sycl-handoff.md` for details.
 
+At `n_ctx=65536` with hybrid q4_0 KV (`-fa on`) and `-ub 1024` (build `fa1803724 (12830)`),
+`llama-bench` reports `SYCL0_shared context = 1895.11 MiB` (`1221.70` ring +
+`673.41` q4_0 KV/recurrent state), `SYCL0 compute = 841.16 MiB`, `SYCL_Host
+compute = 414.04 MiB`, non-reclaimable `3150.31 MiB`, and `10543.49 MiB` total
+including the `7393.18 MiB` mapped model. The run was stopped after the memory
+report before a timing row; see `docs/development/inkling2-streaming.md` for
+the breakdown and remaining reductions.
+
 The `38229340d` pass adds byte-balanced chunked ring fill, narrow tiny-expert
 tile buckets, gate_up K-slice default `> 256` rows, one 4D GQA matmul, shared
 RELBIAS table loads, and masked softmax-exp skipping. The earlier per-change

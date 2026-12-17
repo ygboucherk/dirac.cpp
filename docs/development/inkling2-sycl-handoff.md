@@ -35,6 +35,7 @@ READMEs list the current CLI/bench options. Nothing has been pushed.
    `Hybrid decode CPU default`, `CPU Inkling2 fusion overlap fix`,
    `SYCL relbias fusion allocation, FA bias folding, and throughput fix (0d4dfd9f0, 4136ae894, fa1803724)`,
    `README benchmark refresh (fa1803724, eb38046ad)`,
+   `64K context memory footprint (q4_0)`,
    `Hybrid quantized KV perplexity`, and `Next steps after restart`. Also
    read `docs/development/inkling2-sycl-session.md` sections
    `Working-tree optimization pass (2026-12-15, committed as eede54100)`,
@@ -622,6 +623,26 @@ use one combined `-p 0 -n 32,128` invocation. Logs:
 - Logs: `/tmp/opencode/readme_refresh_faoff_*`,
   `readme_refresh_faon_*`, `readme_refresh_q4_*`.
 
+## 64K context memory footprint (q4_0)
+
+Measured at build `fa1803724 (12830)` with `llama-bench -p 65536 -n 0 -ngl 99
+--stream-weights 1 --hybrid-decode-cpu 1 -fa on -ctk q4_0 -ctv q4_0 -ub 1024
+-r 1 --no-warmup`; the run was stopped after the memory lines before a timing
+row:
+
+| component | MiB | notes |
+|---|---:|---|
+| `SYCL0_shared` context | 1895.11 | `1221.70` ring + `673.41` q4_0 KV/recurrent state |
+| `SYCL0` compute | 841.16 | ub1024 device workspace; q4_0 FA TILE K/V F16 staging about 256 MiB at 65K |
+| `SYCL_Host` compute | 414.04 | host workspace; dense `self_rel_pos`/raw-mask inputs scaling with `n_kv * n_tokens` |
+| non-reclaimable subtotal | 3150.31 | sum of the three rows above |
+| `CPU_Mapped` model | 7393.18 | reclaimable mmap model |
+| reported total | 10543.49 | non-reclaimable + mapped model |
+
+This means long-context memory is dominated by the ring/KV floor plus the
+host mask/position copies and the q4_0 K/V F16 staging; no timing row was
+recorded because the prefill was stopped.
+
 ## CPU affinity fix (2026-12-16; `718c96ecf`)
 
 - Symptom: `llama-bench` with `-p ... -n ...` in one invocation, or
@@ -783,11 +804,12 @@ use one combined `-p 0 -n 32,128` invocation. Logs:
 1. Other Inkling fused-chain intermediates (`MIX`, `CONV`, `CTRL_NORM`,
    `CTRL_TAIL`) still allocate skipped buffers; extending the no-alloc hook
    may save ~0.1-0.2 GiB at ub1024 (medium effort).
-2. Dense host mask/rel_pos input copies (`self_rel_pos` 64 MiB + raw mask
-   32 MiB, plus SWA 12 MiB at 16K) in `SYCL0 compute`; device-side generation
-   or shared input handling may save ~0.11 GiB.
-3. q4_0 FA TILE K/V F16 staging scratch is 64 MiB at 16K; a native q4_0 TILE
-   path could remove it.
+2. Dense mask/rel_pos input copies (`self_rel_pos` + raw mask) scale with
+   `n_kv * n_tokens`; at 65K/ub1024 `SYCL_Host compute` is 414.04 MiB (the
+   dense inputs are roughly 64 + 32 MiB, plus SWA, at 16K). Device-side
+   generation or shared input handling is the remaining reduction.
+3. q4_0 FA TILE K/V F16 staging scratch is about 64 MiB at 16K and about
+   256 MiB at 65K; a native q4_0 TILE path could remove it.
 4. SYCL MoE compact expert-major buffers (~0.1-0.2 GiB estimated).
 5. FA-fold TILE bias prefetch/cache and 3-head GQA grouping are done in
    `fa1803724` (pp1024 faster than disabled with unchanged memory); A/B checks

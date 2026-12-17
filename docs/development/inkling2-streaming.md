@@ -346,6 +346,27 @@ bits (15/16) stay off by default; the other gather bits only select the
 grouped/XMX path, and the Q2_0 grouped path is wrong on the loop model, so it
 declines. Tiny gate_up is fused by default; wider gate_up uses oneDNN/K-slice.
 
+## 64K context memory footprint (q4_0)
+
+Measured with `llama-bench` at build `fa1803724 (12830)` using
+`-p 65536 -n 0 -ngl 99 --stream-weights 1 --hybrid-decode-cpu 1 -fa on
+-ctk q4_0 -ctv q4_0 -ub 1024 -r 1 --no-warmup`; the run was stopped after the
+memory report and before a timing row:
+
+| component | MiB | notes |
+|---|---:|---|
+| `SYCL0_shared` context | 1895.11 | `1221.70` ring + `673.41` q4_0 KV/recurrent state |
+| `SYCL0` compute | 841.16 | ub1024 device workspace; q4_0 FA TILE K/V F16 staging is about 256 MiB at 65K (4x the ~64 MiB at 16K) |
+| `SYCL_Host` compute | 414.04 | host workspace; includes dense `self_rel_pos`/raw-mask inputs scaling with `n_kv * n_tokens` |
+| non-reclaimable subtotal | 3150.31 | sum of the three rows above |
+| `CPU_Mapped` model | 7393.18 | reclaimable mmap model |
+| reported total | 10543.49 | non-reclaimable + mapped model |
+
+The remaining device-side long-context peaks are the q4_0 K/V F16 staging and
+workspace; the host-side peak is dominated by the dense mask/position inputs.
+A native q4_0 TILE path and device-side/generated inputs are the main
+remaining reductions.
+
 ## Prefetch depth
 
 `LLAMA_STREAM_CACHE_DEPTH` is the number of layers prepared ahead of the one the
