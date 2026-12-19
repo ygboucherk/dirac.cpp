@@ -9162,6 +9162,17 @@ void ggml_compute_forward_top_k(
     }
 }
 
+static inline float ggml_fa_sink_value(const ggml_tensor * sinks, int64_t head, int64_t token, int64_t stream) {
+    const char * data = (const char *) sinks->data;
+    if (sinks->ne[0] == 1 && sinks->ne[2] > 1) {
+        return *(const float *) (data + head*sinks->nb[1] + token*sinks->nb[2] + stream*sinks->nb[3]);
+    }
+    if (sinks->ne[1] > 1) {
+        return *(const float *) (data + head*sinks->nb[0] + token*sinks->nb[1] + stream*sinks->nb[2]);
+    }
+    return *(const float *) (data + head*sinks->nb[0]);
+}
+
 static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         const ggml_compute_params * params,
         ggml_tensor * dst,
@@ -9343,7 +9354,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
 
         // sinks - apply only on the first kv-chunk
         if (sinks && ic_start == 0) {
-            const float s = ((float *)((char *) sinks->data))[h];
+            const float s = ggml_fa_sink_value(sinks, h, iq1, iq3);
 
             float ms = 1.0f;
             float vs = 1.0f;
@@ -9748,9 +9759,9 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
 
         // sinks (apply only to valid rows in the tile)
         if (sinks) {
-            const float s = ((float *)((char *) sinks->data))[h];
-
             for (int tq = 0; tq < tile_rows; tq++) {
+                const float s = ggml_fa_sink_value(sinks, h, iq1 + tq, iq3);
+
                 float ms = 1.0f;
                 float vs = 1.0f;
 

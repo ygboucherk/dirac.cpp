@@ -55,10 +55,10 @@ inline bool ggml_sycl_fattn_tile_native_q4_0(const ggml_tensor * dst) {
 
 bool ggml_sycl_flash_attn_ext_supported(int device, const ggml_tensor * dst);
 
-// Reports if flash attention runs this node with the oneMKL kernel, which waits on the host
+// Reports if flash attention waits on the host (oneMKL or the chunked mask scan)
 bool ggml_sycl_flash_attn_ext_needs_sync(int device, const ggml_tensor * dst);
 
-// Reports if flash attention runs this node with the oneDNN kernel
+// Reports if flash attention runs this node with an oneDNN kernel
 bool ggml_sycl_flash_attn_ext_uses_onednn(int device, const ggml_tensor * dst);
 
 // Scratch that flash attention needs beyond the output tensor
@@ -68,6 +68,15 @@ struct ggml_sycl_fattn_extra {
     uintptr_t Q_buffer_ptr     = 0;   // dense F16 copy of Q, oneDNN only
     uintptr_t scale_buffer_ptr = 0;   // the softmax scale as an F16 scalar, oneDNN only
     uintptr_t out_buffer_ptr   = 0;   // F16 SDPA output before conversion to F32, oneDNN only
+    uintptr_t chunk_Q_ptr      = 0;   // F16 Q pack for chunked oneDNN FA
+    uintptr_t chunk_K_ptr      = 0;   // F16 K chunk staging
+    uintptr_t chunk_V_ptr      = 0;   // F16 V chunk staging
+    uintptr_t chunk_KQ_ptr     = 0;   // F32 KQ chunk scores
+    uintptr_t chunk_S_ptr      = 0;   // F16 softmax weights
+    uintptr_t chunk_O_ptr      = 0;   // F32 VKQ chunk output
+    uintptr_t chunk_row_max_ptr = 0;  // F32 per-row max state
+    uintptr_t chunk_row_sum_ptr = 0;  // F32 per-row sum state
+    uintptr_t chunk_rescale_ptr = 0;  // F32 per-row rescale state
     uintptr_t end              = 0;   // one past the last reserved byte; sizes the allocation
 };
 

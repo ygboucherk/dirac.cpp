@@ -1420,3 +1420,10 @@ reachable without XMX or a better GEMM kernel.
   logits comparisons and other texts, `kv_unified` fallback, and
   server/parallel cases remain open; llama-cli multi-turn (including
   quantized KV) works.
+
+## Chunked oneDNN FA pass (2026-12-19, uncommitted after `94de01247`)
+
+- Phase 0 sink fix: shared `fattn_sink_value` in `fattn-common.hpp`; TILE/VEC token indexing fixed; CPU `flash_attn_ext` reference fixed; per-token 2D sink tests added.
+- Phase 1/2/3: new `fattn-onednn-chunked.{hpp,cpp}` with folded Inkling relbias, per-token sinks, F16/q4_0/q8_0 staging, online softmax, cached GPU mask chunk scanning, and destination-tile zeroing/skipping. Scratch in `ggml_sycl_fattn_extra`.
+- Validation: `sinks_2d=1` 6/6 default and KV=96; folded/non-folded pp1024 diagnostic relative RMS <=0.0013; PPL F16 `3.4375` vs TILE `3.4403`, q4_0 `3.4775` vs `3.4633`; `-r 3` q4_0 pp512/1024/2048 and pp2048 `-ub 2048` `47.32`/`57.66`/`56.21`/`63.28` t/s (pp4096 r1 `54.36`); F16 `46.00`/`55.77`/`56.88`/`64.61` t/s; 65K memory unchanged `660.16` MiB `SYCL0 compute` / `10362.49` total.
+- Working tree also has README benchmarks refreshed separately; commit not made.

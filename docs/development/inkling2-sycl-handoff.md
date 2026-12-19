@@ -1269,3 +1269,21 @@ Runtime precautions:
    - run pp256/512/2048 A/B against `GGML_SYCL_INKLING2_FA_BIAS=0` next;
    - run deterministic logits-level comparison / other-text PPL; one greedy
      completion A/B diverged after several tokens while PPL ranges overlapped.
+
+## Chunked oneDNN FA pass (2026-12-19, uncommitted; after `94de01247`)
+
+Implemented the item 2 design in `docs/development/inkling2-sycl-chunked-fa-design.md`:
+
+- Phase 0 per-token sinks: `fattn_sink_value` + sink stride/mode in `fattn-common.hpp`; fixed `fattn-tile.hpp` and `fattn-vec.hpp` token indexing and the CPU `flash_attn_ext` reference. Added `sinks_2d=1` backend tests.
+- Phase 1 `fattn-onednn-chunked.{hpp,cpp}`: pack Q, stage F16/q4_0/q8_0 KV chunks, `gemm_gqa` KQ/PV, fused folded relbias / per-token sinks / online softmax, accumulate and divide into `dst`. Env knobs: `GGML_SYCL_FA_ONEDNN_CHUNKED` (default 1), `GGML_SYCL_FA_CHUNK_KV` (512), `GGML_SYCL_FA_CHUNK_Q` (256). `ggml_sycl_fattn_get_extra` reserves the scratch; `needs_sync`/`uses_onednn` disable SYCL graph capture for the chunked path.
+- Phase 2 `scan_mask_chunks_kernel` + host active-table cache in `ggml_backend_sycl_context`; generation bumps when a split graph uid repeats in `ggml_backend_sycl_graph_compute_impl`. Non-broadcast per-head masks skip table usage.
+- Phase 3 q8_0 staging included; strided interleaved C output not adopted.
+
+Validation (all on the working tree; sequential runs):
+
+- `test-backend-ops test -o FLASH_ATTN_EXT -b SYCL0 -p 'sinks_2d=1'`: 6/6, also with `GGML_SYCL_FA_CHUNK_KV=96`; `CHUNK_Q=128 + CHUNK_KV=128` 1024-token test passed.
+- Folded / non-folded chunked vs TILE `pp1024` first-64-float diagnostics: relative RMS `0.00015-0.0013` (max abs `0.003`).
+- One-chunk PPL: F16 `-fa on` chunked `3.4375` vs TILE `3.4403`; q4_0 chunked `3.4775` vs TILE `3.4633` (pre-fix `3.6593`/`3.8178`). `--chunks 2` completed.
+- Hybrid `-r 3` refresh at build `94de01247 (12834)`: q4_0 `-fa on` pp512/1024/2048 and pp2048 `-ub 2048` `47.32`/`57.66`/`56.21`/`63.28` t/s (pp4096 r1 `54.36`); F16 `-fa on` `46.00`/`55.77`/`56.88`/`64.61` t/s. Old q4_0 baseline `41.6/48.4/42.2/46.8`; F16 baseline `41.0/47.6/41.1/44.8`.
+- 65K q4_0 memory: `SYCL0 compute` `660.16` MiB, `SYCL_Host compute` `414.04` MiB, total `10362.49` MiB (unchanged).
+- Logs: `/tmp/opencode/chunk_ppl_*`, `/tmp/opencode/chunk_pp1024_*`, `/tmp/opencode/chunk_pp2048_*`, `/tmp/opencode/chunk_pp4096_*`, `/tmp/opencode/mem65_chunk.err`, `/tmp/opencode/diag_*`, `/tmp/opencode/test_s2d_all*`, `/tmp/opencode/build_final1.log`.

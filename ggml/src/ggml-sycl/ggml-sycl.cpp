@@ -107,6 +107,9 @@ int g_ggml_sycl_enable_graph = 0;
 int g_ggml_sycl_enable_dnn = 1;
 
 int g_ggml_sycl_fa_onednn = 1;
+int g_ggml_sycl_fa_onednn_chunked = 1;
+int g_ggml_sycl_fa_chunk_kv = 512;
+int g_ggml_sycl_fa_chunk_q = 256;
 int g_ggml_sycl_fa_onednn_max_kv = 0;
 int g_ggml_sycl_enable_mkl_fa = 1;
 int g_ggml_sycl_fa_dpas = 1;
@@ -444,6 +447,10 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_enable_graph = ggml_sycl_get_env("GGML_SYCL_ENABLE_GRAPH", 0);
         g_ggml_sycl_enable_dnn = ggml_sycl_get_env("GGML_SYCL_ENABLE_DNN", 1);
         g_ggml_sycl_fa_onednn = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN", 1);
+        g_ggml_sycl_fa_onednn_chunked = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN_CHUNKED", 1);
+        g_ggml_sycl_fa_chunk_kv = std::clamp(ggml_sycl_get_env("GGML_SYCL_FA_CHUNK_KV", 512), 32, 2048);
+        g_ggml_sycl_fa_chunk_kv = (g_ggml_sycl_fa_chunk_kv / 32) * 32;
+        g_ggml_sycl_fa_chunk_q = std::clamp(ggml_sycl_get_env("GGML_SYCL_FA_CHUNK_Q", 256), 1, 1024);
         g_ggml_sycl_fa_onednn_max_kv = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN_MAX_KV", 0);
         g_ggml_sycl_enable_mkl_fa = ggml_sycl_get_env("GGML_SYCL_ENABLE_MKL_FA", 1);
         g_ggml_sycl_fa_dpas = ggml_sycl_get_env("GGML_SYCL_FA_DPAS", 1);
@@ -563,6 +570,9 @@ static void ggml_check_sycl() try {
 #if defined(GGML_SYCL_DNNL)
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_DNN: %d\n", g_ggml_sycl_enable_dnn);
         GGML_LOG_INFO("  GGML_SYCL_FA_ONEDNN: %d\n", g_ggml_sycl_fa_onednn);
+        GGML_LOG_INFO("  GGML_SYCL_FA_ONEDNN_CHUNKED: %d\n", g_ggml_sycl_fa_onednn_chunked);
+        GGML_LOG_INFO("  GGML_SYCL_FA_CHUNK_KV: %d\n", g_ggml_sycl_fa_chunk_kv);
+        GGML_LOG_INFO("  GGML_SYCL_FA_CHUNK_Q: %d\n", g_ggml_sycl_fa_chunk_q);
 #else
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_DNN: DNN disabled by compile flag\n");
         GGML_LOG_INFO("  GGML_SYCL_FA_ONEDNN: %d\n", g_ggml_sycl_fa_onednn);
@@ -7679,6 +7689,19 @@ static bool ggml_sycl_try_soft_max_mul_mat_fused(ggml_backend_sycl_context & ctx
 
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
     sycl_ctx->mmid.begin_split(cgraph->uid);
+    // a repeated split uid means a new ubatch on the reused graph
+    if (cgraph->uid != 0) {
+        if (sycl_ctx->fa_chunk_seen_splits.count(cgraph->uid) ||
+            sycl_ctx->fa_chunk_seen_splits.size() > 4096) {
+            sycl_ctx->fa_chunk_generation++;
+            sycl_ctx->fa_chunk_seen_splits.clear();
+            sycl_ctx->fa_chunk_active_cache.clear();
+        }
+        sycl_ctx->fa_chunk_seen_splits.insert(cgraph->uid);
+    } else {
+        sycl_ctx->fa_chunk_generation++;
+        sycl_ctx->fa_chunk_active_cache.clear();
+    }
     sycl_ctx->f16_cache.clear();
     ggml_sycl_collect_moe_epilogue_experts(cgraph, sycl_ctx->mmid.compact_targets);
     ggml_sycl_collect_situ_compact_targets(cgraph, sycl_ctx->mmid.compact_situ_targets,

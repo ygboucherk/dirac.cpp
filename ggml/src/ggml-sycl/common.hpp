@@ -23,6 +23,7 @@
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "base.hpp"
@@ -74,6 +75,10 @@ void ggml_sycl_host_free(void* ptr);
 extern int g_ggml_sycl_debug;
 extern int g_ggml_sycl_enable_optimize;
 extern int g_ggml_sycl_enable_fusion;
+extern int g_ggml_sycl_enable_dnn;
+extern int g_ggml_sycl_fa_onednn_chunked;
+extern int g_ggml_sycl_fa_chunk_kv;
+extern int g_ggml_sycl_fa_chunk_q;
 extern int g_ggml_sycl_enable_esimd;
 extern int g_ggml_sycl_mmid_esimd;
 extern int g_ggml_sycl_mmvq_wide;
@@ -660,6 +665,22 @@ struct ggml_sycl_f16_cache {
     }
 };
 
+struct ggml_sycl_fa_chunk_active_entry {
+    uint64_t generation = 0;
+    const ggml_tensor * mask_tensor = nullptr;
+    const void * mask_data = nullptr;
+    const void * mask_buffer = nullptr;
+    int64_t ne0 = 0;
+    int64_t ne1 = 0;
+    int64_t mask_s1 = 0;
+    int mask_heads = 0;
+    int kv_chunk = 0;
+    int q_tile = 0;
+    int n_q_tiles = 0;
+    int n_kv_chunks = 0;
+    std::vector<uint8_t> active;
+};
+
 struct ggml_backend_sycl_context {
     int device;
     std::string name;
@@ -836,6 +857,11 @@ struct ggml_backend_sycl_context {
 
     // shared f16 copy of the current split's activation
     ggml_sycl_f16_cache f16_cache;
+
+    // chunked oneDNN FA mask activity table cache
+    uint64_t fa_chunk_generation = 0;
+    std::unordered_set<uint64_t> fa_chunk_seen_splits;
+    std::vector<ggml_sycl_fa_chunk_active_entry> fa_chunk_active_cache;
 
     static std::unique_ptr<ggml_sycl_pool> new_pool_for_device(queue_ptr qptr, int device);
 

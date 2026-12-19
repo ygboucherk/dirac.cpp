@@ -19,6 +19,7 @@
 #include "fattn-vec.hpp"
 #include "fattn.hpp"
 #include "fattn-onednn.hpp"
+#include "fattn-onednn-chunked.hpp"
 #include "fattn-sparse.hpp"
 #include "fattn-dpas.hpp"
 
@@ -100,6 +101,7 @@ enum best_fattn_kernel {
     BEST_FATTN_KERNEL_VEC      = 100,
     BEST_FATTN_KERNEL_DPAS     = 120, // q4_0 / q8_0 K/V decode on Xe2 XMX
     BEST_FATTN_KERNEL_ONEDNN   = 150, // oneDNN SDPA: native F16 (PR #25222)
+    BEST_FATTN_KERNEL_ONEDNN_CHUNKED = 160, // chunked oneDNN GEMM FA with fused mask/softmax
     BEST_FATTN_KERNEL_TILE     = 200,
     BEST_FATTN_KERNEL_MKL      = 300,
 };
@@ -134,6 +136,10 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
 
     bool gqa_opt_applies = gqa_ratio >= 2 && fattn_gqa_mask_ok(mask, max_bias, n_kv);
+
+    if (ggml_sycl_fattn_onednn_chunked_supported(dst)) {
+        return BEST_FATTN_KERNEL_ONEDNN_CHUNKED;
+    }
 
     // XMX-accelerated path: oneDNN SDPA (native F16 and dequant+non-F16).
     // ONEDNN requires min 32 query tokens — short-circuit decode to avoid
@@ -314,7 +320,7 @@ static void ggml_sycl_flash_attn_ext_impl(ggml_backend_sycl_context & ctx, ggml_
         return;
     }
 
-    if (dst->src[6] != nullptr) {
+    if (dst->src[6] != nullptr && !ggml_sycl_fattn_onednn_chunked_supported(dst)) {
         ggml_sycl_flash_attn_ext_tile(ctx, dst);
         return;
     }
@@ -334,6 +340,7 @@ static void ggml_sycl_flash_attn_ext_impl(ggml_backend_sycl_context & ctx, ggml_
         best_fattn_kernel k = ggml_sycl_get_best_fattn_kernel(ctx.device, dst);
         if (k == BEST_FATTN_KERNEL_MKL)  kname = "MKL";
         if (k == BEST_FATTN_KERNEL_ONEDNN)  kname = "ONEDNN";
+        if (k == BEST_FATTN_KERNEL_ONEDNN_CHUNKED) kname = "ONEDNN_CHUNKED";
         if (k == BEST_FATTN_KERNEL_VEC)  kname = "VEC";
         if (k == BEST_FATTN_KERNEL_DPAS) kname = "DPAS";
         int64_t delta = 0;
@@ -361,6 +368,9 @@ static void ggml_sycl_flash_attn_ext_impl(ggml_backend_sycl_context & ctx, ggml_
 #if GGML_SYCL_DNNL
             ggml_sycl_flash_attn_ext_onednn(ctx, dst);
 #endif
+            break;
+        case BEST_FATTN_KERNEL_ONEDNN_CHUNKED:
+            ggml_sycl_flash_attn_ext_onednn_chunked(ctx, dst);
             break;
         case BEST_FATTN_KERNEL_TILE:
             ggml_sycl_flash_attn_ext_tile(ctx, dst);
@@ -395,6 +405,7 @@ static void ggml_sycl_flash_attn_ext_impl(ggml_backend_sycl_context & ctx, ggml_
             const char * kname = "???";
             best_fattn_kernel kb = ggml_sycl_get_best_fattn_kernel(ctx.device, dst);
             if (kb == BEST_FATTN_KERNEL_ONEDNN) kname = "ONEDNN";
+            if (kb == BEST_FATTN_KERNEL_ONEDNN_CHUNKED) kname = "ONEDNN_CHUNKED";
             if (kb == BEST_FATTN_KERNEL_MKL) kname = "MKL";
             if (kb == BEST_FATTN_KERNEL_TILE) kname = "TILE";
             if (kb == BEST_FATTN_KERNEL_VEC) kname = "VEC";
@@ -488,21 +499,27 @@ bool ggml_sycl_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
 }
 
 bool ggml_sycl_flash_attn_ext_needs_sync(int device, const ggml_tensor * dst) {
-    return ggml_sycl_get_best_fattn_kernel(device, dst) == BEST_FATTN_KERNEL_MKL;
+    const best_fattn_kernel k = ggml_sycl_get_best_fattn_kernel(device, dst);
+    return k == BEST_FATTN_KERNEL_MKL || k == BEST_FATTN_KERNEL_ONEDNN_CHUNKED;
 }
 
 bool ggml_sycl_flash_attn_ext_uses_onednn(int device, const ggml_tensor * dst) {
-    return ggml_sycl_get_best_fattn_kernel(device, dst) == BEST_FATTN_KERNEL_ONEDNN;
+    const best_fattn_kernel k = ggml_sycl_get_best_fattn_kernel(device, dst);
+    return k == BEST_FATTN_KERNEL_ONEDNN || k == BEST_FATTN_KERNEL_ONEDNN_CHUNKED;
 }
 
-static uintptr_t ggml_sycl_fattn_reserve_halves(ggml_sycl_fattn_extra & extra, size_t n_halves) {
-    if (n_halves == 0) {
+static uintptr_t ggml_sycl_fattn_reserve_bytes(ggml_sycl_fattn_extra & extra, size_t bytes) {
+    if (bytes == 0) {
         return 0;
     }
     extra.end = GGML_PAD(extra.end, SYCL_BUFFER_ALIGNMENT);
     const uintptr_t block = extra.end;
-    extra.end += n_halves * sizeof(sycl::half);
+    extra.end += bytes;
     return block;
+}
+
+static uintptr_t ggml_sycl_fattn_reserve_halves(ggml_sycl_fattn_extra & extra, size_t n_halves) {
+    return ggml_sycl_fattn_reserve_bytes(extra, n_halves * sizeof(sycl::half));
 }
 
 ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(const ggml_tensor * dst) {
@@ -527,6 +544,7 @@ ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(const ggml_tensor * dst) {
 
     // calculate the worst-case memory consumption across all kernels
     const bool onednn_supported = ggml_sycl_flash_attn_ext_onednn_supported(dst, /* use_shape_limit */ false);
+    const bool chunked_supported = ggml_sycl_fattn_onednn_chunked_supported(dst);
 
     const bool tile_native_q4_0 = ggml_sycl_fattn_tile_native_q4_0(dst);
     const bool tile_needs_K = K->type != GGML_TYPE_F16 && !tile_native_q4_0;
@@ -560,6 +578,28 @@ ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(const ggml_tensor * dst) {
                        : ggml_sycl_fattn_reserve_halves(extra, need_V);
     extra.scale_buffer_ptr = ggml_sycl_fattn_reserve_halves(extra, need_scale);
     extra.out_buffer_ptr   = ggml_sycl_fattn_reserve_halves(extra, need_out);
+
+    if (chunked_supported) {
+        const int64_t Hkv = K->ne[2];
+        const int64_t kv_chunk = std::min<int64_t>(g_ggml_sycl_fa_chunk_kv, K->ne[1]);
+        const int64_t q_tile = std::min<int64_t>(g_ggml_sycl_fa_chunk_q, q);
+        const size_t q_f16 = (size_t) H * q * d * sizeof(sycl::half);
+        const size_t kv_f16 = (size_t) Hkv * kv_chunk * d * sizeof(sycl::half);
+        const size_t kq = (size_t) H * q_tile * kv_chunk * sizeof(float);
+        const size_t s = (size_t) H * q_tile * kv_chunk * sizeof(sycl::half);
+        const size_t o = (size_t) H * q_tile * d * sizeof(float);
+        const size_t state = (size_t) H * q * sizeof(float);
+        const size_t rescale = (size_t) H * q_tile * sizeof(float);
+        extra.chunk_Q_ptr = ggml_sycl_fattn_reserve_bytes(extra, q_f16);
+        extra.chunk_K_ptr = ggml_sycl_fattn_reserve_bytes(extra, kv_f16);
+        extra.chunk_V_ptr = ggml_sycl_fattn_reserve_bytes(extra, kv_f16);
+        extra.chunk_KQ_ptr = ggml_sycl_fattn_reserve_bytes(extra, kq);
+        extra.chunk_S_ptr = ggml_sycl_fattn_reserve_bytes(extra, s);
+        extra.chunk_O_ptr = ggml_sycl_fattn_reserve_bytes(extra, o);
+        extra.chunk_row_max_ptr = ggml_sycl_fattn_reserve_bytes(extra, state);
+        extra.chunk_row_sum_ptr = ggml_sycl_fattn_reserve_bytes(extra, state);
+        extra.chunk_rescale_ptr = ggml_sycl_fattn_reserve_bytes(extra, rescale);
+    }
 
     return extra;
 }

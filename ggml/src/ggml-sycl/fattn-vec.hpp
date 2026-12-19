@@ -74,7 +74,6 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
                         const int32_t nb32,
                         const int64_t nb33,
                         const ggml_sycl_fattn_bias bias) {
-    GGML_UNUSED(bias);
 
 #ifdef SYCL_FLASH_ATTN
     // Skip unused kernel variants for faster compilation:
@@ -424,8 +423,6 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
     }
 
     if (sinks && item_ct1.get_group(1) == 0) {
-        const float sink = ((const float *) sinks)[head];
-
 #pragma unroll
         for (int j0 = 0; j0 < ncols; j0 += nwarps) {
             const int j = j0 + item_ct1.get_local_id(1);
@@ -433,6 +430,10 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
             if (j0 + nwarps > ncols && j >= ncols) {
                 break;
             }
+            if (ncols > 1 && ic0 + j >= int(ne01.z())) {
+                continue;
+            }
+            const float sink = fattn_sink_value((const float *) sinks, bias, head, ic0 + j, sequence);
             const float kqmax_new_j  = sycl::fmax(sink, (float) KQ_max[j]);
             const float KQ_max_scale = sycl::native::exp((float) (KQ_max[j] - kqmax_new_j));
             KQ_max[j] = kqmax_new_j;

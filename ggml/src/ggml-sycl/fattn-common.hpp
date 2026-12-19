@@ -37,7 +37,24 @@ struct ggml_sycl_fattn_bias {
     int64_t cur_s2;
     int64_t pos_s1;
     int64_t mask_s1;
+    int64_t sink_s0;
+    int64_t sink_s1;
+    int64_t sink_s2;
+    int64_t sink_s3;
+    int     sink_mode;
 };
+
+static __dpct_inline__ float fattn_sink_value(const float * sinks, const ggml_sycl_fattn_bias & bias,
+                                             int64_t head, int64_t token, int64_t stream) {
+    if (!sinks) {
+        return 0.0f;
+    }
+    switch (bias.sink_mode) {
+        case 0: return sinks[head * bias.sink_s1 + token * bias.sink_s2 + stream * bias.sink_s3];
+        case 1: return sinks[head * bias.sink_s0 + token * bias.sink_s1 + stream * bias.sink_s2];
+        default: return sinks[head * bias.sink_s0];
+    }
+}
 
 typedef void (*fattn_kernel_t)(
     const char* Q,
@@ -958,6 +975,18 @@ void launch_fattn(
     const ggml_tensor * sinks = dst->src[4];
 
     ggml_sycl_fattn_bias bias = {};
+    if (sinks) {
+        bias.sink_s0 = sinks->nb[0] / sizeof(float);
+        bias.sink_s1 = sinks->nb[1] / sizeof(float);
+        bias.sink_s2 = sinks->nb[2] / sizeof(float);
+        bias.sink_s3 = sinks->nb[3] / sizeof(float);
+        bias.sink_mode = 2;
+        if (sinks->ne[0] == 1 && sinks->ne[2] > 1) {
+            bias.sink_mode = 0;
+        } else if (sinks->ne[1] > 1) {
+            bias.sink_mode = 1;
+        }
+    }
     const bool has_bias = dst->src[6] != nullptr;
     if (has_bias) {
         const ggml_tensor * tab  = dst->src[6];

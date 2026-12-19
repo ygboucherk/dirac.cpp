@@ -1157,8 +1157,9 @@ static void flash_attn_tile(const char *  Q,
     if (sinks && item_ct1.get_group(1) == 0) {
 #pragma unroll
         for (int jc0 = 0; jc0 < cpw; ++jc0) {
-            const int   jc   = jc0 + (item_ct1.get_local_id(1) / np) * cpw;
-            const float sink = ((const float *) sinks)[head0 + jc % ncols2];
+            const int   jc    = jc0 + (item_ct1.get_local_id(1) / np) * cpw;
+            const int   token = fastmodulo(col_Q_0 + jc / ncols2, ne01);
+            const float sink  = fattn_sink_value((const float *) sinks, bias, head0 + jc % ncols2, token, sequence);
 
             float       KQ_max_new_j = sycl::fmax((float) KQ_max[jc0], sink);
             const float KQ_max_scale = sycl::native::exp((float) (KQ_max[jc0] - KQ_max_new_j));

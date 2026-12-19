@@ -384,6 +384,13 @@ now reports:
 The native path also reads q4_0 directly in the TILE loops for the folded path;
 the non-folded q4_0 path still stages F16.
 
+The subsequent chunked oneDNN FA pass keeps the same 65K footprint: a
+stopped-before-timing run after `94de01247` still reports `SYCL0_shared`
+`1895.11 MiB`, `SYCL0 compute` `660.16 MiB`, `SYCL_Host compute` `414.04 MiB`,
+non-reclaimable `2969.31 MiB`, and total `10362.49 MiB`. The chunk scratch is
+reserved in the FA output allocation and overlaps the existing graph peak; the
+mask activity table is a per-ubatch cached scan of the raw mask.
+
 ## Prefetch depth
 
 `LLAMA_STREAM_CACHE_DEPTH` is the number of layers prepared ahead of the one the
