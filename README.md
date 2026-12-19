@@ -4,11 +4,12 @@
 
 Full model (`Inkling-2-Mini-UD-IQ1_S.gguf`, 7.22 GiB, 26.07 B), one
 whole-layer ring (dense + experts), depth 2 (3 slots, 1221.70 MiB
-`SYCL0_shared`), measured at code `fa1803724` (the measurement binary reported
-build stamp `fa1803724 (12830)`) with hybrid enabled
-(`--stream-weights 1 --hybrid-decode-cpu 1`; hybrid is default-on since
-`9f225d657`), the per-head flash-attention patch, and the 8-row llama-bench
-output cap, direct fill:
+`SYCL0_shared`), measured on the pass recorded in `c88c42717` (FA on/q4_0
+tables at build stamp `94de01247 (12834)`, FA off table at build stamp
+`d41ffe56a (12833)`) with hybrid enabled (`--stream-weights 1
+--hybrid-decode-cpu 1`; hybrid is default-on since `9f225d657`), the per-head
+flash-attention and chunked FA patches, the 8-row llama-bench output cap, and
+direct fill:
 
 ```sh
 source /opt/intel/oneapi/setvars.sh
@@ -31,9 +32,10 @@ default when the width and type gates pass (`GGML_SYCL_GATEUP_KSLICE=0`
 disables it; unset or `=1` enables it; `GGML_SYCL_GATEUP_KSLICE_MIN_N`
 defaults to 256 rows); it supports F32 and F16 src1, so it
 engages with the F16 activation cache. The `-fa off` table is unchanged from
-the `d41ffe56a` refresh; the `-fa on` and q4_0 tables are refreshed on the
-working tree at build `94de01247 (12834)` (`-r 3`, hybrid enabled) after the
-chunked oneDNN FA pass. They include the K-slice default (`4969c2a5a`), the
+the `d41ffe56a` refresh; the `-fa on` and q4_0 tables were measured on the
+pass recorded in `c88c42717` at build stamp `94de01247 (12834)` (`-r 3`,
+hybrid enabled) after the chunked oneDNN FA pass. They include the K-slice
+default (`4969c2a5a`), the
 attention/glue pass (`794a8fdd8`), the post-head gate_up F16 activation cache
 and compact MMID output folds (`722a43d4c`), the `eede54100` pass (plain
 `SOFT_MAX -> MUL_MAT` F16 fusion for `-fa off`, F16 relative-bias masks,
@@ -90,9 +92,9 @@ package reaches PL1. A
 first run is a boost sample, a `-r 3` run mixes boost and sustained, and the
 longer pp2048 rows are the most sustained.
 
-Flash attention on with q4_0 KV (`-fa on -ctk q4_0 -ctv q4_0`, measured at
-build `94de01247 (12834)` after the chunked oneDNN FA pass; same hybrid
-setup and `-r 3`):
+Flash attention on with q4_0 KV (`-fa on -ctk q4_0 -ctv q4_0`, measured on
+the pass recorded in `c88c42717` at build stamp `94de01247 (12834)` after the
+chunked oneDNN FA pass; same hybrid setup and `-r 3`):
 
 | test | t/s | non-reclaimable | total memory |
 |---|---:|---:|---:|
@@ -108,10 +110,11 @@ setup and `-r 3`):
 Quantized V requires `-fa on`; the table adds `-ctk q4_0 -ctv q4_0` to the
 hybrid commands above.
 
-The `-fa on` and q4_0 tables are refreshed at build `94de01247 (12834)` after
-the chunked oneDNN FA pass; the previous refresh at `d41ffe56a (12833)` covered
-the q4_0 prefill pass, and `fa1803724` covered the SYCL relbias no-alloc and
-folded-bias passes. The no-alloc pass removes the skipped F32 relbias
+The `-fa on` and q4_0 tables were measured on the pass recorded in
+`c88c42717` at build stamp `94de01247 (12834)` after the chunked oneDNN FA
+pass; the previous refresh at `d41ffe56a (12833)` covered the q4_0 prefill
+pass, and `fa1803724` covered the SYCL relbias no-alloc and folded-bias
+passes. The no-alloc pass removes the skipped F32 relbias
 gather/transpose/add intermediates from `SYCL0 compute`; the FA fold also
 removes the final per-head F16 mask. Hybrid q4_0 `-fa on` `SYCL0 compute` went
 from 408.34 to 267.16 MiB at pp1024 (the fold is absorbed by another peak
@@ -119,8 +122,9 @@ there) and from 601.34 to 333.16 to 277.16 MiB at pp2048; the chunked chunk
 scratch overlaps that peak and reports `270.16`/`280.16` MiB at pp1024/pp2048.
 The TILE bias prefetch/cache and 3-head GQA grouping fix keep that memory while
 the chunked prefill path is selected for single-stream prefill with per-token
-sinks, folded relbias, or per-head masks:
-`GGML_SYCL_FA_ONEDNN_CHUNKED=0` falls back to TILE,
+sinks, folded relbias, or per-head masks when its shape/type gate matches
+(Inkling 2: `Q >= 32`, `D = 128`, `rep = 3`, F16/q4_0/q8_0 KV, no
+softcap/ALiBi): `GGML_SYCL_FA_ONEDNN_CHUNKED=0` falls back to TILE,
 `GGML_SYCL_FA_CHUNK_KV` defaults to `512`, and `GGML_SYCL_FA_CHUNK_Q` defaults
 to `256`. See `docs/development/inkling2-sycl-chunked-fa-design.md` and
 `docs/development/inkling2-sycl-handoff.md` for details.
@@ -134,10 +138,10 @@ report before a timing row; see `docs/development/inkling2-streaming.md` for
 the breakdown and remaining reductions.
 
 The q4_0 TILE pass reads q4_0 K/V directly for the folded Inkling 2 path, so
-the F16 K/V staging is gone there. The same stopped-before-timing 65K run
-reports `SYCL0 compute = 660.16 MiB`, non-reclaimable `2969.31 MiB`, and
-`10362.49 MiB` total, and the chunked oneDNN FA pass keeps those numbers
-unchanged. Paired r1 hybrid q4_0 `-fa on` runs at pp1024/pp2048/pp4096 were
+the F16 K/V staging is gone there. A stopped-before-timing run of the same
+65K setup reports `SYCL0 compute = 660.16 MiB`, non-reclaimable `2969.31 MiB`,
+and `10362.49 MiB` total, and the chunked oneDNN FA pass in `c88c42717` keeps
+those numbers unchanged. Paired r1 hybrid q4_0 `-fa on` runs at pp1024/pp2048/pp4096 were
 `49.06` vs `48.05`, `42.20` vs `40.73`, and `37.83` vs `36.69` t/s with
 native q4_0 TILE on. Paired `-r 3` pp1024 runs after the split-K start-at-1
 fix and DNNL cache change were `48.74`/`48.50` vs `46.32`/`46.25` t/s. The
@@ -152,9 +156,10 @@ history is recorded in `docs/development/inkling2-sycl-session.md`.
 
 `-fa auto` is the default and now enables FA for this model. The model folds
 its relative-position bias into a per-head F16 mask, which the SYCL TILE and
-VEC kernels support; single-stream prefill uses the chunked oneDNN GEMM FA
-path with folded relbias, per-token sinks, and bounded KV chunks, while short
-queries and decode stay on TILE/VEC. FA drops the materialized score matrix, so
+VEC kernels support; eligible single-stream prefill uses the chunked oneDNN
+GEMM FA path with folded relbias, per-token sinks, and bounded KV chunks,
+while short queries and decode stay on TILE/VEC. FA drops the materialized
+score matrix, so
 it saves memory. Chunked prefill is now within about 1-5% of `-fa off` at
 pp512-pp2048 and is faster at pp2048 `-ub 2048` for F16 (`64.6` vs `62.3` t/s)
 and q4_0 (`63.3` vs `62.3`). Use `-fa on` when memory is tight; `-fa off`

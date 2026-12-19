@@ -215,6 +215,13 @@ and fits L3, and the streaming object is the ~100 MB gathered `kq_b` output.
   so experts with 17-256 rows materialize the full F16 temp instead of slabs;
   the slab/L3 claim applies only above 256 rows. These changes are not
   re-tabulated.
+- `c88c42717` adds chunked oneDNN FA for eligible Inkling 2 prefill: Q is
+  packed once per layer, each active K/V chunk is staged to F16 (from F16,
+  q4_0, or q8_0), KQ and PV run as oneDNN `gemm_gqa`, and online softmax
+  writes per-chunk F16 scores; the full score matrix and full per-head bias
+  mask are not materialized. The `-fa on` attention-core bytes in the snapshot
+  table are not re-tabulated; the 65K measured memory stays at `SYCL0 compute`
+  660.16 MiB.
 
 ## Fusion audit
 
@@ -259,7 +266,8 @@ which removes the separate mul pass. The SYCL sink reads
 sink branch was fixed.
 
 Other unfused chains: relbias+softmax and QK+relbias+softmax (the `-fa on`
-path is the full fusion, but slower here), norm+add, norm+matmul,
+path is the full fusion; chunked oneDNN FA now handles eligible Inkling 2
+prefill, see README), norm+add, norm+matmul,
 `get_rows`+embedding, and `CONT`+softmax. The existing fusions are MIX,
 RELBIAS, CONV, CTRL_TAIL, the dense GLU, `add_unary_mul`, ADD+SOFT_MAX,
 MUL+L2_CLIP, the RMS scale/mul variants, the MMID GEMM, the FA path and the

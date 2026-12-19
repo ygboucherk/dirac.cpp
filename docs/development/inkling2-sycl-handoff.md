@@ -1,4 +1,4 @@
-# Inkling 2 SYCL handoff and checkpoint (2026-12-17)
+# Inkling 2 SYCL handoff and checkpoint (2026-12-19)
 
 This is the checkpoint handoff for the optimization passes after `b3ed093d9`
 through `38229340d`: `eede54100` and its follow-up benchmark/docs refresh
@@ -12,17 +12,18 @@ OpenMP main-thread affinity fix `718c96ecf`, the affinity docs audits
 `26c335580` and `3f6b0b0fd`, the hybrid default-on change `9f225d657`, the
 reverts `457e6144a` and `a101581db`, the CPU Inkling2 fusion overlap fix
 `6caa0b1c9`, the SYCL relbias no-alloc pass `0d4dfd9f0`, the SYCL relbias FA
-fold `4136ae894`, the TILE bias throughput fix `fa1803724`, and the README
-benchmark refresh `eb38046ad` on branch `longer-contexts`. The kept and
+fold `4136ae894`, the TILE bias throughput fix `fa1803724`, the README
+benchmark refresh `eb38046ad`, and the later `94de01247`/`c88c42717` passes
+(native q4_0 TILE and chunked oneDNN FA) on `faster-q4-prefill`. The kept and
 reverted changes, current cleanup details, FA/quantized-KV validation,
 affinity-fix validation, default-on validation, measurements, logs,
 snapshots, build commands, and next steps are below. The session history is in
 `docs/development/inkling2-sycl-session.md`; the kernel notes are in
 `docs/development/inkling2-sycl.md`; the streaming notes are in
 `docs/development/inkling2-streaming.md`; README carries the refreshed hybrid
-`-r 3` tables (FA off/on and q4_0 KV, including `tg32`/`tg128`) measured at
-`fa1803724` in `eb38046ad`, while the kernel notes and session history retain
-the eede54100/38229340d measurements; the tool
+`-r 3` tables (FA off/on and q4_0 KV, including `tg32`/`tg128`) measured in
+`c88c42717` (FA on/q4_0) and `d41ffe56a` (FA off), while the kernel notes and
+session history retain the earlier measurements; the tool
 READMEs list the current CLI/bench options. Nothing has been pushed.
 
 ## Restart checklist
@@ -36,6 +37,8 @@ READMEs list the current CLI/bench options. Nothing has been pushed.
    `SYCL relbias fusion allocation, FA bias folding, and throughput fix (0d4dfd9f0, 4136ae894, fa1803724)`,
    `README benchmark refresh (fa1803724, eb38046ad)`,
    `64K context memory footprint (q4_0)`,
+   `q4_0 prefill pass`,
+   `Chunked oneDNN FA pass`,
    `Hybrid quantized KV perplexity`, and `Next steps after restart`. Also
    read `docs/development/inkling2-sycl-session.md` sections
    `Working-tree optimization pass (2026-12-15, committed as eede54100)`,
@@ -48,19 +51,22 @@ READMEs list the current CLI/bench options. Nothing has been pushed.
    `SYCL relbias fusion allocation, FA bias folding, and throughput fix (0d4dfd9f0, 4136ae894, fa1803724)`,
    and `Hybrid quantized KV perplexity (2026-12-16)`.
 3. Check `git status --short` and `git diff --check`. Latest code commit is
-   `fa1803724` (`sycl : optimize Inkling2 folded relbias in flash attention`);
-   the prior code commit is `4136ae894` (`sycl : fold Inkling2 relbias into
-   flash attention`), then `0d4dfd9f0` (`sycl : skip alloc for fused Inkling2
-   relbias intermediates`) and `6caa0b1c9` (`ggml-cpu : reject overlapping
-   Inkling2 fusions`). The README benchmark refresh is `eb38046ad`. Check
+   `c88c42717` (`sycl : add chunked oneDNN flash attention`); the prior code
+   commit is `94de01247` (`sycl : add native q4_0 TILE and prefill cleanups`),
+   then `fa1803724` (`sycl : optimize Inkling2 folded relbias in flash
+   attention`), `4136ae894` (`sycl : fold Inkling2 relbias into flash
+   attention`), `0d4dfd9f0` (`sycl : skip alloc for fused Inkling2 relbias
+   intermediates`) and `6caa0b1c9` (`ggml-cpu : reject overlapping Inkling2
+   fusions`). The README benchmark refresh is recorded in `c88c42717` (FA
+   on/q4_0; FA off unchanged from the `d41ffe56a` refresh). Check
    `git log -1` for the current HEAD. Earlier code
    commits include `457e6144a`/`a101581db` reverts, `9f225d657` hybrid decode
    CPU default-on, `718c96ecf` (`ggml-cpu : restore main thread affinity
    after OpenMP compute`) and `182b8b6ec` (phase backend policy and stream
    ring split), with cleanup `f471b5924`, README refresh `070a90b73`, docs
    reconciliation `cca40d516`, and docs audits `26c335580` and `3f6b0b0fd`.
-   The code tree is clean; all active docs updates through `eb38046ad` are
-   committed. Earlier commits include `3ab9625fa` (SYCL
+   At `c88c42717` the code tree was clean; check `git status` for later
+   uncommitted docs edits. Earlier commits include `3ab9625fa` (SYCL
    short-prefill / Inkling header fix),
    `6f370dccc`
    (hybrid docs audit),
@@ -110,13 +116,19 @@ READMEs list the current CLI/bench options. Nothing has been pushed.
    The relbias FA-fold build (linked before `4136ae894`, reporting
    `0d4dfd9f0 (12827)`) changed `libggml-sycl.so.1.0.0` to
    `cba402652731576e7339660e4b66214640985f507d70fbf31307e7f0bd8ae4d2`.
-   The current build after `fa1803724` and the README refresh reports
-   `fa1803724 (12830)` for `llama-bench`, `llama-cli`, and `llama-perplexity`;
-   `libggml-sycl.so.1.0.0` is
-   `8bc0408c8529613c50cd95d17ec5cd65678a9452772e3fb84d1e936d6fe21700`,
-   while `libggml-cpu.so.1.0.0` and `libllama.so.1.0.0` remain
-   `9c654278a044ec7515ddfd0e4ae02888832b43bcb0c7fdce0abd3c0383a8c4c3`
-   and `324510b1ca2bc5b6d34a6fa8dffc7791e2e94448670c5c8a67c3a17bd3bb8ad4`.
+   The build after `fa1803724` and the README refresh reported `fa1803724
+   (12830)`; `libggml-sycl.so.1.0.0` was
+   `8bc0408c8529613c50cd95d17ec5cd65678a9452772e3fb84d1e936d6fe21700`.
+   The current build after `94de01247` and the chunked oneDNN FA pass reports
+   `94de01247 (12834)` for `llama-bench`, `llama-cli`, and
+   `llama-perplexity`; `libggml-sycl.so.1.0.0` is
+   `773051dbf62cc55b0864adb1cd287bd867e5e094efa150caa95cfae25e39f694`,
+   `libggml-cpu.so.1.0.0` is
+   `90f5dbd2ff2eb3f02bf69e7fd74b2ad1e1fd969cba8b2f46bc214cc2f5ea53f8`,
+   and `libllama.so.1.0.0` remains
+   `324510b1ca2bc5b6d34a6fa8dffc7791e2e94448670c5c8a67c3a17bd3bb8ad4`.
+   The `llama-bench`, `llama-cli`, and `llama-perplexity` executable hashes
+   are unchanged from the entries above; they link the shared libraries.
    The pre-hybrid `38229340d` hashes were `libggml-sycl.so.1.0.0`
    `f5d5c41473e8a4985869acc05639cd6df9833c74ea035c432bad790c32937909` and
    `libllama.so.1.0.0`
@@ -138,19 +150,22 @@ READMEs list the current CLI/bench options. Nothing has been pushed.
 
 ## Repository and build state
 
-- Repo: `/home/yanis/git-repos/llama.cpp`, branch `longer-contexts`.
+- Repo: `/home/yanis/git-repos/llama.cpp`, current branch `faster-q4-prefill`
+  (the earlier passes ran on `longer-contexts`).
 - Original base before the first pass: `b3ed093d9` (`docs : fix Inkling SYCL audit wording`).
-- Latest code commit: `fa1803724` (`sycl : optimize Inkling2 folded relbias
-  in flash attention`), then `4136ae894` (`sycl : fold Inkling2 relbias into
-  flash attention`), `0d4dfd9f0` (`sycl : skip alloc for fused Inkling2 relbias
-  intermediates`), then `6caa0b1c9` (`ggml-cpu : reject overlapping Inkling2
-  fusions`). Earlier code commits include `457e6144a`/`a101581db` reverts,
-  `9f225d657` (`common : enable hybrid decode CPU by default`), `718c96ecf`
+- Latest code commit: `c88c42717` (`sycl : add chunked oneDNN flash
+  attention`), then `94de01247` (`sycl : add native q4_0 TILE and prefill
+  cleanups`), then earlier `fa1803724` (`sycl : optimize Inkling2 folded
+  relbias in flash attention`), `4136ae894` (`sycl : fold Inkling2 relbias
+  into flash attention`), `0d4dfd9f0` (`sycl : skip alloc for fused Inkling2
+  relbias intermediates`), and `6caa0b1c9` (`ggml-cpu : reject overlapping
+  Inkling2 fusions`). Earlier code commits include `457e6144a`/`a101581db`
+  reverts, `9f225d657` (`common : enable hybrid decode CPU by default`), `718c96ecf`
   (`ggml-cpu : restore main thread affinity after OpenMP compute`) and
   `182b8b6ec` (`llama : split stream ring state and phase backend policy`).
-  Current README benchmark refresh is `eb38046ad`; earlier refresh
-  `070a90b73`; docs reconciliation is `cca40d516`; check `git log -1` for the
-  current docs HEAD.
+  Current README benchmark refresh is in `c88c42717`; earlier refreshes
+  include `eb38046ad`, `7b95b3c02`, and `070a90b73`; docs reconciliation is
+  `cca40d516`; check `git log -1` for the current HEAD.
 - Recent code/docs commits: `eb38046ad` README benchmark refresh,
   `fa1803724` SYCL TILE bias throughput fix, `4136ae894` SYCL relbias FA fold,
   `0d4dfd9f0` SYCL relbias no-alloc, `6caa0b1c9` CPU Inkling2 fusion overlap fix,
@@ -241,13 +256,17 @@ READMEs list the current CLI/bench options. Nothing has been pushed.
 - Ring: 3 slots, depth 2, 1221.70 MiB `SYCL0_shared`, direct fill.
 - The quantized-KV benchmark build reported `03f428f6d (12825)`;
   the subsequent relbias no-alloc build reported `ac9772de2 (12826)`, and
-  the relbias FA-fold build reported `0d4dfd9f0 (12827)`, and the current
-  build after the TILE bias fix reports `fa1803724 (12830)` for
-  `llama-bench`, `llama-cli`, and `llama-perplexity`.
-  The current README hybrid tables were refreshed on the working tree at
-  `d41ffe56a` (build stamp `d41ffe56a (12833)`) after the q4_0 prefill pass;
-  the previous refresh was at `fa1803724` (build stamp `fa1803724 (12830)`,
-  committed `eb38046ad`). The older README hybrid tables
+  the relbias FA-fold build reported `0d4dfd9f0 (12827)`, the TILE bias fix
+  reported `fa1803724 (12830)`, the q4_0 prefill pass reported `d41ffe56a
+  (12833)` on its working tree, and the chunked oneDNN FA build reports
+  `94de01247 (12834)` for `llama-bench`, `llama-cli`, and
+  `llama-perplexity`.
+  The current README hybrid tables were measured on the pass recorded in
+  `c88c42717`: the `-fa off` table is unchanged from the `d41ffe56a` refresh
+  (build stamp `d41ffe56a (12833)`), and the `-fa on` and q4_0 tables are from
+  the chunked oneDNN FA build `94de01247 (12834)`; the previous refresh was at
+  `fa1803724` (build stamp `fa1803724 (12830)`, committed `eb38046ad`). The
+  older README hybrid tables
   were measured at `182b8b6ec` (build stamp `182b8b6ec (12808)`) and the older
   quantized-KV table at `03f428f6d (12825)`. Earlier validation builds reported
   `f58161f53 (12800)` for `569bcbee4`, `6c69fc8ab (12798)` for
@@ -418,8 +437,8 @@ Known gaps for the hybrid pass:
   including quantized KV.
 - No full `test-backend-ops` run after marking `SYCL0_shared` host-accessible;
   the prior `SOFT_MAX` pass was not rerun for this change.
-- The current `-r 3` README tables were refreshed at `fa1803724` in
-  `eb38046ad` (FA off/on and q4_0 KV, including `tg32` and `tg128`); there is
+- The current `-r 3` README tables are from `c88c42717` (FA on and q4_0 KV)
+  and the `d41ffe56a` refresh (FA off), including `tg32` and `tg128`; there is
   still no same-session CPU-only decode baseline, and the short decode rows
   are noisy.
 - `llama-bench` output columns do not include `hybrid_decode_cpu` (nor the
@@ -574,8 +593,8 @@ comparison yet.
 
 Old README top tables measured at code `182b8b6ec` (`-r 3`, build stamp
 `182b8b6ec (12808)`), hybrid enabled (`--stream-weights 1
---hybrid-decode-cpu 1`); superseded by the `fa1803724` refresh below on
-`eb38046ad`. Prefill rows were run as separate `-p ... -n 0`
+--hybrid-decode-cpu 1`); superseded by the `fa1803724` refresh on
+`eb38046ad` and later by `c88c42717`. Prefill rows were run as separate `-p ... -n 0`
 invocations (and `pp2048 -ub 2048` separately); `tg32`/`tg128` were run as
 separate `-p 0 -n ...` invocations, with `tg128 -fa on` rerun on its own.
 Combined `-p`/`-n` and multi-size decode runs were affected by the OpenMP
@@ -604,10 +623,12 @@ commands show the equivalent separate `-fa off`/`-fa on` invocations.
   `llama-bench` and its workers while the parent shell allowed CPUs 0-11) was
   the main-thread affinity leak fixed in `718c96ecf`; see the next section.
 
-## README benchmark refresh (fa1803724, eb38046ad)
+## README benchmark refresh (fa1803724, eb38046ad; superseded by c88c42717)
 
-The current README top tables (FA off, FA on, and q4_0 KV) were refreshed at
-`fa1803724` (build stamp `fa1803724 (12830)`) in `eb38046ad` using the hybrid
+The README top tables at this pass (FA off, FA on, and q4_0 KV) were refreshed
+at `fa1803724` (build stamp `fa1803724 (12830)`) in `eb38046ad`; the current
+tables are from `c88c42717` (FA on/q4_0) and `d41ffe56a` (FA off). They were
+measured using the hybrid
 commands below with `-r 3`; prefill rows use one combined `-p 128,256,512,1024,2048`
 invocation per KV/FA mode, `pp2048 -ub 2048` is separate, and `tg32`/`tg128`
 use one combined `-p 0 -n 32,128` invocation. Logs:
@@ -645,7 +666,7 @@ This means long-context memory is dominated by the ring/KV floor plus the
 host mask/position copies and the q4_0 K/V F16 staging; no timing row was
 recorded because the prefill was stopped.
 
-## q4_0 prefill pass (2026-12-19, working tree)
+## q4_0 prefill pass (2026-12-19, committed as `94de01247`; base `d41ffe56a`)
 
 Implemented from the prefill audit sequence:
 
@@ -682,9 +703,11 @@ Measured (host shared with desktop activity; paired same-session runs):
   `SYCL_Host compute` `414.04` MiB, `SYCL0_shared context` `1895.11` MiB,
   non-reclaimable `2969.31` MiB, `CPU_Mapped` `7393.18` MiB, total
   `10362.49` MiB (down from `841.16`/`3150.31`/`10543.49`).
-- README tables refreshed at build `d41ffe56a (12833)`: FA off pp512/1024
-  `48.6`/`58.7`, FA on `41.0`/`47.6`, q4_0 FA on `41.6`/`48.4` t/s; q4_0
-  pp2048/`-ub 2048` `42.2`/`46.8` t/s. Logs: `/tmp/opencode/readme2_*`.
+- README tables refreshed at build `d41ffe56a (12833)` on the working tree
+  (before `94de01247` was committed; later superseded by the chunked FA
+  refresh): FA off pp512/1024 `48.6`/`58.7`, FA on `41.0`/`47.6`, q4_0 FA on
+  `41.6`/`48.4` t/s; q4_0 pp2048/`-ub 2048` `42.2`/`46.8` t/s. Logs:
+  `/tmp/opencode/readme2_*`.
 
 ## CPU affinity fix (2026-12-16; `718c96ecf`)
 
@@ -852,8 +875,10 @@ Measured (host shared with desktop activity; paired same-session runs):
    dense inputs are roughly 64 + 32 MiB, plus SWA, at 16K). Device-side
    generation or shared input handling is the remaining reduction.
 3. q4_0 FA TILE K/V F16 staging scratch is removed for the folded Inkling 2
-   path by the working-tree native q4_0 TILE loader; other TILE paths still
-   stage F16.
+   path by the native q4_0 TILE loader (`94de01247`); other TILE paths still
+   stage F16. The chunked oneDNN path stages F16/q4_0/q8_0 chunks in fixed
+   scratch (~29.2 MiB at defaults, `n_q=1024`) that overlaps the existing
+   graph peak, so the 65K compute figure stays 660.16 MiB.
 4. SYCL MoE compact expert-major buffers (~0.1-0.2 GiB estimated).
 5. FA-fold TILE bias prefetch/cache and 3-head GQA grouping are done in
    `fa1803724` (pp1024 faster than disabled with unchanged memory); A/B checks
@@ -874,8 +899,11 @@ model `Inkling-2-Mini-UD-IQ1_S.gguf`:
 | q8_0 | `-fa on -ctk q8_0 -ctv q8_0` | `3.7664 +/- 0.77029` |
 
 These values are only comparable on this exact text and command; quantized V
-requires `-fa on`. The q4_0 and q8_0 difference is inside the one-chunk
-uncertainty, and `-fa on` changes the attention path relative to `-fa off`.
+requires `-fa on`. The table predates the per-token sink fix; the chunked FA
+pass measured F16 `3.4375` and q4_0 `3.4775` in the same one-chunk shape
+(`docs/development/inkling2-sycl-chunked-fa-design.md`). The q4_0 and q8_0
+difference is inside the one-chunk uncertainty, and `-fa on` changes the
+attention path relative to `-fa off`.
 Earlier one-chunk PPL values from other builds differ by about 0.01-0.02
 because of kernel rounding and one-chunk noise. Logs:
 `/tmp/opencode/ppl_hybrid_f16_faon.*`, `ppl_hybrid_q4_0_faon.*`,
@@ -1079,8 +1107,9 @@ Cache root: `~/.cache/llama-bins/`.
   `bench_tg_hybrid.*`, `bench_tg128_hybrid.*`, `bench_tg32_fa_on.*`,
   `bench_tg32_fa_off.*`, `bench_tg128_fa_on.*`: old README hybrid benchmark
   logs (stdout table plus stderr memory blocks and wall times).
-- `/tmp/opencode/readme_refresh_*.{out,err}`: current README table refresh
-  logs at `fa1803724`.
+- `/tmp/opencode/readme_refresh_*.{out,err}`: README table refresh logs at
+  `fa1803724`; `/tmp/opencode/readme2_*` at the q4_0 pass; and
+  `/tmp/opencode/readme3_*` for the current `c88c42717` refresh.
 - `/tmp/opencode/repro_pn.*`, `repro_nn.*`, `aff.*`, `fix_pn.*`, `fix_nn.*`,
   `fix_nn2.*`, `build_fix.log`, `build_stamp.log`: affinity-bug reproduction,
   fix validation, and rebuild logs.
@@ -1213,39 +1242,42 @@ Runtime precautions:
 
 ## Next steps after restart
 
-1. Validation is complete for the committed passes: completion answered
-   `The capital of France is Paris.` (`tinygroup_completion.log`), `SOFT_MAX`
-   tests are `214/214`, the p32 down check has `rms_rel=4.6e-7`, the
-   follow-up README refresh reran pp128-2048 plus `-ub 2048` with both FA
+1. The earlier committed passes have their validation below: completion
+   answered `The capital of France is Paris.` (`tinygroup_completion.log`),
+   `SOFT_MAX` tests are `214/214`, the p32 down check has `rms_rel=4.6e-7`,
+   the follow-up README refresh reran pp128-2048 plus `-ub 2048` with both FA
    modes at `eede54100` (logs `readme_*.log`), and `38229340d` measured
    one-chunk PPL `3.4464 +/- 0.61640` plus `-r 3 -fa off` pp512/pp1024
    `46.67`/`58.38` t/s. The hybrid pass (`569bcbee4`, binary linked before the
    commit with build stamp `f58161f53 (12800)`) passed pp512 `46.23`,
    tg128 `3.68`, one-chunk PPL `3.4515 +/- 0.61841`, and the completion check
-   with the manual Inkling template prompt.
-2. README carries the refreshed hybrid `-r 3` tables at `fa1803724`
-   (committed as `eb38046ad`, including FA off/on, q4_0 KV, and
-   `tg32`/`tg128`); the older `182b8b6ec` / `070a90b73`, `eede54100`, and
-   `38229340d` measurements are retained as history in the session doc and
-   the old `Hybrid benchmark refresh` section above.
+   with the manual Inkling template prompt. The chunked FA pass validation is
+   below; its remaining checks are in item 7.
+2. README carries the refreshed hybrid `-r 3` tables from `c88c42717`
+   (FA on/q4_0 at build stamp `94de01247 (12834)`, FA off unchanged from the
+   `d41ffe56a` refresh, including `tg32`/`tg128`); the older `fa1803724`,
+   `182b8b6ec`, `070a90b73`, `eede54100`, and `38229340d` measurements are
+   retained as history in the session doc and the old refresh sections above.
 3. The optimization pass is committed as `eede54100` and the S/M follow-up as
    `38229340d`. If continuing, the best next targets are:
    - big down experts (>128 rows) still use oneDNN F16 temp;
    - big/mid gate_up experts use K-slice above 256 rows and compact gate_up/down
      buffers are still F32 and unfused;
    - host gate_up MMID / device-side MMID or MMQ-with-ids (XL);
-   - `-fa on` generic TILE path; oneDNN SDPA rejects sinks and per-head masks;
+   - generic `-fa on` paths outside the chunked Inkling 2 gate (oneDNN SDPA
+     still rejects sinks and per-head masks; decode/short queries stay TILE/VEC);
    - remaining dense K-slice/control/attention/compact-buffer items.
 4. If a future experiment regresses, revert only that experiment; use
-   `fa1803724` (latest code commit; prior code commits `4136ae894`,
-   `0d4dfd9f0`, `6caa0b1c9`, `9f225d657`, `718c96ecf`, and `182b8b6ec`,
-   with docs `eb38046ad`, `5be73d458`, `3f6b0b0fd`, `26c335580`,
-   `cca40d516`, and `070a90b73` below; earlier `3ab9625fa`) rather than
-   applying the historical `checkpoint_uncommitted.patch`.
+   `c88c42717` (latest code commit; prior code commits `94de01247`,
+   `fa1803724`, `4136ae894`, `0d4dfd9f0`, `6caa0b1c9`, `9f225d657`,
+   `718c96ecf`, and `182b8b6ec`, with docs `eb38046ad`, `d41ffe56a`,
+   `5be73d458`, `3f6b0b0fd`, `26c335580`, `cca40d516`, and `070a90b73`
+   below; earlier `3ab9625fa`) rather than applying the historical
+   `checkpoint_uncommitted.patch`.
 5. Hybrid pass next targets:
-   - the README `tg32`/`tg128` rows were refreshed with combined
-     `-p 0 -n 32,128` runs at `fa1803724`; no separate CPU-only decode baseline
-     was added;
+   - the current README `tg32`/`tg128` rows are from combined `-p 0 -n 32,128`
+     runs in `c88c42717` (FA on/q4_0) and the `d41ffe56a` refresh (FA off); no
+     separate CPU-only decode baseline was added;
    - add logits comparisons and other-text PPL for quantized KV
      (`q4_0`/`q8_0`), and test `kv_unified` + quantized KV fallback (server
      default); llama-cli multi-turn decode -> prefill works, including
@@ -1261,29 +1293,38 @@ Runtime precautions:
    - fix the noisy fit `no_alloc` warning if desired;
    - the existing next optimization targets after `38229340d` remain open:
      big down experts, big/mid gate_up, compact buffers, device-side MMID,
-     `-fa on`, dense K-slice/control/attention.
+     generic `-fa on`, dense K-slice/control/attention.
 6. Relbias FA-fold (`4136ae894`, throughput fix `fa1803724`) next steps:
-   - pp1024 is fixed and committed as `fa1803724`, and the README tables were
-     refreshed at `fa1803724` in `eb38046ad`; pp1024 now runs faster than
-     `GGML_SYCL_INKLING2_FA_BIAS=0` with unchanged memory;
+   - pp1024 is fixed and committed as `fa1803724`; its README tables were
+     recorded in `eb38046ad`, later superseded by the chunked FA tables;
    - run pp256/512/2048 A/B against `GGML_SYCL_INKLING2_FA_BIAS=0` next;
    - run deterministic logits-level comparison / other-text PPL; one greedy
      completion A/B diverged after several tokens while PPL ranges overlapped.
+7. Chunked oneDNN FA (`c88c42717`) next steps:
+   - run full paired logits/max-abs checks and deterministic greedy completion
+     or multi-turn `llama-cli --jinja` against `-fa off` and TILE; the pass has
+     only first-64-output diagnostics, aggregate PPL, and a debug dispatch
+     trace (`/tmp/opencode/ppl64_lv5.err` logged `ONEDNN_CHUNKED` for 48 calls);
+   - compare a multi-chunk PPL against a reference; `--chunks 2` only completed;
+   - run model-level q8_0 PPL/quality (backend `sinks_2d=1` covers q8_0);
+   - optional scope left: F16 KV direct-binding, per-head mask chunk scanning,
+     and the strided interleaved C output test.
 
-## Chunked oneDNN FA pass (2026-12-19, uncommitted; after `94de01247`)
+## Chunked oneDNN FA pass (2026-12-19, committed as `c88c42717`; base `94de01247`)
 
 Implemented the item 2 design in `docs/development/inkling2-sycl-chunked-fa-design.md`:
 
 - Phase 0 per-token sinks: `fattn_sink_value` + sink stride/mode in `fattn-common.hpp`; fixed `fattn-tile.hpp` and `fattn-vec.hpp` token indexing and the CPU `flash_attn_ext` reference. Added `sinks_2d=1` backend tests.
-- Phase 1 `fattn-onednn-chunked.{hpp,cpp}`: pack Q, stage F16/q4_0/q8_0 KV chunks, `gemm_gqa` KQ/PV, fused folded relbias / per-token sinks / online softmax, accumulate and divide into `dst`. Env knobs: `GGML_SYCL_FA_ONEDNN_CHUNKED` (default 1), `GGML_SYCL_FA_CHUNK_KV` (512), `GGML_SYCL_FA_CHUNK_Q` (256). `ggml_sycl_fattn_get_extra` reserves the scratch; `needs_sync`/`uses_onednn` disable SYCL graph capture for the chunked path.
-- Phase 2 `scan_mask_chunks_kernel` + host active-table cache in `ggml_backend_sycl_context`; generation bumps when a split graph uid repeats in `ggml_backend_sycl_graph_compute_impl`. Non-broadcast per-head masks skip table usage.
-- Phase 3 q8_0 staging included; strided interleaved C output not adopted.
+- Phase 1 `fattn-onednn-chunked.{hpp,cpp}`: pack Q, stage F16/q4_0/q8_0 KV chunks into head-major contiguous F16 (accepting interleaved or head-major input strides), `gemm_gqa` KQ/PV, fused folded relbias / per-token sinks / online softmax, accumulate partial output directly into `dst` (no `O_accum_f32`) and divide on the last active chunk. Env knobs: `GGML_SYCL_FA_ONEDNN_CHUNKED` (default 1), `GGML_SYCL_FA_CHUNK_KV` (default 512, clamped/rounded to 32), `GGML_SYCL_FA_CHUNK_Q` (default 256, clamped 1..1024). `ggml_sycl_fattn_get_extra` reserves ~29.2 MiB of scratch at defaults and `n_q=1024`; `needs_sync`/`uses_onednn` disable SYCL graph capture for the chunked path. Actual dispatch gate is listed in the design doc: `Q >= 32`, `D == 128`, single stream, `rep <= 8`, F16/q4_0/q8_0 KV, no softcap/ALiBi, one of folded relbias/sinks/per-head F16 mask.
+- Phase 2 `scan_mask_chunks_kernel` + host active-table cache (up to 32 entries) in `ggml_backend_sycl_context`; generation bumps when a split graph uid repeats in `ggml_backend_sycl_graph_compute_impl` (uid 0 also bumps). Non-broadcast per-head masks skip table usage.
+- Phase 3 q8_0 staging included (exercised by the backend test; model PPL covers F16/q4_0 only); strided interleaved C output experiment was not run or adopted.
 
-Validation (all on the working tree; sequential runs):
+Validation (sequential runs on the `c88c42717` pass; measurement build reported `94de01247 (12834)`):
 
-- `test-backend-ops test -o FLASH_ATTN_EXT -b SYCL0 -p 'sinks_2d=1'`: 6/6, also with `GGML_SYCL_FA_CHUNK_KV=96`; `CHUNK_Q=128 + CHUNK_KV=128` 1024-token test passed.
-- Folded / non-folded chunked vs TILE `pp1024` first-64-float diagnostics: relative RMS `0.00015-0.0013` (max abs `0.003`).
-- One-chunk PPL: F16 `-fa on` chunked `3.4375` vs TILE `3.4403`; q4_0 chunked `3.4775` vs TILE `3.4633` (pre-fix `3.6593`/`3.8178`). `--chunks 2` completed.
-- Hybrid `-r 3` refresh at build `94de01247 (12834)`: q4_0 `-fa on` pp512/1024/2048 and pp2048 `-ub 2048` `47.32`/`57.66`/`56.21`/`63.28` t/s (pp4096 r1 `54.36`); F16 `-fa on` `46.00`/`55.77`/`56.88`/`64.61` t/s. Old q4_0 baseline `41.6/48.4/42.2/46.8`; F16 baseline `41.0/47.6/41.1/44.8`.
+- `test-backend-ops test -o FLASH_ATTN_EXT -b SYCL0 -p 'sinks_2d=1'`: 6/6, also with `GGML_SYCL_FA_CHUNK_KV=96`; `CHUNK_Q=128 + CHUNK_KV=128` 1024-token test passed. The `sinks_2d=1` cases cover F16 (including `nb=1024` multi-Q-tile; the separate `CHUNK_Q=128 + CHUNK_KV=128` run covers multi-KV-chunk), q4_0, q8_0, and non-chunked TILE/VEC shapes.
+- Folded / non-folded chunked vs TILE `pp1024` first-64-float diagnostics: relative RMS `0.00015-0.0013` (max abs `0.003`); logs show `ONEDNN_CHUNKED` and `TILE` dispatch.
+- One-chunk PPL (chunked enabled vs TILE with `GGML_SYCL_FA_ONEDNN_CHUNKED=0`): F16 `-fa on` chunked `3.4375` vs TILE `3.4403`; q4_0 chunked `3.4775` vs TILE `3.4633` (pre-fix `3.6593`/`3.8178`). The PPL logs do not capture the dispatch line; a separate `GGML_SYCL_MKL_FA_DEBUG=1 -lv 5` q4_0 PPL at `-c 64 --chunks 1 -b 64` logged `ONEDNN_CHUNKED` for all 48 calls (`/tmp/opencode/ppl64_lv5.err`). `--chunks 2` completed only, with no reference comparison.
+- Hybrid `-r 3` refresh at build `94de01247 (12834)`: q4_0 `-fa on` pp512/1024/2048 and pp2048 `-ub 2048` `47.32`/`57.66`/`56.21`/`63.28` t/s (pp4096 r1 `54.36`); F16 `-fa on` `46.00`/`55.77`/`56.88`/`64.61` t/s. Old q4_0 baseline `41.6/48.4/42.2/46.8`; F16 baseline `41.0/47.6/41.1/44.8`; F16 `-fa off` `48.6/58.7/57.2/62.3`.
 - 65K q4_0 memory: `SYCL0 compute` `660.16` MiB, `SYCL_Host compute` `414.04` MiB, total `10362.49` MiB (unchanged).
-- Logs: `/tmp/opencode/chunk_ppl_*`, `/tmp/opencode/chunk_pp1024_*`, `/tmp/opencode/chunk_pp2048_*`, `/tmp/opencode/chunk_pp4096_*`, `/tmp/opencode/mem65_chunk.err`, `/tmp/opencode/diag_*`, `/tmp/opencode/test_s2d_all*`, `/tmp/opencode/build_final1.log`.
+- Not validated in this pass: full paired logits/max-abs or greedy/multi-turn equivalence, other-text PPL, q8_0 model PPL, or multi-chunk PPL reference comparison. These, plus F16 KV direct-binding, strided C output, and per-head mask chunk scanning, remain open.
+- Logs: `/tmp/opencode/chunk_ppl_*`, `/tmp/opencode/ppl64_lv5.err`, `/tmp/opencode/chunk_pp1024_*`, `/tmp/opencode/chunk_pp2048_*`, `/tmp/opencode/chunk_pp4096_*`, `/tmp/opencode/mem65_chunk.err`, `/tmp/opencode/diag_*`, `/tmp/opencode/test_s2d_all*`, `/tmp/opencode/readme3_*`, `/tmp/opencode/build_final1.log`.

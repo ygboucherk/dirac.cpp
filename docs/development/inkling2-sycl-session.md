@@ -1,4 +1,4 @@
-# Inkling 2 SYCL session, 2026-12-11/17
+# Inkling 2 SYCL session, 2026-12-11/19
 
 This note records the session and follow-up passes: it started with the
 350 GFLOPS audit and covers the SIMT fused expert GEMM, the vectorized B stage,
@@ -17,7 +17,8 @@ multi-turn/quantized-PPL docs (`8b1c53eb0`, `2f74b3593`). Updated
 2026-12-17 for the SYCL relbias no-alloc pass (`0d4dfd9f0`), FA bias fold
 (`4136ae894`), TILE bias throughput fix (`fa1803724`), and README benchmark
 refresh (`eb38046ad`, build `fa1803724 (12830)`). Updated
-2026-12-15 for the hybrid pass and the
+2026-12-19 for the chunked oneDNN FA pass (`c88c42717`, build stamp
+`94de01247 (12834)`). Updated 2026-12-15 for the hybrid pass and the
 short-prefill/header fix. Updated 2026-12-14: the MoE down
 projection is the default fused route. Later commits add the Q8_0 MMID staging
 fix (`7a2fed4f3`), the opt-in gate_up K-slice (`3194e287a`), its check
@@ -44,8 +45,9 @@ the S/M follow-up pass is `38229340d`.
 - Model: `Inkling-2-Mini-UD-IQ1_S.gguf`, 7.22 GiB, 26.07 B, 24 layers,
   loop over 6..17 x3, 128 experts, top-8.
 - Ring: 3 slots, depth 2, 1221.70 MiB `SYCL0_shared`, direct fill.
-- Start-of-session branch `chasing-gigaflops`, base `ba8a6f5b3` (current
-  branch `longer-contexts`; see the commit list).
+- Start-of-session branch `chasing-gigaflops`, base `ba8a6f5b3` (later
+  passes ran on `longer-contexts`; current branch `faster-q4-prefill`; see the
+  commit list).
 - Commits: `49c9286c2`, `7812c380b`, `71b443476`, `f7e2fcbda`,
   `dec301eba`, `f60000c50`, `f62e40cab`, `5669e96fc`, `40934b1cf`; the docs
   `c3de699e2`, `730ce1c9a`, `e11ae151d`, `4437e788a`; later `7a2fed4f3`,
@@ -64,7 +66,8 @@ the S/M follow-up pass is `38229340d`.
   `26c335580` and `3f6b0b0fd`, the hybrid decode CPU default-on change
   `9f225d657`, the SYCL relbias no-alloc/fold/fix commits
   `0d4dfd9f0`/`4136ae894`/`fa1803724`, and the README refresh `eb38046ad`
-  on branch `longer-contexts` (earlier docs refresh `5c067cbf7`).
+  on branch `longer-contexts`, then `94de01247`/`c88c42717` on
+  `faster-q4-prefill` (earlier docs refresh `5c067cbf7`).
 - Build `build-sycl`, oneDNN 2026.1, `GGML_SYCL_F16=ON`, `GGML_SYCL_DNNL=on`;
   at `794a8fdd8` the benchmark binary reported build stamp `be38497b7 (12791)`;
   after the `eede54100` rebuild it reported `eede54100 (12794)`; the
@@ -74,9 +77,9 @@ the S/M follow-up pass is `38229340d`.
   `182b8b6ec (12808)`; after the `718c96ecf` rebuild the benchmark binary
   reported `718c96ecf (12811)`; the `9f225d657` rebuild reported
   `9f225d657 (12814)`, and the later quantized-KV benchmark rebuild reported
-  `03f428f6d (12825)`. The current build after the relbias fix and README
-  refresh reports `fa1803724 (12830)` for `llama-bench`, `llama-cli`, and
-  `llama-perplexity`.
+  `03f428f6d (12825)`. The current build after the q4_0 prefill and chunked
+  oneDNN FA passes reports `94de01247 (12834)` for `llama-bench`, `llama-cli`,
+  and `llama-perplexity`; current library hashes are in the handoff.
 
 ## The 350 GFLOPS audit
 
@@ -620,7 +623,8 @@ The clock headroom is 950 -> 1200 MHz (up to +26%). The oneDNN GEMMs are
   rms_norm(message))` + add), so the `RMS_NORM RMS_NORM CONCAT` chain does
   not exist. The split avoids the concat copy on purpose.
 - Other unfused chains: relbias+softmax and QK+relbias+softmax (the `-fa on`
-  path is the full fusion, but slower here), norm+add, norm+matmul,
+  path is the full fusion; it was slower here before the chunked oneDNN FA
+  pass in `c88c42717`), norm+add, norm+matmul,
   `get_rows`+embedding, and `CONT`+softmax. The attention bias add is folded
   into the softmax (`ADD + SOFT_MAX`) and the clip scale mul into the L2 clip
   (`MUL + L2_CLIP`); the attention gate is vectorized, not fused. The SYCL
@@ -1218,8 +1222,8 @@ the folded bias inputs. Paired `-r 3` hybrid q4_0 `-fa on` pp1024 runs
 measured 46.2-47.5 t/s with the fold versus 44.5-46.4 t/s with
 `GGML_SYCL_INKLING2_FA_BIAS=0`; `SYCL0 compute` stayed 267.16 MiB. Paired
 one-chunk q4 PPL measured `3.7708` vs `3.7403`. Other sizes were not
-A/B-tested against `GGML_SYCL_INKLING2_FA_BIAS=0`; the README tables were
-refreshed at `fa1803724` in `eb38046ad` (logs
+A/B-tested against `GGML_SYCL_INKLING2_FA_BIAS=0`; the README tables at that
+pass were refreshed at `fa1803724` in `eb38046ad` (logs
 `/tmp/opencode/readme_refresh_*`). Logs:
 `/tmp/opencode/ab_pp1024_*`, `ppl_final_*`, `ppl_ncols6_*`,
 `ppl_relbias_noalloc_faoff2.*`, `ppl_relbias_fix2_q4.*`,
@@ -1261,8 +1265,10 @@ One-chunk PPL on the frozen 4000-byte excerpt `docs/development/ppl.txt`,
 | q8_0 | `-fa on -ctk q8_0 -ctv q8_0` | `3.7664 +/- 0.77029` |
 
 These values are only comparable on this exact text and command; quantized V
-requires `-fa on`. The q4_0 and q8_0 difference is inside the one-chunk
-uncertainty, and `-fa on` changes the attention path relative to `-fa off`.
+requires `-fa on`. The table predates the per-token sink fix; the chunked FA
+pass measured F16 `3.4375` and q4_0 `3.4775` in the same one-chunk shape. The
+q4_0 and q8_0 difference is inside the one-chunk uncertainty, and `-fa on`
+changes the attention path relative to `-fa off`.
 Earlier one-chunk PPL values from other builds differ by about 0.01-0.02
 because of kernel rounding and one-chunk noise.
 
@@ -1290,6 +1296,7 @@ because of kernel rounding and one-chunk noise.
 | Fused wider gate_up with F16 activation cache | left opt-in: 42.41 vs 43.14 (slower); tiny gate_up fused default grouped in `eede54100` | - |
 | Post-scheduler SYCL relbias no-alloc pass | done in `0d4dfd9f0`: pp1024 `SYCL0 compute` 408.34 -> 267.16 MiB; pp2048 601.34 -> 333.16 MiB; PPL rechecked | - |
 | SYCL relbias FA bias fold | done in `4136ae894`: final F16 mask no-alloc; pp2048 `SYCL0 compute` 333.16 -> 280.16 MiB; `fa1803724` TILE prefetch/cache + 3-head GQA grouping made pp1024 A/B faster than disabled with unchanged memory; README refreshed in `eb38046ad`; other sizes A/B and logits checks still open | - |
+| Chunked oneDNN FA with per-token sinks and folded relbias | done in `c88c42717`: q4_0 pp1024 `57.66`, F16 pp1024 `55.77`, pp2048 `-ub 2048` `63.28`/`64.61` t/s (`-r 3`); 65K `SYCL0 compute` unchanged `660.16` MiB; backend `sinks_2d=1` 6/6; full logits/greedy/multi-turn checks, q8_0 model PPL, and optional F16 bind/per-head mask scan/strided C remain open | - |
 | Gate_up per-expert src1 gather (small buffer instead of 72 MiB staging) | done; buffer residency win, clock neutral | - |
 | 64x64 fused tile with 256 threads | rejected: 39.38 vs 41.44 off (slower) | - |
 | Partial half2 accumulation (widen every 4 or 8 K) for the fused tile | rejected: neutral (40.89 vs 40.78), accuracy risk | - |
@@ -1308,7 +1315,7 @@ because of kernel rounding and one-chunk noise.
 | RELBIAS head-shared table loads + masked softmax exp skip | done in `38229340d` | - |
 | Dense weight F16 cache trial | rejected: 54.52 vs 56.92 t/s, memory pressure; reverted | - |
 | Compact gate_up F16 | assessed: worse net traffic without F16 GEMM dst; not implemented | - |
-| Hybrid GPU prefill / CPU decode with shared KV/recurrent cache | committed as `569bcbee4`; fixes `3ab9625fa`; cleanups `f471b5924` / `182b8b6ec`; OpenMP main-thread affinity restore `718c96ecf` (combined `-p ... -n ...` and multi-size decode runs now complete); hybrid decode CPU default on in `9f225d657` (conflicting stream/op-offload flags need the explicit opt-out); current README hybrid `-r 3` tables refreshed at `fa1803724` in `eb38046ad` (pp512 49.1 `-fa off` / 40.6 `-fa on`, q4_0 table and tg32/tg128 in README); CPU fusion overlap fix `6caa0b1c9`; one-chunk quantized-KV PPL on `docs/development/ppl.txt` and llama-cli multi-turn work; quantized-KV logits/other texts, `kv_unified` fallback, and server/parallel decode remain open | - |
+| Hybrid GPU prefill / CPU decode with shared KV/recurrent cache | committed as `569bcbee4`; fixes `3ab9625fa`; cleanups `f471b5924` / `182b8b6ec`; OpenMP main-thread affinity restore `718c96ecf` (combined `-p ... -n ...` and multi-size decode runs now complete); hybrid decode CPU default on in `9f225d657` (conflicting stream/op-offload flags need the explicit opt-out); current README hybrid `-r 3` tables from `c88c42717` (FA on/q4_0) and the `d41ffe56a` refresh (FA off), including tg32/tg128; CPU fusion overlap fix `6caa0b1c9`; one-chunk quantized-KV PPL on `docs/development/ppl.txt` and llama-cli multi-turn work; quantized-KV logits/other texts, `kv_unified` fallback, and server/parallel decode remain open | - |
 
 The audit leaves these scalar on purpose: the plain unary ops
 (sigmoid/log/clamp), `scale_f32`, and `k_sum_rows_f32`; `CTRL_NORM` is dead.
@@ -1342,11 +1349,14 @@ reachable without XMX or a better GEMM kernel.
   40.58 t/s). The K-slice is now default with F32/F16 src1 for experts above
   `GGML_SYCL_GATEUP_KSLICE_MIN_N` (default 256 in `38229340d`;
   `GGML_SYCL_GATEUP_KSLICE=0` disables it); the current README hybrid tables
-  were refreshed at `fa1803724` / `eb38046ad` (`-r 3`, `-fa off`
-  pp128/256/512/1024/2048/`-ub 2048`
-  `24.5`/`37.8`/`49.1`/`59.8`/`58.2`/`63.2`, `-fa on`
-  `23.8`/`34.0`/`40.6`/`46.8`/`40.8`/`44.5` t/s, plus q4_0 KV and
-  `tg32`/`tg128`). The previous `182b8b6ec` table was
+  are from `c88c42717` (FA on/q4_0 at build `94de01247 (12834)`) and the
+  `d41ffe56a` refresh (FA off at build `d41ffe56a (12833)`): `-fa off`
+  pp128/256/512/1024/2048/`-ub 2048` `24.4`/`36.9`/`48.6`/`58.7`/`57.2`/`62.3`,
+  `-fa on` `23.9`/`35.4`/`46.0`/`55.8`/`56.9`/`64.6`, and q4_0 `-fa on`
+  `23.6`/`35.9`/`47.3`/`57.7`/`56.2`/`63.3` t/s, plus `tg32`/`tg128`. The
+  earlier `fa1803724` table was `-fa off` `24.5`/`37.8`/`49.1`/`59.8`/`58.2`/
+  `63.2`, `-fa on` `23.8`/`34.0`/`40.6`/`46.8`/`40.8`/`44.5` t/s; the earlier
+  `182b8b6ec` table was
   `21.8`/`35.3`/`46.6`/`57.7`/`55.6`/`59.1` and
   `19.7`/`30.1`/`39.1`/`46.9`/`41.6`/`45.9`; the earlier `eede54100` table
   was `22.4`/`34.8`/`45.7`/`56.7`/`54.5`/`58.0` and
@@ -1408,8 +1418,9 @@ reachable without XMX or a better GEMM kernel.
   ring; on this 7.5 GiB host the CPU decode speed is below the CPU-only
   warm-cache range because the pinned ring and model compete for RAM
   (the current `tg32`/`tg128` README rows were measured in combined
-  `-p 0 -n 32,128` runs at `fa1803724`; before the `718c96ecf` affinity fix
-  they had been measured in separate invocations). Passing
+  `-p 0 -n 32,128` runs in `c88c42717` for FA on/q4_0 and the `d41ffe56a`
+  refresh for FA off; before the `718c96ecf` affinity fix they had been
+  measured in separate invocations). Passing
   `--no-stream-weights` or `--op-offload` (or
   `--stream-weights 0`/`-opo 1`) requires `--no-hybrid-decode-cpu` in common
   tools or `--hybrid-decode-cpu 0` in `llama-bench`. Short prompts
@@ -1421,9 +1432,11 @@ reachable without XMX or a better GEMM kernel.
   server/parallel cases remain open; llama-cli multi-turn (including
   quantized KV) works.
 
-## Chunked oneDNN FA pass (2026-12-19, uncommitted after `94de01247`)
+## Chunked oneDNN FA pass (2026-12-19, committed as `c88c42717`; base `94de01247`)
 
 - Phase 0 sink fix: shared `fattn_sink_value` in `fattn-common.hpp`; TILE/VEC token indexing fixed; CPU `flash_attn_ext` reference fixed; per-token 2D sink tests added.
 - Phase 1/2/3: new `fattn-onednn-chunked.{hpp,cpp}` with folded Inkling relbias, per-token sinks, F16/q4_0/q8_0 staging, online softmax, cached GPU mask chunk scanning, and destination-tile zeroing/skipping. Scratch in `ggml_sycl_fattn_extra`.
-- Validation: `sinks_2d=1` 6/6 default and KV=96; folded/non-folded pp1024 diagnostic relative RMS <=0.0013; PPL F16 `3.4375` vs TILE `3.4403`, q4_0 `3.4775` vs `3.4633`; `-r 3` q4_0 pp512/1024/2048 and pp2048 `-ub 2048` `47.32`/`57.66`/`56.21`/`63.28` t/s (pp4096 r1 `54.36`); F16 `46.00`/`55.77`/`56.88`/`64.61` t/s; 65K memory unchanged `660.16` MiB `SYCL0 compute` / `10362.49` total.
-- Working tree also has README benchmarks refreshed separately; commit not made.
+- Phase 0 tests: backend `sinks_2d=1` covers F16, q4_0, q8_0, multi-token TILE, VEC, and 1024-token Q; the CPU `flash_attn_ext` 2-D sink reference was fixed.
+- Validation: `sinks_2d=1` 6/6 default and KV=96; `CHUNK_Q=128` + `CHUNK_KV=128` 1024-token case passed; folded/non-folded pp1024 first-64-float diagnostics relative RMS `0.00015-0.0013` (max abs `0.003`, logs show `ONEDNN_CHUNKED`/`TILE`); one-chunk PPL (chunked vs TILE) F16 `3.4375` vs `3.4403`, q4_0 `3.4775` vs `3.4633`; separate `-lv 5` q4_0 PPL logged `ONEDNN_CHUNKED` for 48 calls (`/tmp/opencode/ppl64_lv5.err`); `-r 3` q4_0 pp512/1024/2048 and pp2048 `-ub 2048` `47.32`/`57.66`/`56.21`/`63.28` t/s (pp4096 r1 `54.36`); F16 `46.00`/`55.77`/`56.88`/`64.61` t/s; 65K memory unchanged `660.16` MiB `SYCL0 compute` / `10362.49` total.
+- Not validated: full logits/greedy/multi-turn equivalence, other-text PPL, q8_0 model PPL, or a multi-chunk PPL reference; `--chunks 2` completed only. Optional F16 KV direct-binding, per-head mask scanning, and strided C output remain open.
+- README benchmarks were refreshed in the same pass (recorded in `c88c42717`; measurement build `94de01247 (12834)`); nothing pushed.

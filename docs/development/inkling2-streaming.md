@@ -180,13 +180,13 @@ fusion when no overlap occurs and falls back to unfused ops when it does.
 
 The SYCL Inkling2 relbias chain is matched before allocation, and when it
 feeds a flash-attention node the final per-head F16 mask is folded into the
-TILE kernel. `ggml_backend_sycl_graph_optimize()` marks the relbias
-intermediates (and the final mask node) with `GGML_TENSOR_FLAG_NO_ALLOC`,
-`ggml-alloc` skips those tensors, and `add_alloc_dep` keeps the external
-relbias sources alive until the fused node. FA reads `tab`/`Rcur`/`pos`/raw
-mask from `src[6..9]` and computes the bias on the fly in TILE; the raw causal
-mask is still used for the `KV_max` scan. The final mask is no longer allocated
-or written.
+TILE and chunked oneDNN FA paths. `ggml_backend_sycl_graph_optimize()` marks
+the relbias intermediates (and the final mask node) with
+`GGML_TENSOR_FLAG_NO_ALLOC`, `ggml-alloc` skips those tensors, and
+`add_alloc_dep` keeps the external relbias sources alive until the fused node.
+FA reads `tab`/`Rcur`/`pos`/raw mask from `src[6..9]` and computes the bias on
+the fly; the raw causal mask is still used for the `KV_max` scan and chunk
+activity table. The final mask is no longer allocated or written.
 
 Measured with hybrid q4_0 `-fa on`: `SYCL0 compute` dropped from 408.34 to
 267.16 MiB at pp1024 (the mask removal is absorbed by another peak there) and
@@ -203,9 +203,10 @@ rows and caches raw mask offsets before KQ compute, and for fused head-dim-128
 `gqa_ratio % 3 == 0` calls groups 3 Q heads (`ncols=6`) to share the table/raw
 mask inputs. Paired `-r 3` hybrid q4_0 `-fa on` pp1024 runs measured 46.2-47.5
 t/s with the fold versus 44.5-46.4 t/s with `GGML_SYCL_INKLING2_FA_BIAS=0`,
-with `SYCL0 compute` unchanged at 267.16 MiB. The README tables were refreshed
-at `fa1803724` in `eb38046ad`; other sizes were not A/B-tested against the
-disabled path. The fold is retained because it removes the 768 MiB mask and
+with `SYCL0 compute` unchanged at 267.16 MiB. The README tables at that pass
+were refreshed at `fa1803724` in `eb38046ad`; other sizes were not A/B-tested
+against the disabled path. The fold is retained because it removes the 768 MiB
+mask and
 its attention traffic.
 
 One-chunk PPL on the frozen 4000-byte excerpt `docs/development/ppl.txt`
@@ -220,9 +221,11 @@ model `Inkling-2-Mini-UD-IQ1_S.gguf`):
 | q8_0 | `-fa on -ctk q8_0 -ctv q8_0` | `3.7664 +/- 0.77029` |
 
 These values are only comparable on this exact text and command; quantized V
-requires `-fa on`. The table predates the relbias no-alloc/fold passes; the
-later checks are below. The q4_0 and q8_0 difference is inside the one-chunk
-uncertainty, and `-fa on` changes the attention path relative to `-fa off`.
+requires `-fa on`. The table predates the per-token sink fix and the relbias
+no-alloc/fold passes; the later checks are below. The chunked FA pass measured
+F16 `3.4375` and q4_0 `3.4775` in the same one-chunk shape. The q4_0 and q8_0
+difference is inside the one-chunk uncertainty, and `-fa on` changes the
+attention path relative to `-fa off`.
 Earlier one-chunk PPL values in this file or the handoff from other builds
 differ by about 0.01-0.02 because of kernel rounding and one-chunk noise.
 The SYCL relbias no-alloc pass rechecked `-fa off` at `3.4485` and q4_0
@@ -232,8 +235,9 @@ on a busy host; the throughput-fix build measured `3.7708` vs `3.7403` in a
 paired run. Both ranges overlap and GPU logits are not bit-reproducible.
 Greedy and logits-level equivalence checks remain open.
 
-The current `-r 3` hybrid tables (including `tg32` and `tg128`, refreshed on
-the working tree at build `d41ffe56a (12833)`) are in the
+The current `-r 3` hybrid tables (including `tg32` and `tg128`, refreshed in
+`c88c42717` at build stamp `94de01247 (12834)`; FA off unchanged from the
+`d41ffe56a` refresh) are in the
 [README](../../README.md); they supersede the initial single-run numbers
 below. The initial hybrid pass at commit `569bcbee4` (`-fa off`, `-t 10`; the
 binary was linked before the commit and reports build stamp
@@ -314,7 +318,10 @@ GGML_SYCL_FG_HALF_DECODE=1   half2 A decode in the fused tile (off by default, a
 GGML_SYCL_GATEUP_KSLICE=0    disable the default K-sliced gate_up dequant for F32/F16-src1 MMID (unset/1 enables)
 GGML_SYCL_GATEUP_KSLICE_MIN_N=<n>  only K-slice gate_up experts wider than n rows (default 256)
 GGML_SYCL_GATEUP_KSLICE_CHECK=1  compare the K-sliced gate_up with the full path
--fa on                       force flash attention (row-list path: kv_unified + F16 K/V)
+GGML_SYCL_FA_ONEDNN_CHUNKED=0 fall back from chunked oneDNN FA to TILE (default 1)
+GGML_SYCL_FA_CHUNK_KV=<n>    chunked FA KV chunk, default 512 (clamped/rounded to 32)
+GGML_SYCL_FA_CHUNK_Q=<n>     chunked FA Q tile, default 256 (clamped 1..1024)
+-fa on                       force flash attention (dense FLASH_ATTN_EXT; chunked oneDNN for eligible prefill; row-list only with kv_unified + F16 K/V)
 ```
 
 `LLAMA_STREAM_FILL_THREADS` splits one layer fill across threads, default 2.
@@ -363,14 +370,14 @@ memory report and before a timing row:
 | `CPU_Mapped` model | 7393.18 | reclaimable mmap model |
 | reported total | 10543.49 | non-reclaimable + mapped model |
 
-The remaining device-side long-context peaks are the q4_0 K/V F16 staging and
+The remaining device-side long-context peak was the q4_0 K/V F16 staging and
 workspace; the host-side peak is dominated by the dense mask/position inputs.
-A native q4_0 TILE path and device-side/generated inputs are the main
-remaining reductions.
+The native q4_0 TILE path is done (`94de01247`), and device-side/generated
+mask and position inputs are the main remaining reduction.
 
-The working-tree native q4_0 TILE path removes the F16 K/V staging for the
-folded Inkling 2 q4_0 path. The same stopped-before-timing `llama-bench` run
-now reports:
+The native q4_0 TILE path removes the F16 K/V staging for the folded Inkling 2
+q4_0 path. A stopped-before-timing `llama-bench` run of the same setup
+reports:
 
 | component | MiB | notes |
 |---|---:|---|
@@ -384,8 +391,8 @@ now reports:
 The native path also reads q4_0 directly in the TILE loops for the folded path;
 the non-folded q4_0 path still stages F16.
 
-The subsequent chunked oneDNN FA pass keeps the same 65K footprint: a
-stopped-before-timing run after `94de01247` still reports `SYCL0_shared`
+The subsequent chunked oneDNN FA pass in `c88c42717` keeps the same 65K
+footprint: a stopped-before-timing run still reports `SYCL0_shared`
 `1895.11 MiB`, `SYCL0 compute` `660.16 MiB`, `SYCL_Host compute` `414.04 MiB`,
 non-reclaimable `2969.31 MiB`, and total `10362.49 MiB`. The chunk scratch is
 reserved in the FA output allocation and overlaps the existing graph peak; the
@@ -414,14 +421,13 @@ path gathers K/V rows into contiguous F16 buffers and requires F16 K/V
 (`ggml_sycl_flash_attn_ext` / `ggml_sycl_flash_attn_ext_supported` in
 `ggml/src/ggml-sycl/fattn.cpp`), so quantized KV with unified cache must fall
 back to dense-mask attention. The per-head mask patch makes `-fa auto` enable
-FA for this model; the gather is correct, but FA is slower than the manual
-oneDNN attention path at pp1024: the current README hybrid table at
-`fa1803724` has `59.8` vs `46.8` t/s (about -22%); the previous `182b8b6ec`
-table had `57.7` vs `46.9` (about -19%); the `794a8fdd8` table had `49.5` vs
-`42.5` (about -14%), the earlier `722a43d4c` table showed -12% (`43.0` vs
-`37.7`), and the `-r 1` reference after `794a8fdd8` is `49.78` vs `41.99`
-(about -16%). Use `-fa off` for prefill speed and `-fa on` only when memory is
-tight.
+FA for this model. Before the chunked FA pass, the TILE path was slower than
+the manual oneDNN attention path at pp1024 (`fa1803724`: `59.8` vs `46.8` t/s,
+about -22%). Since `c88c42717`, single-stream prefill uses the chunked oneDNN
+GEMM FA path and is within about 1-5% of `-fa off` (`-r 3`: q4_0 pp1024 `57.7`
+vs `58.7`, F16 `55.8` vs `58.7`; both pp2048 `-ub 2048` rows are faster than
+`-fa off`). `-fa off` remains slightly faster for pp512/pp1024 F16 prefill; otherwise
+`-fa on` is near parity and saves memory.
 
 ## Parallel prefetch
 

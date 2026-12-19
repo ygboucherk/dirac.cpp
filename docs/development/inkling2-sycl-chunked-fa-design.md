@@ -19,7 +19,7 @@ Why `-fa on` lags `-fa off` despite attention being only 6.4% of `pp1024` FLOPs:
 
 **Goal**: Build a chunked Flash Attention path using `DnnlGemmWrapper::gemm_gqa` + a fused SYCL relbias/sink/online-softmax kernel + per-chunk `q4_0`/F16 KV staging. This gives:
 - oneDNN GEMM throughput on attention (matching or slightly beating `-fa off` at `pp512`-`pp2048`, and 2x-3x+ faster than TILE at `16K-64K`),
-- constant `O(Q_TILE * KV_CHUNK)` scratch memory regardless of `n_kv` (preserving the 65K `SYCL0 compute` footprint),
+- bounded scratch memory independent of `n_kv` (`O(n_q * D + Q_TILE * KV_CHUNK)`, preserving the 65K `SYCL0 compute` footprint),
 - native support for `q4_0` (and `q8_0`/F16) KV caches, folded Inkling 2 relbias, and per-token sinks,
 - zero host syncs in the steady-state per-layer loop.
 
@@ -180,10 +180,12 @@ Call `DnnlGemmWrapper::gemm_gqa`:
   - `ggml/src/ggml-sycl/fattn-onednn-chunked.hpp`
   - `ggml/src/ggml-sycl/fattn-onednn-chunked.cpp`
 - **Modified**:
-  - `ggml/src/ggml-sycl/fattn.cpp` (dispatch + `ggml_sycl_fattn_get_extra` no-full-staging check)
-  - `ggml/src/ggml-sycl/fattn-tile.hpp` + `fattn-common.hpp` (Phase 0 per-token `sinks` stride fix)
+  - `ggml/src/ggml-sycl/fattn.cpp` + `fattn.hpp` (dispatch, sync/oneDNN flags, extra scratch)
+  - `ggml/src/ggml-sycl/fattn-common.hpp` + `fattn-tile.hpp` + `fattn-vec.hpp` (Phase 0 per-token `sinks` fix)
+  - `ggml/src/ggml-cpu/ops.cpp` (CPU `flash_attn_ext` 2-D sink reference fix)
   - `ggml/src/ggml-sycl/common.hpp` (Phase 2 cached chunk-active table + compute generation counter)
-  - `ggml/src/ggml-sycl/ggml-sycl.cpp` (env knob `GGML_SYCL_FA_ONEDNN_CHUNKED` + generation bump in graph compute)
+  - `ggml/src/ggml-sycl/ggml-sycl.cpp` (env knobs + generation bump in graph compute)
+  - `tests/test-backend-ops.cpp` (`sinks_2d=1` cases)
 
 ## 6. Validation Criteria
 
@@ -200,19 +202,20 @@ Call `DnnlGemmWrapper::gemm_gqa`:
 
 ## 7. Implementation Status (2026-12-19)
 
-Implemented in the working tree after `94de01247` (not committed yet):
+Implemented and committed as `c88c42717` (base `94de01247`):
 
 - **Phase 0**: `fattn-common.hpp` now carries sink shapes/strides and a shared `fattn_sink_value` helper; `fattn-tile.hpp` uses the real token index and `fattn-vec.hpp` uses `ic0 + j` with an out-of-range guard. The CPU `flash_attn_ext` reference had the same 1D-only sink indexing, so `ggml/src/ggml-cpu/ops.cpp` received the same helper. New `sinks_2d=1` backend tests cover F16, q4_0, q8_0, multi-token TILE, VEC (`Q=2`), and 1024-token Q.
-- **Phase 1**: added `ggml/src/ggml-sycl/fattn-onednn-chunked.hpp/.cpp`. It packs Q once, stages F16/q4_0/q8_0 KV per chunk (interleaved or head-major strides), runs `gemm_gqa` for KQ and PV, fuses folded relbias + per-token sinks + online softmax, accumulates into `dst`, and zeroes inactive Q tiles. The folded Inkling path (`rep == 3`, `n_rel == 16`) has a vectorized SLM/float4 dot path. Scratch is reserved in `ggml_sycl_fattn_extra`, so the 65K memory footprint stays at the previous `SYCL0 compute` peak. Env knobs: `GGML_SYCL_FA_ONEDNN_CHUNKED` (default 1), `GGML_SYCL_FA_CHUNK_KV` (default 512), `GGML_SYCL_FA_CHUNK_Q` (default 256).
-- **Phase 2**: `scan_mask_chunks_kernel` computes a per-tile active table on device; the host table is cached per mask tensor/shape/tile config. A new ubatch is detected when a split graph uid repeats in `ggml_backend_sycl_graph_compute_impl`, which bumps the generation and clears the cache. With base + SWA masks that is 2 scans/readbacks per ubatch (observed in `llama-bench`). Per-head (`mask->ne[2] > 1`) masks skip the table and stay on the full path.
-- **Phase 3**: q8_0 KV staging is implemented and tested. The optional strided interleaved C output test was not adopted: multi-chunk accumulation still needs the `O_chunk`/rescale pass, and the single-chunk `accum_out` cost is small (`0.4 ms` per tile in the debug profile).
+- **Phase 1**: added `ggml/src/ggml-sycl/fattn-onednn-chunked.hpp/.cpp`. It packs Q once, stages F16/q4_0/q8_0 KV per chunk into head-major contiguous `[Hkv, chunk, D]` F16 (accepting interleaved or head-major input strides), runs `gemm_gqa` for KQ and PV, fuses folded relbias + per-token sinks + online softmax, accumulates partial output directly into `dst`, and zeroes inactive Q tiles. There is no separate `O_accum_f32` buffer. The folded Inkling path (`rep == 3`, `n_rel == 16`) has a vectorized SLM/float4 dot path. Scratch is reserved in `ggml_sycl_fattn_extra`: at the defaults and `n_q = 1024` it is about 29.2 MiB (`Q_f16` 6, K/V staging 2, `KQ` 12, `S` 6, `O_chunk` 3, state/rescale 0.2), so the 65K `SYCL0 compute` peak stays at 660.16 MiB. Env knobs: `GGML_SYCL_FA_ONEDNN_CHUNKED` (default 1), `GGML_SYCL_FA_CHUNK_KV` (default 512, clamped and rounded to 32), `GGML_SYCL_FA_CHUNK_Q` (default 256, clamped 1..1024).
+- **Actual dispatch gate**: oneDNN optimized GEMM available and `GGML_SYCL_FA_ONEDNN_CHUNKED` on; `dst->src[5] == nullptr`; Q F32 with `D == 128`, `n_q >= 32`, single stream; K/V `D == 128`, equal `n_kv` and `Hkv`, single stream, type F16/q4_0/q8_0 with aligned block strides; GQA `rep = 1..8`; `rep * kv_chunk * 4 <= 32 KiB`; `max_bias == 0` and `logit_softcap == 0`; one of folded relbias (`src[6]`), sinks (`src[4]`), or per-head F16 mask (`mask->ne[2] > 1`). Folded tensors and non-folded masks must be contiguous with matching shapes; sinks must be F32 with `ne[0] == H` and `ne[1] <= n_q`. Ineligible nodes fall through to the existing dispatch.
+- **Phase 2**: `scan_mask_chunks_kernel` computes a per-tile active table on device; the host table (up to 32 entries) is cached per mask tensor/data/buffer/shape/tile config. A new ubatch is detected when a split graph uid repeats in `ggml_backend_sycl_graph_compute_impl` (uid 0 also bumps the generation), which clears the cache. With base + SWA masks that is 2 scans/readbacks per ubatch (observed in `llama-bench`). Per-head (`mask->ne[2] > 1`) masks skip the table and stay on the full path; `get_chunk_active` also returns null for non-broadcast masks.
+- **Phase 3**: q8_0 KV staging is implemented and exercised by the `sinks_2d=1` backend test. Model-level PPL was run for F16 and q4_0 only, not q8_0. The optional strided interleaved C output experiment was not run or adopted: multi-chunk accumulation still needs the `O_chunk`/rescale pass, and the single-chunk `accum_out` cost is small (`0.4 ms` per tile in the debug profile).
 
 Validation:
 
 - `test-backend-ops test -o FLASH_ATTN_EXT -b SYCL0 -p 'sinks_2d=1'`: 6/6 passed, also with `GGML_SYCL_FA_CHUNK_KV=96` (tail chunks) and with `CHUNK_Q=128, CHUNK_KV=128` (multi-Q/multi-KV tiles).
 - Folded chunked vs TILE `pp1024` r1 first-64-float diagnostics: relative RMS `0.00015` to `0.001` (max abs `0.003`); non-folded (`GGML_SYCL_INKLING2_FA_BIAS=0`) chunked vs TILE: relative RMS `0.00015` to `0.0013`.
-- One-chunk PPL after the sink fix: F16 `-fa on` chunked `3.4375` vs TILE `3.4403`; q4_0 chunked `3.4775` vs TILE `3.4633` (pre-fix historical F16/q4_0: `3.6593`/`3.8178`). Multi-chunk PPL (`--chunks 2`) completed.
+- One-chunk PPL after the sink fix (chunked enabled vs TILE with `GGML_SYCL_FA_ONEDNN_CHUNKED=0`): F16 `-fa on` chunked `3.4375` vs TILE `3.4403`; q4_0 chunked `3.4775` vs TILE `3.4633` (pre-fix historical F16/q4_0: `3.6593`/`3.8178`). These PPL logs do not include the dispatch line; separate `GGML_SYCL_MKL_FA_DEBUG=1 -lv 5` q4_0 PPL at `-c 64 --chunks 1 -b 64` logged `ONEDNN_CHUNKED` for all 48 layer calls (`/tmp/opencode/ppl64_lv5.err`), and the pp1024 diagnostics logged `ONEDNN_CHUNKED`/`TILE`. Multi-chunk PPL (`--chunks 2`) completed only; no same-shape reference comparison was made.
 - Hybrid `llama-bench` refresh at build `94de01247 (12834)`: q4_0 `-fa on -ctk q4_0 -ctv q4_0` `-r 3` prefill was `pp512` `47.32`, `pp1024` `57.66`, `pp2048` `56.21`, `pp2048 -ub 2048` `63.28` t/s (`pp4096` r1 `54.36`); F16 `-fa on` `-r 3` was `pp512` `46.00`, `pp1024` `55.77`, `pp2048` `56.88`, `pp2048 -ub 2048` `64.61` t/s. Baseline tables were q4_0 `41.6`/`48.4`/`42.2`/`46.8` and F16 `41.0`/`47.6`/`41.1`/`44.8`, against F16 `-fa off` `48.6`/`58.7`/`57.2`/`62.3`.
 - 65K q4_0 `-fa on` stopped-before-timing memory unchanged: `SYCL0 compute` `660.16` MiB, `SYCL_Host compute` `414.04` MiB, total `10362.49` MiB.
 
-Remaining from the optional scope: F16 KV direct-binding instead of chunk staging, strided C output, and scanning per-head masks instead of disabling skipping for them.
+Validation gaps not covered by this pass: no full paired logits/max-abs comparison at pp128/pp512/pp1024 against `-fa off` or TILE (only the first-64-output diagnostics), no deterministic greedy completion or multi-turn `llama-cli --jinja` check, no other-text PPL, no q8_0 model PPL, and no reference comparison for the multi-chunk PPL. Remaining optional scope: F16 KV direct-binding instead of chunk staging, strided C output, and scanning per-head masks instead of disabling skipping for them.

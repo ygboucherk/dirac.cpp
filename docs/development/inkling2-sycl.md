@@ -235,10 +235,12 @@ previous README head table at `722a43d4c` (pp1024 43.0 t/s; 42.4 at
 K-slice default (+1.2-1.3% in pp512/pp1024 pairs). The README head table was
 refreshed at `eede54100` (`-r 3`, `-fa off` pp128/256/512/1024/2048/
 `-ub 2048` `22.4`/`34.8`/`45.7`/`56.7`/`54.5`/`58.0` t/s; `-fa on`
-`21.3`/`32.3`/`39.5`/`46.4`/`41.3`/`44.6` t/s; the current README table is
-the `fa1803724` hybrid rerun with `-fa off` pp128/256/512/1024/2048/`-ub 2048`
+`21.3`/`32.3`/`39.5`/`46.4`/`41.3`/`44.6` t/s; the `fa1803724` hybrid
+rerun at that pass had `-fa off` pp128/256/512/1024/2048/`-ub 2048`
 `24.5`/`37.8`/`49.1`/`59.8`/`58.2`/`63.2` and `-fa on`
-`23.8`/`34.0`/`40.6`/`46.8`/`40.8`/`44.5` t/s). The previous `794a8fdd8`
+`23.8`/`34.0`/`40.6`/`46.8`/`40.8`/`44.5` t/s; the current tables are from
+`c88c42717`/FA on+q4_0 and `d41ffe56a`/FA off in the README). The previous
+`794a8fdd8`
 table was `-fa off` pp512/1024/2048/`-ub 2048` `39.1`/`49.5`/`45.9`/`48.0`
 t/s and `-fa on` `34.6`/`42.5`/`37.3`/`40.7` t/s. The `-r 1` reference
 after `794a8fdd8` is pp512/pp1024 `39.48`/`49.78` t/s `-fa off`, pp1024
@@ -298,24 +300,29 @@ the buffer after. The `CTRL_NORM` matcher is dead because `control()` splits
 the down projection
 (no `RMS_NORM RMS_NORM CONCAT`). The attention bias add is folded into the
 softmax (`ADD + SOFT_MAX`), and the clip's scale mul into the L2 clip
-(`MUL + L2_CLIP`). The relative-bias output feeds the `-fa on` flash-attention path (slower
-here); it is not a single fused kernel for the whole chain. The SYCL relbias
+(`MUL + L2_CLIP`). The relative-bias output feeds the `-fa on` flash-attention
+path; since `c88c42717` eligible single-stream prefill uses the chunked oneDNN
+FA path, which reads the folded relbias directly (TILE/VEC handle decode and
+fallback). It is not a single fused kernel for the whole chain. The SYCL relbias
 chain is matched in `ggml_backend_sycl_graph_optimize()` before allocation:
 its non-view intermediates are marked `GGML_TENSOR_FLAG_NO_ALLOC` so
 `ggml-alloc` does not reserve the skipped F32 gather/transpose/add buffers,
 while `add_alloc_dep` keeps the external relbias sources alive until the fused
 node. When the chain feeds `FLASH_ATTN_EXT`, the final per-head F16 mask is
-also no-alloc and its bias is computed on the fly in the TILE kernel from
-`tab`/`Rcur`/`pos`/raw mask attached at FA `src[6..9]`; `GGML_SYCL_INKLING2_FA_BIAS=0`
-restores the materialized-mask path. TILE caches per-column `Rcur` in
+also no-alloc and its bias is computed on the fly in the TILE and chunked
+oneDNN FA paths from `tab`/`Rcur`/`pos`/raw mask attached at FA `src[6..9]`;
+`GGML_SYCL_INKLING2_FA_BIAS=0` restores the materialized-mask path. TILE
+caches per-column `Rcur` in
 registers, prefetches table rows and caches raw mask offsets before KQ
 compute, and for fused `gqa_ratio % 3 == 0` head-dim-128 calls groups 3 Q
 heads (`ncols=6`) to share the folded bias inputs (`fa1803724`). This saves
 the 768 MiB mask at 16K/ub1024; paired pp1024 `-r 3` runs put the fold at
 46.2-47.5 t/s versus 44.5-46.4 t/s with `GGML_SYCL_INKLING2_FA_BIAS=0` and
 unchanged 267.16 MiB `SYCL0 compute`; other sizes were not A/B-tested against
-the disabled path. The README tables were refreshed at `fa1803724` in
-`eb38046ad`. See the no-alloc/FA-fold section in `inkling2-sycl-handoff.md`. The
+the disabled path. The README tables at that pass were refreshed at
+`fa1803724` in `eb38046ad`; the current tables also include the chunked oneDNN
+FA pass (`c88c42717`). See the no-alloc/FA-fold section in
+`inkling2-sycl-handoff.md`. The
 SYCL topk-moe fusion now fires for the Inkling
 router, including the `exp_probs_b` routing bias: `SIGMOID -> RESHAPE ->
 ADD(bias) -> ARGSORT -> VIEW -> GET_ROWS` runs as one kernel that stores the
@@ -904,12 +911,20 @@ The current defaults differ from this historical measurement:
   experts above 128 rows still fall back to the library F16 route. Tiny gate_up
   is fused by default and grouped across tiny experts; wider gate_up uses the
   library/K-slice route with the width gate default 256 rows.
+- Inkling 2 single-stream prefill with per-token sinks, folded relbias, or a
+  per-head mask routes to the chunked oneDNN `gemm_gqa` FA path when its
+  shape/type gate matches (`Q >= 32`, `D == 128`, `rep <= 8`, F16/q4_0/q8_0
+  KV, no softcap/ALiBi; `GGML_SYCL_FA_ONEDNN_CHUNKED=0` falls back to TILE).
+  It reached q4_0 pp1024 `57.66`, F16 pp1024 `55.77`, and pp2048 `-ub 2048`
+  `63.28`/`64.61` t/s (`-r 3`), within about 1-5% of `-fa off` at pp512-pp2048
+  and faster than `-fa off` at pp2048 `-ub 2048`. Short queries and decode
+  stay on TILE/VEC; `-fa off` keeps a small pp512/pp1024 F16 prefill edge.
+  See `README.md` and `inkling2-sycl-chunked-fa-design.md`.
 - FA row lists (`ggml_flash_attn_ext_rows`) are used only when `kv_unified`
   enables `fused_kv_rows`; the SYCL row-list path requires F16 K/V
   (`ggml_sycl_flash_attn_ext` / `ggml_sycl_flash_attn_ext_supported` in
   `ggml/src/ggml-sycl/fattn.cpp`), so quantized KV falls back to dense-mask
-  FA. Use `-fa off` for prefill speed and `-fa on` only when memory is tight
-  (the FA path is slower here; see README).
+  attention (including the chunked path for eligible prefill).
 - `--hybrid-decode-cpu` (enabled by default in the common tools and
   `llama-bench`; common tools disable with `--no-hybrid-decode-cpu`,
   `llama-bench` disables with `--hybrid-decode-cpu 0`; the direct API field
