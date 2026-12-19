@@ -821,10 +821,14 @@ static void dequantize_block_q4_0(const void * __restrict__ vx, dst_t * __restri
 
     const uint8_t * q = x->qs + 4*il;
 
+    sycl::vec<float, 4> lo, hi;
+#pragma unroll
     for (int l = 0; l < 4; ++l) {
-        y[l+ 0] = d * (q[l] & 0xF) + dm;
-        y[l+16] = d * (q[l] >>  4) + dm;
+        lo[l] = d * (q[l] & 0xF) + dm;
+        hi[l] = d * (q[l] >>  4) + dm;
     }
+    *reinterpret_cast<sycl::vec<dst_t, 4> *>(y +  0) = lo.convert<dst_t, sycl::rounding_mode::automatic>();
+    *reinterpret_cast<sycl::vec<dst_t, 4> *>(y + 16) = hi.convert<dst_t, sycl::rounding_mode::automatic>();
 }
 
 // four qs bytes per item, all inside one 32-element block: two vec<dst_t,4> stores.

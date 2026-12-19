@@ -1121,7 +1121,7 @@ void launch_fattn(
 
     // Max. number of active blocks limited by occupancy.
     int max_blocks_per_sm = ggml_sycl_info().devices[id].max_wg_per_cu;
-    int parallel_blocks = max_blocks_per_sm;
+    int parallel_blocks = 1;
     dpct::dim3 blocks_num;
     if (stream_k) {
         // For short contexts it can be faster to have the SMs work on whole tiles because this lets us skip the fixup.
@@ -1141,11 +1141,8 @@ void launch_fattn(
 
         // parallel_blocks must not be larger than what the tensor size allows:
         parallel_blocks = std::min(parallel_blocks, ntiles_KQ);
-        // todo fix the hard code change
-        // parallel_blocks = ntiles_KQ;
 
-        // If ntiles_total % blocks_per_wave != 0 then some efficiency is lost due to tail effects.
-        // Test whether parallel_blocks can be set to a higher value for better efficiency.
+        // Start without split-K; only split when whole tiles do not fill the device.
         const int blocks_per_wave = nsm * max_blocks_per_sm;
         int nwaves_best = 0;
         int efficiency_percent_best = 0;

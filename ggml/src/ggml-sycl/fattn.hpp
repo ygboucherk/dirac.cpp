@@ -17,6 +17,42 @@
 
 void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 
+// TILE can read q4_0 K/V directly for the folded Inkling 2 path (head dim 128, 3 GQA heads).
+inline bool ggml_sycl_fattn_tile_native_q4_0(const ggml_tensor * dst) {
+    if (dst->op != GGML_OP_FLASH_ATTN_EXT || !dst->src[6] || dst->src[5] != nullptr) {
+        return false;
+    }
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    if (!Q || !K || !V || K->type != GGML_TYPE_Q4_0 || V->type != GGML_TYPE_Q4_0) {
+        return false;
+    }
+    if (Q->ne[0] != 128 || K->ne[0] != 128 || V->ne[0] != 128 || Q->ne[3] != 1) {
+        return false;
+    }
+    if (Q->ne[1] < 32 || K->ne[1] <= 0 || V->ne[1] != K->ne[1] || K->ne[2] <= 0 || Q->ne[2] % K->ne[2] != 0) {
+        return false;
+    }
+    if ((Q->ne[2] / K->ne[2]) % 3 != 0) {
+        return false;
+    }
+    const size_t blk = sizeof(block_q4_0);
+    for (const ggml_tensor * t : { K, V }) {
+        if (t->ne[0] % QK4_0 != 0 || t->nb[0] != blk) {
+            return false;
+        }
+        for (int i = 1; i < GGML_MAX_DIMS; ++i) {
+            if (t->nb[i] % blk != 0) {
+                return false;
+            }
+        }
+    }
+    float logit_softcap = 0.0f;
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+    return logit_softcap == 0.0f;
+}
+
 bool ggml_sycl_flash_attn_ext_supported(int device, const ggml_tensor * dst);
 
 // Reports if flash attention runs this node with the oneMKL kernel, which waits on the host

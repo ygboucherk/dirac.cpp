@@ -1236,6 +1236,17 @@ non-reclaimable `3150.31 MiB`, `CPU_Mapped = 7393.18 MiB`, total
 `10543.49 MiB`. Long-context peaks are the q4_0 K/V F16 staging and the
 host mask/position inputs; no throughput was measured.
 
+Working-tree q4_0 prefill pass (2026-12-19): native q4_0 TILE removes the
+F16 K/V staging for the folded Inkling 2 path; the same 65K run prints
+`SYCL0 compute = 660.16 MiB`, non-reclaimable `2969.31 MiB`, total
+`10362.49 MiB`. Paired r1 pp1024/2048/4096 native vs staged was
+`49.06` vs `48.05`, `42.20` vs `40.73`, `37.83` vs `36.69` t/s; paired r3
+pp1024 after the split-K/cache changes was `48.74`/`48.50` vs
+`46.32`/`46.25` t/s. One-chunk q4_0 PPL is `3.8178 +/- 0.77092`. Rejected:
+item 4 easy TILE edits (-7.5% r1 pp1024), folded `cols=12` at 192/384
+threads (-2.5%/-7% r1 pp1024). The combined r3 run with browser activity
+(`49.45` vs `43.29`) is biased and not used.
+
 ## Hybrid quantized KV perplexity (2026-12-16)
 
 One-chunk PPL on the frozen 4000-byte excerpt `docs/development/ppl.txt`,

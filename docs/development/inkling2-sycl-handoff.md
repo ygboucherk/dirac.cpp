@@ -244,8 +244,10 @@ READMEs list the current CLI/bench options. Nothing has been pushed.
   the relbias FA-fold build reported `0d4dfd9f0 (12827)`, and the current
   build after the TILE bias fix reports `fa1803724 (12830)` for
   `llama-bench`, `llama-cli`, and `llama-perplexity`.
-  The current README hybrid tables were measured at `fa1803724` (build stamp
-  `fa1803724 (12830)`, committed `eb38046ad`). The older README hybrid tables
+  The current README hybrid tables were refreshed on the working tree at
+  `d41ffe56a` (build stamp `d41ffe56a (12833)`) after the q4_0 prefill pass;
+  the previous refresh was at `fa1803724` (build stamp `fa1803724 (12830)`,
+  committed `eb38046ad`). The older README hybrid tables
   were measured at `182b8b6ec` (build stamp `182b8b6ec (12808)`) and the older
   quantized-KV table at `03f428f6d (12825)`. Earlier validation builds reported
   `f58161f53 (12800)` for `569bcbee4`, `6c69fc8ab (12798)` for
@@ -643,6 +645,47 @@ This means long-context memory is dominated by the ring/KV floor plus the
 host mask/position copies and the q4_0 K/V F16 staging; no timing row was
 recorded because the prefill was stopped.
 
+## q4_0 prefill pass (2026-12-19, working tree)
+
+Implemented from the prefill audit sequence:
+
+- `launch_fattn` now starts `parallel_blocks` at 1 and only adds split-K when
+  whole tiles do not fill the wave (item 1).
+- `launch_fattn_tile_switch_ncols1` no longer wraps the 32/16/8-column tiles
+  in the inverted `Q->ne[1] < 32` gate (item 3). Tested `cols=12` folded tiles
+  at 192 and 384 threads; both regressed (about -2.5% and -7% r1 pp1024) and
+  were reverted, so the folded path remains `cols=6`.
+- Easy item 4 TILE edits (float FMA `ggml_sycl_mad`, half2 VKQ, masked-bias
+  dot skip) were tried and regressed about 7.5% r1 pp1024, then reverted.
+- The oneDNN matmul primitive cache is now an unordered_map plus LRU (4096
+  entries) instead of a linear scan that cleared at 512 entries (item 6).
+- q4_0 KV dequant now uses the wide vectorized q4_0 kernel for F16 output too;
+  `dequantize_block_nc_sycl` uses an adaptive work-group size instead of
+  launching 256 threads per row for `ne00=128` (75% idle). The contiguous
+  q4_0->F16 path and non-contiguous path are both covered (item 5 quick).
+- Native q4_0 TILE reads q4_0 K/V directly for the folded Inkling 2 path
+  (`ggml_sycl_fattn_tile_native_q4_0`), removing the F16 staging allocation
+  and the `2048B` token stride read for that path. The q4_0 loader unpacks
+  8 outputs per work item using half2 math and 16-bit quant-byte loads.
+
+Measured (host shared with desktop activity; paired same-session runs):
+
+- Item 1/3/6 before the q4_0 native pass: paired `-r 3` hybrid q4_0 `-fa on`
+  pp1024 `48.74`/`48.50` vs `46.32`/`46.25` t/s.
+- Native q4_0 vs staged F16, paired r1 `-fa on -ctk q4_0 -ctv q4_0`: pp1024
+  `49.06` vs `48.05`, pp2048 `42.20` vs `40.73`, pp4096 `37.83` vs `36.69`
+  t/s. The later combined r3 run (`49.45` vs `43.29`) was biased by browser
+  tabs and is not used.
+- One-chunk q4_0 PPL `3.8178 +/- 0.77092` (historical spread on this text
+  `3.74-3.82`); final1 PPL pair before the q4_0 pass was `3.7925` vs `3.7938`.
+- Stopped-before-timing 65K q4_0 memory: `SYCL0 compute` `660.16` MiB,
+  `SYCL_Host compute` `414.04` MiB, `SYCL0_shared context` `1895.11` MiB,
+  non-reclaimable `2969.31` MiB, `CPU_Mapped` `7393.18` MiB, total
+  `10362.49` MiB (down from `841.16`/`3150.31`/`10543.49`).
+- README tables refreshed at build `d41ffe56a (12833)`: FA off pp512/1024
+  `48.6`/`58.7`, FA on `41.0`/`47.6`, q4_0 FA on `41.6`/`48.4` t/s; q4_0
+  pp2048/`-ub 2048` `42.2`/`46.8` t/s. Logs: `/tmp/opencode/readme2_*`.
+
 ## CPU affinity fix (2026-12-16; `718c96ecf`)
 
 - Symptom: `llama-bench` with `-p ... -n ...` in one invocation, or
@@ -808,8 +851,9 @@ recorded because the prefill was stopped.
    `n_kv * n_tokens`; at 65K/ub1024 `SYCL_Host compute` is 414.04 MiB (the
    dense inputs are roughly 64 + 32 MiB, plus SWA, at 16K). Device-side
    generation or shared input handling is the remaining reduction.
-3. q4_0 FA TILE K/V F16 staging scratch is about 64 MiB at 16K and about
-   256 MiB at 65K; a native q4_0 TILE path could remove it.
+3. q4_0 FA TILE K/V F16 staging scratch is removed for the folded Inkling 2
+   path by the working-tree native q4_0 TILE loader; other TILE paths still
+   stage F16.
 4. SYCL MoE compact expert-major buffers (~0.1-0.2 GiB estimated).
 5. FA-fold TILE bias prefetch/cache and 3-head GQA grouping are done in
    `fa1803724` (pp1024 faster than disabled with unchanged memory); A/B checks

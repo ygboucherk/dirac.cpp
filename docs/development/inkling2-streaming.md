@@ -232,7 +232,8 @@ on a busy host; the throughput-fix build measured `3.7708` vs `3.7403` in a
 paired run. Both ranges overlap and GPU logits are not bit-reproducible.
 Greedy and logits-level equivalence checks remain open.
 
-The current `-r 3` hybrid tables (including `tg32` and `tg128`) are in the
+The current `-r 3` hybrid tables (including `tg32` and `tg128`, refreshed on
+the working tree at build `d41ffe56a (12833)`) are in the
 [README](../../README.md); they supersede the initial single-run numbers
 below. The initial hybrid pass at commit `569bcbee4` (`-fa off`, `-t 10`; the
 binary was linked before the commit and reports build stamp
@@ -366,6 +367,22 @@ The remaining device-side long-context peaks are the q4_0 K/V F16 staging and
 workspace; the host-side peak is dominated by the dense mask/position inputs.
 A native q4_0 TILE path and device-side/generated inputs are the main
 remaining reductions.
+
+The working-tree native q4_0 TILE path removes the F16 K/V staging for the
+folded Inkling 2 q4_0 path. The same stopped-before-timing `llama-bench` run
+now reports:
+
+| component | MiB | notes |
+|---|---:|---|
+| `SYCL0_shared` context | 1895.11 | `1221.70` ring + `673.41` q4_0 KV/recurrent state |
+| `SYCL0` compute | 660.16 | down from `841.16`; F16 K/V staging no longer allocated |
+| `SYCL_Host` compute | 414.04 | unchanged |
+| non-reclaimable subtotal | 2969.31 | down from `3150.31` |
+| `CPU_Mapped` model | 7393.18 | reclaimable mmap model |
+| reported total | 10362.49 | down from `10543.49` |
+
+The native path also reads q4_0 directly in the TILE loops for the folded path;
+the non-folded q4_0 path still stages F16.
 
 ## Prefetch depth
 

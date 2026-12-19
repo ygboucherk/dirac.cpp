@@ -695,10 +695,12 @@ static void dequantize_block_nc_sycl(const void *    vx,
                                   const int64_t   s02,
                                   const int64_t   s03,
                                   dpct::queue_ptr stream) {
-    const dpct::dim3 num_blocks((ne00 + 2 * SYCL_DEQUANTIZE_BLOCK_SIZE - 1) / (2 * SYCL_DEQUANTIZE_BLOCK_SIZE), ne01,
-                                ne02 * ne03);
-    stream->parallel_for(sycl::nd_range<3>(num_blocks * sycl::range<3>(1, 1, SYCL_DEQUANTIZE_BLOCK_SIZE),
-                                           sycl::range<3>(1, 1, SYCL_DEQUANTIZE_BLOCK_SIZE)),
+    const int64_t elems_per_row = (ne00 + 1) / 2;
+    const int local = (int) std::min<int64_t>(SYCL_DEQUANTIZE_BLOCK_SIZE,
+        std::max<int64_t>(32, ((elems_per_row + 31) / 32) * 32));
+    const dpct::dim3 num_blocks((ne00 + 2 * local - 1) / (2 * local), ne01, ne02 * ne03);
+    stream->parallel_for(sycl::nd_range<3>(num_blocks * sycl::range<3>(1, 1, local),
+                                           sycl::range<3>(1, 1, local)),
                          [=](sycl::nd_item<3> item_ct1) {
                              GGML_UNUSED(item_ct1);
                              dequantize_block_nc<qk, qr, dequantize_kernel>(vx, y, ne00, ne01, ne02, s01, s02, s03);
@@ -766,11 +768,8 @@ static to_t_sycl_t<dst_t> ggml_get_dequant_sycl(ggml_type type, ggml_tensor * ds
         case GGML_TYPE_Q4_0:
             if (is_reordered_src0(dst)) {
                 return dequantize_row_q4_0_sycl_reorder;
-            } else if constexpr (std::is_same_v<dst_t, float>) {
-                return dequantize_row_q4_0_sycl;
-            } else {
-                return dequantize_block_sycl<QK4_0, QR4_0, dequantize_q4_0, dst_t>;
             }
+            return dequantize_row_q4_0_sycl;
         case GGML_TYPE_Q4_1:
             if constexpr (std::is_same_v<dst_t, float>) {
                 return dequantize_row_q4_1_sycl;

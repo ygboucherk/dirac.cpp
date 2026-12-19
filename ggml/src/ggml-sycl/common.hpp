@@ -720,6 +720,22 @@ struct ggml_backend_sycl_context {
                    accumulate == o.accumulate && eng == o.eng;
         }
     };
+    struct dnnl_matmul_key_hash {
+        size_t operator()(const dnnl_matmul_key & k) const {
+            size_t h = 0;
+            auto mix = [&h](size_t v) {
+                h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            };
+            mix((size_t) k.m); mix((size_t) k.n); mix((size_t) k.k);
+            mix((size_t) k.at); mix((size_t) k.bt); mix((size_t) k.ct);
+            mix((size_t) k.stra0); mix((size_t) k.stra1); mix((size_t) k.stra2);
+            mix((size_t) k.strb0); mix((size_t) k.strb1); mix((size_t) k.strb2);
+            mix((size_t) k.ba); mix((size_t) k.bb);
+            mix((size_t) k.gqa_kv); mix((size_t) k.gqa_rep);
+            mix((size_t) k.accumulate); mix((size_t) (uintptr_t) k.eng);
+            return h;
+        }
+    };
     struct dnnl_matmul_entry {
         dnnl_matmul_key key;
         dnnl::matmul::primitive_desc pd;
@@ -728,8 +744,51 @@ struct ggml_backend_sycl_context {
         dnnl::memory b_mem;
         dnnl::memory c_mem;
         dnnl::memory sp_mem;
+        uint64_t last_use = 0;
     };
+    static constexpr size_t DNNL_MATMUL_CACHE_MAX = 4096;
     std::vector<dnnl_matmul_entry> dnnl_matmul_cache;
+    std::unordered_map<dnnl_matmul_key, size_t, dnnl_matmul_key_hash> dnnl_matmul_cache_index;
+    uint64_t dnnl_matmul_cache_tick = 0;
+    dnnl_matmul_entry & dnnl_matmul_cache_get(const dnnl_matmul_key & key, const dnnl::engine & eng,
+            const dnnl::memory::desc & a_md, const dnnl::memory::desc & b_md,
+            const dnnl::memory::desc & c_md, const dnnl::primitive_attr & attr) {
+        auto it = dnnl_matmul_cache_index.find(key);
+        if (it != dnnl_matmul_cache_index.end()) {
+            auto & e = dnnl_matmul_cache[it->second];
+            e.last_use = ++dnnl_matmul_cache_tick;
+            return e;
+        }
+        if (dnnl_matmul_cache.size() >= DNNL_MATMUL_CACHE_MAX) {
+            size_t victim = 0;
+            for (size_t i = 1; i < dnnl_matmul_cache.size(); ++i) {
+                if (dnnl_matmul_cache[i].last_use < dnnl_matmul_cache[victim].last_use) {
+                    victim = i;
+                }
+            }
+            dnnl_matmul_cache_index.erase(dnnl_matmul_cache[victim].key);
+            if (victim + 1 < dnnl_matmul_cache.size()) {
+                dnnl_matmul_cache[victim] = std::move(dnnl_matmul_cache.back());
+                dnnl_matmul_cache_index[dnnl_matmul_cache[victim].key] = victim;
+            }
+            dnnl_matmul_cache.pop_back();
+        }
+        dnnl::matmul::primitive_desc pd(eng, a_md, b_md, c_md, attr);
+        dnnl::matmul prim(pd);
+        dnnl_matmul_entry entry;
+        entry.key = key;
+        entry.pd = pd;
+        entry.prim = prim;
+        entry.a_mem = dnnl::memory(a_md, eng, DNNL_MEMORY_NONE);
+        entry.b_mem = dnnl::memory(b_md, eng, DNNL_MEMORY_NONE);
+        entry.c_mem = dnnl::memory(c_md, eng, DNNL_MEMORY_NONE);
+        entry.sp_mem = dnnl::memory(pd.scratchpad_desc(), eng, DNNL_MEMORY_NONE);
+        entry.last_use = ++dnnl_matmul_cache_tick;
+        const size_t idx = dnnl_matmul_cache.size();
+        dnnl_matmul_cache.push_back(std::move(entry));
+        dnnl_matmul_cache_index[key] = idx;
+        return dnnl_matmul_cache.back();
+    }
     dnnl::stream stream_dnnl(int device, int _stream) {
         auto q = stream(device, _stream);
         return stream_dnnl(q);

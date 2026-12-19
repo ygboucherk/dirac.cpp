@@ -528,8 +528,9 @@ ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(const ggml_tensor * dst) {
     // calculate the worst-case memory consumption across all kernels
     const bool onednn_supported = ggml_sycl_flash_attn_ext_onednn_supported(dst, /* use_shape_limit */ false);
 
-    const bool tile_needs_K = K->type != GGML_TYPE_F16;
-    const bool tile_needs_V = V->type != GGML_TYPE_F16;
+    const bool tile_native_q4_0 = ggml_sycl_fattn_tile_native_q4_0(dst);
+    const bool tile_needs_K = K->type != GGML_TYPE_F16 && !tile_native_q4_0;
+    const bool tile_needs_V = V->type != GGML_TYPE_F16 && !tile_native_q4_0;
 
     const bool V_is_K_view = V->view_src &&
         (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));

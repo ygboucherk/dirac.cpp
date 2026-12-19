@@ -75,31 +75,7 @@ public:
         key.ba = batches_a; key.bb = batches_b;
         key.accumulate = accumulate;
         key.eng = (const void *) eng.get();
-        ggml_backend_sycl_context::dnnl_matmul_entry * entry_ptr = nullptr;
-        for (auto & e : ctx.dnnl_matmul_cache) {
-            if (e.key == key) {
-                entry_ptr = &e;
-                break;
-            }
-        }
-        if (entry_ptr == nullptr) {
-            if (ctx.dnnl_matmul_cache.size() >= 512) {
-                ctx.dnnl_matmul_cache.clear();
-            }
-            dnnl::matmul::primitive_desc pd(eng, a_in_md, b_in_md, c_md, primitive_attr);
-            dnnl::matmul prim(pd);
-            ggml_backend_sycl_context::dnnl_matmul_entry entry;
-            entry.key = key;
-            entry.pd = pd;
-            entry.prim = prim;
-            entry.a_mem = dnnl::memory(a_in_md, eng, DNNL_MEMORY_NONE);
-            entry.b_mem = dnnl::memory(b_in_md, eng, DNNL_MEMORY_NONE);
-            entry.c_mem = dnnl::memory(c_md, eng, DNNL_MEMORY_NONE);
-            entry.sp_mem = dnnl::memory(pd.scratchpad_desc(), eng, DNNL_MEMORY_NONE);
-            ctx.dnnl_matmul_cache.push_back(std::move(entry));
-            entry_ptr = &ctx.dnnl_matmul_cache.back();
-        }
-        auto & entry = *entry_ptr;
+        auto & entry = ctx.dnnl_matmul_cache_get(key, eng, a_in_md, b_in_md, c_md, primitive_attr);
         entry.a_mem.set_data_handle(const_cast<void *>(a));
         entry.b_mem.set_data_handle(const_cast<void *>(b));
         entry.c_mem.set_data_handle(c);
@@ -154,31 +130,7 @@ public:
         key.strb0 = strb0; key.strb1 = strb1; key.strb2 = strb2;
         key.gqa_kv = n_kv; key.gqa_rep = rep;
         key.eng = (const void *) eng.get();
-        ggml_backend_sycl_context::dnnl_matmul_entry * entry_ptr = nullptr;
-        for (auto & e : ctx.dnnl_matmul_cache) {
-            if (e.key == key) {
-                entry_ptr = &e;
-                break;
-            }
-        }
-        if (entry_ptr == nullptr) {
-            if (ctx.dnnl_matmul_cache.size() >= 512) {
-                ctx.dnnl_matmul_cache.clear();
-            }
-            dnnl::matmul::primitive_desc pd(eng, a_in_md, b_in_md, c_md, primitive_attr);
-            dnnl::matmul prim(pd);
-            ggml_backend_sycl_context::dnnl_matmul_entry entry;
-            entry.key = key;
-            entry.pd = pd;
-            entry.prim = prim;
-            entry.a_mem = dnnl::memory(a_in_md, eng, DNNL_MEMORY_NONE);
-            entry.b_mem = dnnl::memory(b_in_md, eng, DNNL_MEMORY_NONE);
-            entry.c_mem = dnnl::memory(c_md, eng, DNNL_MEMORY_NONE);
-            entry.sp_mem = dnnl::memory(pd.scratchpad_desc(), eng, DNNL_MEMORY_NONE);
-            ctx.dnnl_matmul_cache.push_back(std::move(entry));
-            entry_ptr = &ctx.dnnl_matmul_cache.back();
-        }
-        auto & entry = *entry_ptr;
+        auto & entry = ctx.dnnl_matmul_cache_get(key, eng, a_in_md, b_in_md, c_md, primitive_attr);
         entry.a_mem.set_data_handle(const_cast<void *>(a));
         entry.b_mem.set_data_handle(const_cast<void *>(b));
         entry.c_mem.set_data_handle(c);
