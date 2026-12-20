@@ -6151,12 +6151,19 @@ static void ggml_compute_forward_soft_max_f32(
 
                 float sk_val = 0.0f;
                 if (sk) {
+                    const bool flat_stream = src2->ne[2] == 1 && src0->ne[3] > 1 &&
+                        src2->ne[1] == src0->ne[1] * src0->ne[3];
                     if (src2->ne[0] == 1 && src2->ne[2] > 1) {
                         // [1, n_head, n_tokens]
                         sk_val = *(const float *)((const char *) src2->data + i02*src2->nb[1] + i01*src2->nb[2] + i03*src2->nb[3]);
+                    } else if (flat_stream && src2->ne[1] > 1) {
+                        // [n_head, n_tokens * n_stream]
+                        sk_val = *(const float *)((const char *) src2->data + i02*src2->nb[0] +
+                                                  (i01 + i03*src0->ne[1])*src2->nb[1]);
                     } else if (src2->ne[1] > 1) {
-                        // [n_head, n_tokens]
-                        sk_val = *(const float *)((const char *) src2->data + i02*src2->nb[0] + i01*src2->nb[1] + i03*src2->nb[2]);
+                        // [n_head, n_tokens] or [n_head, n_tokens, n_stream]
+                        sk_val = *(const float *)((const char *) src2->data + i02*src2->nb[0] + i01*src2->nb[1] +
+                                                  (src2->ne[2] > 1 ? i03*src2->nb[2] : 0));
                     } else {
                         // [n_head]
                         sk_val = *(const float *)((const char *) src2->data + i02*src2->nb[0]);
@@ -9162,11 +9169,19 @@ void ggml_compute_forward_top_k(
     }
 }
 
-static inline float ggml_fa_sink_value(const ggml_tensor * sinks, int64_t head, int64_t token, int64_t stream) {
+static inline float ggml_fa_sink_value(const ggml_tensor * sinks, const ggml_tensor * q,
+                                       int64_t head, int64_t token, int64_t stream) {
     const char * data = (const char *) sinks->data;
-    const int64_t i1 = sinks->ne[1] > 1 ? token : 0;
-    const int64_t i2 = sinks->ne[2] > 1 ? stream : 0;
-    return *(const float *) (data + head*sinks->nb[0] + i1*sinks->nb[1] + i2*sinks->nb[2]);
+    int64_t off = head * sinks->nb[0];
+    if (sinks->ne[1] > 1) {
+        off += token * sinks->nb[1];
+    }
+    if (sinks->ne[2] > 1) {
+        off += stream * sinks->nb[2];
+    } else if (q->ne[3] > 1 && sinks->ne[1] == q->ne[1] * q->ne[3]) {
+        off += (stream * q->ne[1]) * sinks->nb[1];
+    }
+    return *(const float *) (data + off);
 }
 
 static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
@@ -9350,7 +9365,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
 
         // sinks - apply only on the first kv-chunk
         if (sinks && ic_start == 0) {
-            const float s = ggml_fa_sink_value(sinks, h, iq1, iq3);
+            const float s = ggml_fa_sink_value(sinks, q, h, iq1, iq3);
 
             float ms = 1.0f;
             float vs = 1.0f;
@@ -9756,7 +9771,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
         // sinks (apply only to valid rows in the tile)
         if (sinks) {
             for (int tq = 0; tq < tile_rows; tq++) {
-                const float s = ggml_fa_sink_value(sinks, h, iq1 + tq, iq3);
+                const float s = ggml_fa_sink_value(sinks, q, h, iq1 + tq, iq3);
 
                 float ms = 1.0f;
                 float vs = 1.0f;

@@ -42,13 +42,20 @@ struct ggml_sycl_fattn_bias {
     int64_t sink_s2;
 };
 
-static __dpct_inline__ void fattn_init_sinks(const ggml_tensor * sinks, ggml_sycl_fattn_bias & bias) {
+static __dpct_inline__ void fattn_init_sinks(const ggml_tensor * sinks, const ggml_tensor * Q,
+                                             ggml_sycl_fattn_bias & bias) {
     if (!sinks) {
         return;
     }
     bias.sink_s0 = sinks->nb[0] / sizeof(float);
     bias.sink_s1 = sinks->ne[1] > 1 ? sinks->nb[1] / sizeof(float) : 0;
-    bias.sink_s2 = sinks->ne[2] > 1 ? sinks->nb[2] / sizeof(float) : 0;
+    if (sinks->ne[2] > 1) {
+        bias.sink_s2 = sinks->nb[2] / sizeof(float);
+    } else if (Q->ne[3] > 1 && sinks->ne[1] == Q->ne[1] * Q->ne[3]) {
+        bias.sink_s2 = Q->ne[1] * bias.sink_s1;
+    } else {
+        bias.sink_s2 = 0;
+    }
 }
 
 static __dpct_inline__ float fattn_sink_value(const float * sinks, const ggml_sycl_fattn_bias & bias,
@@ -978,7 +985,7 @@ void launch_fattn(
     const ggml_tensor * sinks = dst->src[4];
 
     ggml_sycl_fattn_bias bias = {};
-    fattn_init_sinks(sinks, bias);
+    fattn_init_sinks(sinks, Q, bias);
     const bool has_bias = dst->src[6] != nullptr;
     if (has_bias) {
         const ggml_tensor * tab  = dst->src[6];
@@ -1019,7 +1026,7 @@ void launch_fattn(
     const int id  = ggml_sycl_get_device();
     const int nsm = ggml_sycl_info().devices[id].nsm;
 
-    const ggml_sycl_fattn_extra  extra = ggml_sycl_fattn_get_extra(dst);
+    const ggml_sycl_fattn_extra  extra = ggml_sycl_fattn_get_extra(dst, ctx.device);
     ggml_sycl_pool_alloc<int>    KV_max(pool);
     ggml_sycl_pool_alloc<float>  dst_tmp(pool);
     ggml_sycl_pool_alloc<sycl::float2> dst_tmp_meta(pool);

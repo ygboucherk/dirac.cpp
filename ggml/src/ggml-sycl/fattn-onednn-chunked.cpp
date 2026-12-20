@@ -484,6 +484,19 @@ static void zero_dst_kernel(sycl::queue * stream, float * dst, int H, int q_rows
     });
 }
 
+static int64_t chunk_softmax_slm_bytes(const ggml_tensor * dst, int rep, int64_t kv_chunk_max) {
+    const ggml_tensor * tab = dst->src[6];
+    const ggml_tensor * cur = dst->src[7];
+    const bool folded = tab != nullptr;
+    const int n_rel = folded ? (int) tab->ne[0] : 0;
+    const bool folded16 = folded && cur && rep == 3 && n_rel == 16 &&
+        (((uintptr_t) tab->data & 15) == 0) && (((uintptr_t) cur->data & 15) == 0);
+    const int64_t cur_slm = (folded && !folded16 ? (int64_t) rep * n_rel : 1) * (int64_t) sizeof(float);
+    const int64_t cur4_slm = (folded16 ? (int64_t) rep * 4 : 1) * (int64_t) sizeof(sycl::float4);
+    const int64_t red = (FA_CHUNK_WG / FA_CHUNK_SUBGROUP) * (int64_t) sizeof(float);
+    return (int64_t) rep * kv_chunk_max * (int64_t) sizeof(float) + cur_slm + cur4_slm + red;
+}
+
 static bool kv_type_ok(const ggml_tensor * t) {
     if (t->type == GGML_TYPE_F16) {
         return t->nb[0] == sizeof(sycl::half) &&
@@ -504,18 +517,14 @@ static bool kv_type_ok(const ggml_tensor * t) {
 
 } // namespace
 
-bool ggml_sycl_fattn_onednn_chunked_supported(const ggml_tensor * dst) {
-#if !GGML_SYCL_DNNL
-    GGML_UNUSED(dst);
-    return false;
-#else
+bool ggml_sycl_fattn_onednn_chunked_supported(const ggml_tensor * dst, int device) {
     if (!g_ggml_sycl_fa_onednn_chunked || !g_ggml_sycl_enable_dnn) {
         return false;
     }
     if (g_ggml_sycl_fa_chunk_kv < 1 || g_ggml_sycl_fa_chunk_q < 1) {
         return false;
     }
-    if (!ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device())) {
+    if (!ggml_sycl_dnnl_has_optimized_gemm(device)) {
         return false;
     }
     if (dst->op != GGML_OP_FLASH_ATTN_EXT || dst->src[5] != nullptr) {
@@ -545,9 +554,6 @@ bool ggml_sycl_fattn_onednn_chunked_supported(const ggml_tensor * dst) {
         return false;
     }
     const int64_t kv_chunk_max = std::min<int64_t>(g_ggml_sycl_fa_chunk_kv, K->ne[1]);
-    if ((int64_t) rep * kv_chunk_max * (int64_t) sizeof(float) > 32 * 1024) {
-        return false;
-    }
     if (!kv_type_ok(K) || !kv_type_ok(V)) {
         return false;
     }
@@ -614,16 +620,13 @@ bool ggml_sycl_fattn_onednn_chunked_supported(const ggml_tensor * dst) {
             return false;
         }
     }
+    if (chunk_softmax_slm_bytes(dst, rep, kv_chunk_max) > 32 * 1024) {
+        return false;
+    }
     return true;
-#endif
 }
 
 void ggml_sycl_flash_attn_ext_onednn_chunked(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-#if !GGML_SYCL_DNNL
-    GGML_UNUSED(ctx);
-    GGML_UNUSED(dst);
-    GGML_ABORT("chunked FA requires oneDNN");
-#else
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
@@ -648,7 +651,7 @@ void ggml_sycl_flash_attn_ext_onednn_chunked(ggml_backend_sycl_context & ctx, gg
     float scale = 1.0f;
     memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
 
-    const ggml_sycl_fattn_extra extra = ggml_sycl_fattn_get_extra(dst);
+    const ggml_sycl_fattn_extra extra = ggml_sycl_fattn_get_extra(dst, ctx.device);
     GGML_ASSERT(extra.chunk_Q_ptr && extra.chunk_K_ptr && extra.chunk_V_ptr &&
                 extra.chunk_KQ_ptr && extra.chunk_S_ptr && extra.chunk_O_ptr &&
                 extra.chunk_row_max_ptr && extra.chunk_row_sum_ptr && extra.chunk_rescale_ptr);
@@ -666,7 +669,7 @@ void ggml_sycl_flash_attn_ext_onednn_chunked(ggml_backend_sycl_context & ctx, gg
     dpct::queue_ptr stream = ctx.stream();
 
     ggml_sycl_fattn_bias bias = {};
-    fattn_init_sinks(sinks, bias);
+    fattn_init_sinks(sinks, Q, bias);
     const bool folded = tab != nullptr;
     if (folded) {
         bias.tab = (const float *) tab->data;
@@ -796,13 +799,13 @@ void ggml_sycl_flash_attn_ext_onednn_chunked(ggml_backend_sycl_context & ctx, gg
             }
         }
     }
-#endif
 }
 
 #else
 
-bool ggml_sycl_fattn_onednn_chunked_supported(const ggml_tensor * dst) {
+bool ggml_sycl_fattn_onednn_chunked_supported(const ggml_tensor * dst, int device) {
     GGML_UNUSED(dst);
+    GGML_UNUSED(device);
     return false;
 }
 

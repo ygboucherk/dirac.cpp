@@ -9718,6 +9718,32 @@ struct test_flash_attn_ext_sinks_2d_bcast : public test_flash_attn_ext {
     }
 };
 
+// 2-D sinks flat over streams: [n_head, n_q * n_stream]
+struct test_flash_attn_ext_sinks_2d_flat : public test_flash_attn_ext {
+    using test_flash_attn_ext::test_flash_attn_ext;
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",sinks_2d=1,flat_stream=1";
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * ref = test_flash_attn_ext::build_graph(ctx);
+        ggml_set_name(ref, "ref");
+
+        ggml_tensor * q = ref->src[0];
+        ggml_tensor * s = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, q->ne[2], q->ne[1] * q->ne[3]);
+        ggml_set_name(s, "s");
+
+        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, ref->src[1], ref->src[2], ref->src[3],
+                                                1.0f/sqrtf(hsk), max_bias, logit_softcap);
+        ggml_flash_attn_ext_add_sinks(out, s);
+        ggml_prec_set_acc(out, prec);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 // mask with 2 heads and 2 batches, broadcast over the Q heads and batches
 struct test_flash_attn_ext_mask_bcast : public test_flash_attn_ext {
     using test_flash_attn_ext::test_flash_attn_ext;
@@ -14017,11 +14043,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_flash_attn_ext_sinks_2d(128, 128, 2, {4, 1}, 512, 1024, true, false, 0, 0, GGML_PREC_F32,
         GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext_sinks_2d(128, 128, 2, {4, 1}, 768, 64, true, false, 0, 0, GGML_PREC_F32,
+        GGML_TYPE_Q4_0, GGML_TYPE_Q4_0));
     test_cases.emplace_back(new test_flash_attn_ext_sinks_2d(64, 64, 2, {4, 2}, 512, 3, true, false, 0, 0, GGML_PREC_F32,
         GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext_sinks_2d(64, 64, 1, {1, 2}, 512, 3, true, false, 0, 0, GGML_PREC_F32,
         GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext_sinks_2d_bcast(64, 64, 2, {4, 2}, 512, 3, true, false, 0, 0, GGML_PREC_F32,
+        GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext_sinks_2d_flat(64, 64, 2, {4, 2}, 512, 3, true, false, 0, 0, GGML_PREC_F32,
         GGML_TYPE_F16, GGML_TYPE_F16));
 
     // FLASH_ATTN_EXT: large logits

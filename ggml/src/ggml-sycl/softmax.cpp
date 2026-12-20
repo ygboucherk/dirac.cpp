@@ -522,10 +522,18 @@ static void ggml_sycl_op_soft_max_impl_typed(ggml_backend_sycl_context & ctx, co
     params.snb3 = src2 ? src2->nb[3]/sizeof(float) : 0;
     params.sink_mode = 2;
     if (src2) {
+        const bool flat_stream = src2->ne[2] == 1 && src0->ne[3] > 1 &&
+            src2->ne[1] == src0->ne[1] * src0->ne[3];
         if (src2->ne[0] == 1 && src2->ne[2] > 1) {
             params.sink_mode = 0;
+        } else if (flat_stream && src2->ne[1] > 1) {
+            params.sink_mode = 1;
+            params.snb2 = src0->ne[1] * params.snb1;
         } else if (src2->ne[1] > 1) {
             params.sink_mode = 1;
+            if (src2->ne[2] == 1) {
+                params.snb2 = 0;
+            }
         }
     }
 

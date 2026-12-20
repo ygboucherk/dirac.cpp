@@ -5586,7 +5586,8 @@ void ggml_flash_attn_ext_add_sinks(
     const struct ggml_tensor * q = a->src[0];
     GGML_ASSERT(q->ne[2] == sinks->ne[0]);
     GGML_ASSERT(sinks->type == GGML_TYPE_F32);
-    GGML_ASSERT(sinks->ne[1] == 1 || sinks->ne[1] == q->ne[1]);
+    GGML_ASSERT(sinks->ne[1] == 1 || sinks->ne[1] == q->ne[1] ||
+                (sinks->ne[2] == 1 && q->ne[3] > 1 && sinks->ne[1] == q->ne[1] * q->ne[3]));
     GGML_ASSERT(sinks->ne[2] == 1 || sinks->ne[2] == q->ne[3]);
     GGML_ASSERT(sinks->ne[3] == 1);
 

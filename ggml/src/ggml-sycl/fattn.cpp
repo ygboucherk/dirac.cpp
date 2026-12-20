@@ -125,7 +125,8 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
 
     if (sinks) {
         if (sinks->type != GGML_TYPE_F32 || sinks->ne[0] != Q->ne[2] ||
-            !(sinks->ne[1] == 1 || sinks->ne[1] == Q->ne[1]) ||
+            !(sinks->ne[1] == 1 || sinks->ne[1] == Q->ne[1] ||
+              (sinks->ne[2] == 1 && Q->ne[3] > 1 && sinks->ne[1] == Q->ne[1] * Q->ne[3])) ||
             !(sinks->ne[2] == 1 || sinks->ne[2] == Q->ne[3]) ||
             sinks->ne[3] != 1 ||
             sinks->nb[0] % sizeof(float) != 0 || sinks->nb[1] % sizeof(float) != 0 ||
@@ -148,7 +149,7 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
 
     bool gqa_opt_applies = gqa_ratio >= 2 && fattn_gqa_mask_ok(mask, max_bias, n_kv);
 
-    if (allow_chunked && ggml_sycl_fattn_onednn_chunked_supported(dst)) {
+    if (allow_chunked && ggml_sycl_fattn_onednn_chunked_supported(dst, device)) {
         return BEST_FATTN_KERNEL_ONEDNN_CHUNKED;
     }
 
@@ -333,7 +334,8 @@ static void ggml_sycl_flash_attn_ext_impl(ggml_backend_sycl_context & ctx, ggml_
         return;
     }
 
-    if (dst->src[6] != nullptr && !(allow_chunked && ggml_sycl_fattn_onednn_chunked_supported(dst))) {
+    if (dst->src[6] != nullptr &&
+        !(allow_chunked && ggml_sycl_fattn_onednn_chunked_supported(dst, ctx.device))) {
         ggml_sycl_flash_attn_ext_tile(ctx, dst);
         return;
     }
@@ -535,7 +537,7 @@ static uintptr_t ggml_sycl_fattn_reserve_halves(ggml_sycl_fattn_extra & extra, s
     return ggml_sycl_fattn_reserve_bytes(extra, n_halves * sizeof(sycl::half));
 }
 
-ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(const ggml_tensor * dst) {
+ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(const ggml_tensor * dst, int device) {
     ggml_sycl_fattn_extra extra;
 
     extra.end = (uintptr_t) dst->data + ggml_nbytes(dst);
@@ -555,9 +557,31 @@ ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(const ggml_tensor * dst) {
     const int64_t H = Q->ne[2];
     const int64_t q = Q->ne[1];
 
+    if (ggml_sycl_fattn_onednn_chunked_supported(dst, device)) {
+        const int64_t Hkv = K->ne[2];
+        const int64_t kv_chunk = std::min<int64_t>(g_ggml_sycl_fa_chunk_kv, K->ne[1]);
+        const int64_t q_tile = std::min<int64_t>(g_ggml_sycl_fa_chunk_q, q);
+        const size_t q_f16 = (size_t) H * q * d * sizeof(sycl::half);
+        const size_t kv_f16 = (size_t) Hkv * kv_chunk * d * sizeof(sycl::half);
+        const size_t kq = (size_t) H * q_tile * kv_chunk * sizeof(float);
+        const size_t s = (size_t) H * q_tile * kv_chunk * sizeof(sycl::half);
+        const size_t o = (size_t) H * q_tile * d * sizeof(float);
+        const size_t state = (size_t) H * q * sizeof(float);
+        const size_t rescale = (size_t) H * q_tile * sizeof(float);
+        extra.chunk_Q_ptr = ggml_sycl_fattn_reserve_bytes(extra, q_f16);
+        extra.chunk_K_ptr = ggml_sycl_fattn_reserve_bytes(extra, kv_f16);
+        extra.chunk_V_ptr = ggml_sycl_fattn_reserve_bytes(extra, kv_f16);
+        extra.chunk_KQ_ptr = ggml_sycl_fattn_reserve_bytes(extra, kq);
+        extra.chunk_S_ptr = ggml_sycl_fattn_reserve_bytes(extra, s);
+        extra.chunk_O_ptr = ggml_sycl_fattn_reserve_bytes(extra, o);
+        extra.chunk_row_max_ptr = ggml_sycl_fattn_reserve_bytes(extra, state);
+        extra.chunk_row_sum_ptr = ggml_sycl_fattn_reserve_bytes(extra, state);
+        extra.chunk_rescale_ptr = ggml_sycl_fattn_reserve_bytes(extra, rescale);
+        return extra;
+    }
+
     // calculate the worst-case memory consumption across all kernels
     const bool onednn_supported = ggml_sycl_flash_attn_ext_onednn_supported(dst, /* use_shape_limit */ false);
-    const bool chunked_supported = ggml_sycl_fattn_onednn_chunked_supported(dst);
 
     const bool tile_native_q4_0 = ggml_sycl_fattn_tile_native_q4_0(dst);
     const bool tile_needs_K = K->type != GGML_TYPE_F16 && !tile_native_q4_0;
@@ -592,32 +616,10 @@ ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(const ggml_tensor * dst) {
     extra.scale_buffer_ptr = ggml_sycl_fattn_reserve_halves(extra, need_scale);
     extra.out_buffer_ptr   = ggml_sycl_fattn_reserve_halves(extra, need_out);
 
-    if (chunked_supported) {
-        const int64_t Hkv = K->ne[2];
-        const int64_t kv_chunk = std::min<int64_t>(g_ggml_sycl_fa_chunk_kv, K->ne[1]);
-        const int64_t q_tile = std::min<int64_t>(g_ggml_sycl_fa_chunk_q, q);
-        const size_t q_f16 = (size_t) H * q * d * sizeof(sycl::half);
-        const size_t kv_f16 = (size_t) Hkv * kv_chunk * d * sizeof(sycl::half);
-        const size_t kq = (size_t) H * q_tile * kv_chunk * sizeof(float);
-        const size_t s = (size_t) H * q_tile * kv_chunk * sizeof(sycl::half);
-        const size_t o = (size_t) H * q_tile * d * sizeof(float);
-        const size_t state = (size_t) H * q * sizeof(float);
-        const size_t rescale = (size_t) H * q_tile * sizeof(float);
-        extra.chunk_Q_ptr = ggml_sycl_fattn_reserve_bytes(extra, q_f16);
-        extra.chunk_K_ptr = ggml_sycl_fattn_reserve_bytes(extra, kv_f16);
-        extra.chunk_V_ptr = ggml_sycl_fattn_reserve_bytes(extra, kv_f16);
-        extra.chunk_KQ_ptr = ggml_sycl_fattn_reserve_bytes(extra, kq);
-        extra.chunk_S_ptr = ggml_sycl_fattn_reserve_bytes(extra, s);
-        extra.chunk_O_ptr = ggml_sycl_fattn_reserve_bytes(extra, o);
-        extra.chunk_row_max_ptr = ggml_sycl_fattn_reserve_bytes(extra, state);
-        extra.chunk_row_sum_ptr = ggml_sycl_fattn_reserve_bytes(extra, state);
-        extra.chunk_rescale_ptr = ggml_sycl_fattn_reserve_bytes(extra, rescale);
-    }
-
     return extra;
 }
 
-size_t ggml_sycl_flash_attn_ext_get_alloc_size(const ggml_tensor * dst) {
-    const ggml_sycl_fattn_extra extra = ggml_sycl_fattn_get_extra(dst);
+size_t ggml_sycl_flash_attn_ext_get_alloc_size(const ggml_tensor * dst, int device) {
+    const ggml_sycl_fattn_extra extra = ggml_sycl_fattn_get_extra(dst, device);
     return (size_t) (extra.end - (uintptr_t) dst->data);
 }
