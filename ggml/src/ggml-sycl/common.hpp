@@ -619,7 +619,29 @@ struct ggml_sycl_f16_cache {
         }
     }
 
-    sycl::half * get(const ggml_tensor * key, const void * data, size_t n, sycl::queue & q, bool & hit) {
+    static const ggml_tensor * normalize_key(const ggml_tensor * t) {
+        const ggml_tensor * key = t;
+        while (key->view_src && key->view_offs == 0 &&
+               key->type == key->view_src->type &&
+               ggml_nelements(key) == ggml_nelements(key->view_src)) {
+            key = key->view_src;
+        }
+        return key;
+    }
+
+    sycl::half * find(const ggml_tensor * t, const void * data, size_t n) {
+        const ggml_tensor * key = normalize_key(t);
+        for (int i = 0; i < N; ++i) {
+            if (e[i].key == key && e[i].data == data && e[i].cap >= n) {
+                e[i].stamp = ++stamp;
+                return e[i].ptr;
+            }
+        }
+        return nullptr;
+    }
+
+    sycl::half * get(const ggml_tensor * t, const void * data, size_t n, sycl::queue & q, bool & hit) {
+        const ggml_tensor * key = normalize_key(t);
         hit = false;
         int best = 0;
         for (int i = 0; i < N; ++i) {

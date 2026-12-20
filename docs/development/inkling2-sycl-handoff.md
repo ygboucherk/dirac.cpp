@@ -1331,3 +1331,20 @@ Validation (sequential runs on the `c88c42717` pass; measurement build reported 
 - Multi-turn `llama-cli --jinja -fa on --temp 0` completed two user turns and `/exit` with coherent reasoning/output (`/tmp/opencode/verify_mt_faon.out`).
 - Not validated in this pass: full paired logits/max-abs comparison or deterministic greedy A/B against `-fa off`, other-text PPL, or q8_0 model PPL. These, plus F16 KV direct-binding, strided C output, and per-head mask chunk scanning, remain open.
 - Logs: `/tmp/opencode/chunk_ppl_*`, `/tmp/opencode/ppl64_lv5.err`, `/tmp/opencode/chunk_pp1024_*`, `/tmp/opencode/chunk_pp2048_*`, `/tmp/opencode/chunk_pp4096_*`, `/tmp/opencode/mem65_chunk.err`, `/tmp/opencode/mem65_q8_after.err`, `/tmp/opencode/diag_*`, `/tmp/opencode/test_s2d_all*`, `/tmp/opencode/readme3_*`, `/tmp/opencode/build_final1.log`, `/tmp/opencode/verify_mc_*`, `/tmp/opencode/verify_ub_*`, `/tmp/opencode/verify_mt_*`.
+
+## Prefill opts #3/#4/#5 (2026-12-20)
+
+Implemented from `docs/development/inkling2-sycl-prefill-opts-3-4-5.md`:
+
+- #4 `fattn-onednn-chunked.cpp`: matching K/V types use a fused pair staging kernel; q4_0/q8_0 decode one full 32-element block per work-item and F16 copies both tensors in one launch. Mixed KV types keep separate launches.
+- #3 `common.hpp` and `ggml-sycl.cpp`: `f16_cache` normalizes reshape/view keys to the base tensor and exposes `find()` for a non-inserting lookup. Host prefill `gate_up` pre-converts F32 `src1` to F16 in `prepare()` before the CPU counting sort, after the compact buffers are allocated so the VMM pool stays LIFO; a cache hit skips the conversion.
+- #5 `ggml-sycl.cpp` and `docs/backend/SYCL.md`: host MMID per-expert `N` padding behind `GGML_SYCL_MMID_PAD_N` (default 16; 0 disables, 32 allowed). Non-tiny experts run in increasing offset order, padded writes may overlap later experts, tiny experts run last, and `src1_expert`/`dst_contiguous` reserve a 32-row tail with zeroed source rows. Runs only with oneDNN optimized GEMM, and K-slice threshold flips are avoided.
+
+Validation:
+
+- `test-backend-ops test -o FLASH_ATTN_EXT -b SYCL0 -p 'sinks_2d=1'`: 10/10 at default and `GGML_SYCL_FA_CHUNK_KV=96`; covers the fused pair staging for F16/q4_0/q8_0 and `kv=768`.
+- `test-backend-ops test -o MUL_MAT_ID -b SYCL0 -p 'type_a=q4_0,type_b=f32,n_mats=4,n_used=2,b=0,m=512,n=129'`: 1/1. The full `MUL_MAT_ID` suite aborts at the pre-existing F8_E4M3 test (`convert.cpp:877 unsupported data type=f8_e4m3`); it also aborts with `GGML_SYCL_MMID_PAD_N=0`, and all cases before it passed.
+- One-chunk PPL (`ppl.txt`, `-c 256 --chunks 1`, `-fa on -ctk q4_0 -ctv q4_0`): `PAD_N=0` `3.4848`, `16` `3.4873`, `32` `3.4917`.
+- Paired `llama-bench -r 2` (q4_0 `-fa on`, hybrid): `PAD_N=0` pp512/1024 `47.39/56.62`, `16` `47.49/57.21`, `32` `46.93/57.83` t/s.
+- 65K q4_0 memory unchanged: `SYCL0 compute` `660.16` MiB, total `10362.49` MiB.
+- Logs: `/tmp/opencode/opts345_*`.

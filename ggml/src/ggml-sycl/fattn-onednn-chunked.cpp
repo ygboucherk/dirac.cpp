@@ -111,65 +111,148 @@ static void pack_q_kernel(sycl::queue * stream, const char * Q, int64_t nb1, int
     });
 }
 
+static __dpct_inline__ void stage_decode_q4_0_block(const block_q4_0 * blk, sycl::half * out) {
+    const uint16_t * q = reinterpret_cast<const uint16_t *>(blk->qs);
+#ifdef GGML_SYCL_F16
+    const sycl::half d = blk->d;
+    const sycl::half2 d2(d, d);
+    const sycl::half2 h8(sycl::half(8.0f), sycl::half(8.0f));
+#pragma unroll
+    for (int l = 0; l < 8; ++l) {
+        const uint16_t qq = q[l];
+        const uint8_t lo0 = qq & 0xF;
+        const uint8_t lo1 = (qq >> 8) & 0xF;
+        const uint8_t hi0 = (qq >> 4) & 0xF;
+        const uint8_t hi1 = (qq >> 12) & 0xF;
+        reinterpret_cast<sycl::half2 *>(out)[l] =
+            (sycl::half2(sycl::half((float) lo0), sycl::half((float) lo1)) - h8) * d2;
+        reinterpret_cast<sycl::half2 *>(out + 16)[l] =
+            (sycl::half2(sycl::half((float) hi0), sycl::half((float) hi1)) - h8) * d2;
+    }
+#else
+    const float d = sycl::vec<sycl::half, 1>(blk->d)
+                        .convert<float, sycl::rounding_mode::automatic>()[0];
+    const float dm = -8.0f * d;
+#pragma unroll
+    for (int l = 0; l < 8; ++l) {
+        const uint16_t qq = q[l];
+        out[2 * l + 0]      = sycl::half(d * (float) (qq & 0xF) + dm);
+        out[2 * l + 1]      = sycl::half(d * (float) ((qq >> 8) & 0xF) + dm);
+        out[16 + 2 * l + 0] = sycl::half(d * (float) ((qq >> 4) & 0xF) + dm);
+        out[16 + 2 * l + 1] = sycl::half(d * (float) ((qq >> 12) & 0xF) + dm);
+    }
+#endif
+}
+
+static __dpct_inline__ void stage_decode_q8_0_block(const block_q8_0 * blk, sycl::half * out) {
+    const float d = sycl::vec<sycl::half, 1>(blk->d)
+                        .convert<float, sycl::rounding_mode::automatic>()[0];
+    const int8_t * q = (const int8_t *) blk->qs;
+#pragma unroll
+    for (int l = 0; l < 32; ++l) {
+        out[l] = sycl::half(d * (float) q[l]);
+    }
+}
+
 template <int TYPE> // 0 = F16, 1 = Q4_0, 2 = Q8_0
 static void stage_kv_kernel(sycl::queue * stream, const char * src, int64_t nb1, int64_t nb2,
                             int Hkv, int D, int kv0, int this_chunk, sycl::half * dst) {
-    const int chunks = D / 8;
-    const size_t total = (size_t) Hkv * this_chunk * chunks;
-    stream->parallel_for(sycl::range<1>(total), [=](sycl::id<1> id) {
-        const size_t idx = id[0];
-        const int j = (int) (idx % chunks) * 8;
-        const size_t rem = idx / chunks;
-        const int kv = (int) (rem % this_chunk);
-        const int h = (int) (rem / this_chunk);
-        const char * row = src + (int64_t) h * nb2 + (int64_t) (kv0 + kv) * nb1;
-        sycl::half * out = dst + ((int64_t) h * this_chunk + kv) * D + j;
-        if constexpr (TYPE == 0) {
+    if constexpr (TYPE == 0) {
+        const int chunks = D / 8;
+        const size_t total = (size_t) Hkv * this_chunk * chunks;
+        stream->parallel_for(sycl::range<1>(total), [=](sycl::id<1> id) {
+            const size_t idx = id[0];
+            const int j = (int) (idx % chunks) * 8;
+            const size_t rem = idx / chunks;
+            const int kv = (int) (rem % this_chunk);
+            const int h = (int) (rem / this_chunk);
+            const char * row = src + (int64_t) h * nb2 + (int64_t) (kv0 + kv) * nb1;
             const sycl::half * s = (const sycl::half *) row;
+            sycl::half * out = dst + ((int64_t) h * this_chunk + kv) * D + j;
 #pragma unroll
             for (int l = 0; l < 8; ++l) {
                 out[l] = s[j + l];
             }
-        } else if constexpr (TYPE == 1) {
-            const block_q4_0 * blk = reinterpret_cast<const block_q4_0 *>(row) + j / QK4_0;
-            const int in = j % QK4_0;
-            const int shift = (in & 16) >> 2;
-            const uint16_t * q = reinterpret_cast<const uint16_t *>(blk->qs + (in & 15));
-#ifdef GGML_SYCL_F16
-            const sycl::half d = blk->d;
-            const sycl::half2 d2(d, d);
-            const sycl::half2 h8(sycl::half(8.0f), sycl::half(8.0f));
-#pragma unroll
-            for (int l = 0; l < 4; ++l) {
-                const uint16_t qq = q[l];
-                const uint8_t q0 = ((qq & 0xFF) >> shift) & 0xF;
-                const uint8_t q1 = ((qq >> 8) >> shift) & 0xF;
-                reinterpret_cast<sycl::half2 *>(out)[l] =
-                    (sycl::half2(sycl::half((float) q0), sycl::half((float) q1)) - h8) * d2;
+        });
+    } else {
+        constexpr int QK = TYPE == 1 ? QK4_0 : QK8_0;
+        const int n_blk = D / QK;
+        const size_t total = (size_t) Hkv * this_chunk * n_blk;
+        stream->parallel_for(sycl::range<1>(total), [=](sycl::id<1> id) {
+            const size_t idx = id[0];
+            const int blk_in_row = (int) (idx % n_blk);
+            const size_t rem = idx / n_blk;
+            const int kv = (int) (rem % this_chunk);
+            const int h = (int) (rem / this_chunk);
+            const char * row = src + (int64_t) h * nb2 + (int64_t) (kv0 + kv) * nb1;
+            sycl::half * out = dst + ((int64_t) h * this_chunk + kv) * D + blk_in_row * QK;
+            if constexpr (TYPE == 1) {
+                const block_q4_0 * blk = reinterpret_cast<const block_q4_0 *>(row) + blk_in_row;
+                stage_decode_q4_0_block(blk, out);
+            } else {
+                const block_q8_0 * blk = reinterpret_cast<const block_q8_0 *>(row) + blk_in_row;
+                stage_decode_q8_0_block(blk, out);
             }
-#else
-            const float d = sycl::vec<sycl::half, 1>(blk->d)
-                                .convert<float, sycl::rounding_mode::automatic>()[0];
-            const float dm = -8.0f * d;
-#pragma unroll
-            for (int l = 0; l < 4; ++l) {
-                const uint16_t qq = q[l];
-                out[2 * l + 0] = sycl::half(d * (((qq & 0xFF) >> shift) & 0xF) + dm);
-                out[2 * l + 1] = sycl::half(d * (((qq >> 8) >> shift) & 0xF) + dm);
+        });
+    }
+}
+
+template <int TYPE> // 0 = F16, 1 = Q4_0, 2 = Q8_0
+static void stage_kv_pair_kernel(sycl::queue * stream,
+                                 const char * src_k, int64_t nb1_k, int64_t nb2_k,
+                                 const char * src_v, int64_t nb1_v, int64_t nb2_v,
+                                 int Hkv, int D, int kv0, int this_chunk,
+                                 sycl::half * dst_k, sycl::half * dst_v) {
+    if constexpr (TYPE == 0) {
+        const int chunks = D / 8;
+        const size_t half = (size_t) Hkv * this_chunk * chunks;
+        stream->parallel_for(sycl::range<1>(2 * half), [=](sycl::id<1> id) {
+            size_t idx = id[0];
+            const bool is_v = idx >= half;
+            if (is_v) {
+                idx -= half;
             }
-#endif
-        } else {
-            const block_q8_0 * blk = reinterpret_cast<const block_q8_0 *>(row) + j / QK8_0;
-            const int in = j % QK8_0;
-            const float d = sycl::vec<sycl::half, 1>(blk->d)
-                                .convert<float, sycl::rounding_mode::automatic>()[0];
-            const int8_t * q = (const int8_t *) blk->qs + in;
+            const int j = (int) (idx % chunks) * 8;
+            const size_t rem = idx / chunks;
+            const int kv = (int) (rem % this_chunk);
+            const int h = (int) (rem / this_chunk);
+            const char * row = is_v
+                ? src_v + (int64_t) h * nb2_v + (int64_t) (kv0 + kv) * nb1_v
+                : src_k + (int64_t) h * nb2_k + (int64_t) (kv0 + kv) * nb1_k;
+            const sycl::half * s = (const sycl::half *) row;
+            sycl::half * out = (is_v ? dst_v : dst_k) + ((int64_t) h * this_chunk + kv) * D + j;
 #pragma unroll
             for (int l = 0; l < 8; ++l) {
-                out[l] = sycl::half(d * (float) q[l]);
+                out[l] = s[j + l];
             }
-        }
-    });
+        });
+    } else {
+        constexpr int QK = TYPE == 1 ? QK4_0 : QK8_0;
+        const int n_blk = D / QK;
+        const size_t half = (size_t) Hkv * this_chunk * n_blk;
+        stream->parallel_for(sycl::range<1>(2 * half), [=](sycl::id<1> id) {
+            size_t idx = id[0];
+            const bool is_v = idx >= half;
+            if (is_v) {
+                idx -= half;
+            }
+            const int blk_in_row = (int) (idx % n_blk);
+            const size_t rem = idx / n_blk;
+            const int kv = (int) (rem % this_chunk);
+            const int h = (int) (rem / this_chunk);
+            const char * row = is_v
+                ? src_v + (int64_t) h * nb2_v + (int64_t) (kv0 + kv) * nb1_v
+                : src_k + (int64_t) h * nb2_k + (int64_t) (kv0 + kv) * nb1_k;
+            sycl::half * out = (is_v ? dst_v : dst_k) + ((int64_t) h * this_chunk + kv) * D + blk_in_row * QK;
+            if constexpr (TYPE == 1) {
+                const block_q4_0 * blk = reinterpret_cast<const block_q4_0 *>(row) + blk_in_row;
+                stage_decode_q4_0_block(blk, out);
+            } else {
+                const block_q8_0 * blk = reinterpret_cast<const block_q8_0 *>(row) + blk_in_row;
+                stage_decode_q8_0_block(blk, out);
+            }
+        });
+    }
 }
 
 static void stage_kv(sycl::queue * stream, const ggml_tensor * t, int64_t kv0, int this_chunk, sycl::half * dst) {
@@ -187,6 +270,38 @@ static void stage_kv(sycl::queue * stream, const ggml_tensor * t, int64_t kv0, i
             break;
         case GGML_TYPE_Q8_0:
             stage_kv_kernel<2>(stream, src, nb1, nb2, Hkv, D, (int) kv0, this_chunk, dst);
+            break;
+        default:
+            GGML_ABORT("chunked FA: unsupported KV type");
+    }
+}
+
+static void stage_kv_pair(sycl::queue * stream, const ggml_tensor * K, const ggml_tensor * V,
+                          int64_t kv0, int this_chunk, sycl::half * dst_k, sycl::half * dst_v) {
+    if (K->type != V->type || K->ne[0] != V->ne[0] || K->ne[2] != V->ne[2]) {
+        stage_kv(stream, K, kv0, this_chunk, dst_k);
+        stage_kv(stream, V, kv0, this_chunk, dst_v);
+        return;
+    }
+    const int Hkv = (int) K->ne[2];
+    const int D = (int) K->ne[0];
+    const char * src_k = (const char *) K->data;
+    const char * src_v = (const char *) V->data;
+    switch (K->type) {
+        case GGML_TYPE_F16:
+            stage_kv_pair_kernel<0>(stream, src_k, (int64_t) K->nb[1], (int64_t) K->nb[2],
+                                    src_v, (int64_t) V->nb[1], (int64_t) V->nb[2],
+                                    Hkv, D, (int) kv0, this_chunk, dst_k, dst_v);
+            break;
+        case GGML_TYPE_Q4_0:
+            stage_kv_pair_kernel<1>(stream, src_k, (int64_t) K->nb[1], (int64_t) K->nb[2],
+                                    src_v, (int64_t) V->nb[1], (int64_t) V->nb[2],
+                                    Hkv, D, (int) kv0, this_chunk, dst_k, dst_v);
+            break;
+        case GGML_TYPE_Q8_0:
+            stage_kv_pair_kernel<2>(stream, src_k, (int64_t) K->nb[1], (int64_t) K->nb[2],
+                                    src_v, (int64_t) V->nb[1], (int64_t) V->nb[2],
+                                    Hkv, D, (int) kv0, this_chunk, dst_k, dst_v);
             break;
         default:
             GGML_ABORT("chunked FA: unsupported KV type");
@@ -737,8 +852,7 @@ void ggml_sycl_flash_attn_ext_onednn_chunked(ggml_backend_sycl_context & ctx, gg
         }
         const int kv0 = kc * kv_chunk;
         const int this_chunk = std::min(kv_chunk, n_kv - kv0);
-        stage_kv(stream, K, kv0, this_chunk, K_chunk);
-        stage_kv(stream, V, kv0, this_chunk, V_chunk);
+        stage_kv_pair(stream, K, V, kv0, this_chunk, K_chunk, V_chunk);
 
         for (int qt = 0; qt < n_q_tiles; ++qt) {
             if (active && !active[qt * n_kv_chunks + kc]) {
