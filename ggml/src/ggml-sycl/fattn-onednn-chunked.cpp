@@ -270,7 +270,7 @@ static void chunk_softmax_kernel(sycl::queue * stream, const fa_chunk_args & a) 
                             sum += fa_chunk_dot4(tab4[3], cur4_slm[r * 4 + 3]);
                             const float mv = (float) sycl::half(sum + raw);
                             const int h = hkv * 3 + r;
-                            const float s = a.KQ[(int64_t) (h * a.q_rows + t) * a.this_chunk + k] + mv;
+                            const float s = a.KQ[((int64_t) h * a.q_rows + t) * a.this_chunk + k] + mv;
                             scores[r * a.this_chunk + k] = s;
                             local_max[r] = sycl::fmax(local_max[r], s);
                         }
@@ -296,14 +296,14 @@ static void chunk_softmax_kernel(sycl::queue * stream, const fa_chunk_args & a) 
                                 sum += tab[i] * cur[i];
                             }
                             const float mv = (float) sycl::half(sum + raw);
-                            const float s = a.KQ[(int64_t) (h * a.q_rows + t) * a.this_chunk + k] + mv;
+                            const float s = a.KQ[((int64_t) h * a.q_rows + t) * a.this_chunk + k] + mv;
                             scores[r * a.this_chunk + k] = s;
                             local_max[r] = sycl::fmax(local_max[r], s);
                         }
                     } else {
                         for (int r = 0; r < a.rep; ++r) {
                             const int h = hkv * a.rep + r;
-                            float s = a.KQ[(int64_t) (h * a.q_rows + t) * a.this_chunk + k];
+                            float s = a.KQ[((int64_t) h * a.q_rows + t) * a.this_chunk + k];
                             if (a.has_mask) {
                                 const int mh = h % a.mask_heads;
                                 s += (float) a.mask[(int64_t) j * a.mask_s1 +
@@ -337,7 +337,7 @@ static void chunk_softmax_kernel(sycl::queue * stream, const fa_chunk_args & a) 
                     for (int k = tid; k < a.this_chunk; k += FA_CHUNK_WG) {
                         const float s = scores[r * a.this_chunk + k];
                         const float p = (s == -INFINITY) ? 0.0f : sycl::native::exp(s - new_max);
-                        a.S[(int64_t) (h * a.q_rows + t) * a.this_chunk + k] = sycl::half(p);
+                        a.S[((int64_t) h * a.q_rows + t) * a.this_chunk + k] = sycl::half(p);
                         local_sum += p;
                     }
                     const float chunk_sum = fa_chunk_block_sum(local_sum, red.get_multi_ptr<sycl::access::decorated::no>().get(), tid, item);
@@ -362,9 +362,9 @@ static void accum_out_kernel(sycl::queue * stream, const float * O, const float 
         const size_t rem = idx / nvec;
         const int t = (int) (rem % q_rows);
         const int h = (int) (rem / q_rows);
-        const int64_t dstidx = (int64_t) ((q0 + t) * H + h) * D + d;
+        const int64_t dstidx = ((int64_t) (q0 + t) * H + h) * D + d;
         const sycl::float4 o = *reinterpret_cast<const sycl::float4 *>(
-            O + (int64_t) (h * q_rows + t) * D + d);
+            O + ((int64_t) h * q_rows + t) * D + d);
         const int64_t ridx = (int64_t) h * n_q + (q0 + t);
         const float sum = row_sum[ridx];
         const float inv = (sum == 0.0f) ? 0.0f : 1.0f / sum;
@@ -479,7 +479,7 @@ static void zero_dst_kernel(sycl::queue * stream, float * dst, int H, int q_rows
         const size_t rem = idx / nvec;
         const int t = (int) (rem % q_rows);
         const int h = (int) (rem / q_rows);
-        const int64_t dstidx = (int64_t) ((q0 + t) * H + h) * D + d;
+        const int64_t dstidx = ((int64_t) (q0 + t) * H + h) * D + d;
         *reinterpret_cast<sycl::float4 *>(dst + dstidx) = sycl::float4(0.0f);
     });
 }
@@ -606,10 +606,11 @@ bool ggml_sycl_fattn_onednn_chunked_supported(const ggml_tensor * dst) {
         }
     }
     if (sinks) {
-        if (sinks->type != GGML_TYPE_F32 || sinks->ne[0] != Q->ne[2]) {
-            return false;
-        }
-        if (sinks->ne[1] > Q->ne[1]) {
+        if (sinks->type != GGML_TYPE_F32 || sinks->ne[0] != Q->ne[2] ||
+            !(sinks->ne[1] == 1 || sinks->ne[1] == Q->ne[1]) ||
+            sinks->ne[2] != 1 || sinks->ne[3] != 1 ||
+            sinks->nb[0] % sizeof(float) != 0 || sinks->nb[1] % sizeof(float) != 0 ||
+            sinks->nb[2] % sizeof(float) != 0) {
             return false;
         }
     }
@@ -665,18 +666,7 @@ void ggml_sycl_flash_attn_ext_onednn_chunked(ggml_backend_sycl_context & ctx, gg
     dpct::queue_ptr stream = ctx.stream();
 
     ggml_sycl_fattn_bias bias = {};
-    if (sinks) {
-        bias.sink_s0 = sinks->nb[0] / sizeof(float);
-        bias.sink_s1 = sinks->nb[1] / sizeof(float);
-        bias.sink_s2 = sinks->nb[2] / sizeof(float);
-        bias.sink_s3 = sinks->nb[3] / sizeof(float);
-        bias.sink_mode = 2;
-        if (sinks->ne[0] == 1 && sinks->ne[2] > 1) {
-            bias.sink_mode = 0;
-        } else if (sinks->ne[1] > 1) {
-            bias.sink_mode = 1;
-        }
-    }
+    fattn_init_sinks(sinks, bias);
     const bool folded = tab != nullptr;
     if (folded) {
         bias.tab = (const float *) tab->data;
@@ -771,7 +761,9 @@ void ggml_sycl_flash_attn_ext_onednn_chunked(ggml_backend_sycl_context & ctx, gg
             a.this_chunk = this_chunk;
             a.mask_heads = mask_heads;
             a.folded = folded ? 1 : 0;
-            a.folded16 = folded && rep == 3 && bias.n_rel == 16 ? 1 : 0;
+            const bool folded16_ok = folded && tab && cur &&
+                (((uintptr_t) tab->data & 15) == 0) && (((uintptr_t) cur->data & 15) == 0);
+            a.folded16 = folded16_ok && rep == 3 && bias.n_rel == 16 ? 1 : 0;
             a.has_mask = mask_ptr != nullptr && !folded ? 1 : 0;
             a.is_first = is_first;
             a.mask_s1 = mask_s1;

@@ -7689,19 +7689,9 @@ static bool ggml_sycl_try_soft_max_mul_mat_fused(ggml_backend_sycl_context & ctx
 
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
     sycl_ctx->mmid.begin_split(cgraph->uid);
-    // a repeated split uid means a new ubatch on the reused graph
-    if (cgraph->uid != 0) {
-        if (sycl_ctx->fa_chunk_seen_splits.count(cgraph->uid) ||
-            sycl_ctx->fa_chunk_seen_splits.size() > 4096) {
-            sycl_ctx->fa_chunk_generation++;
-            sycl_ctx->fa_chunk_seen_splits.clear();
-            sycl_ctx->fa_chunk_active_cache.clear();
-        }
-        sycl_ctx->fa_chunk_seen_splits.insert(cgraph->uid);
-    } else {
-        sycl_ctx->fa_chunk_generation++;
-        sycl_ctx->fa_chunk_active_cache.clear();
-    }
+    // rebuilt graphs can reuse mask buffer addresses with different contents
+    sycl_ctx->fa_chunk_generation++;
+    sycl_ctx->fa_chunk_active_cache.clear();
     sycl_ctx->f16_cache.clear();
     ggml_sycl_collect_moe_epilogue_experts(cgraph, sycl_ctx->mmid.compact_targets);
     ggml_sycl_collect_situ_compact_targets(cgraph, sycl_ctx->mmid.compact_situ_targets,

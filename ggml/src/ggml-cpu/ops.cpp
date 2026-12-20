@@ -9164,13 +9164,9 @@ void ggml_compute_forward_top_k(
 
 static inline float ggml_fa_sink_value(const ggml_tensor * sinks, int64_t head, int64_t token, int64_t stream) {
     const char * data = (const char *) sinks->data;
-    if (sinks->ne[0] == 1 && sinks->ne[2] > 1) {
-        return *(const float *) (data + head*sinks->nb[1] + token*sinks->nb[2] + stream*sinks->nb[3]);
-    }
-    if (sinks->ne[1] > 1) {
-        return *(const float *) (data + head*sinks->nb[0] + token*sinks->nb[1] + stream*sinks->nb[2]);
-    }
-    return *(const float *) (data + head*sinks->nb[0]);
+    const int64_t i1 = sinks->ne[1] > 1 ? token : 0;
+    const int64_t i2 = sinks->ne[2] > 1 ? stream : 0;
+    return *(const float *) (data + head*sinks->nb[0] + i1*sinks->nb[1] + i2*sinks->nb[2]);
 }
 
 static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(

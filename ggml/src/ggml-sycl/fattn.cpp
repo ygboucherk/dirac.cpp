@@ -107,7 +107,7 @@ enum best_fattn_kernel {
 };
 
 
-static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
+static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const ggml_tensor * dst, bool allow_chunked = true) {
 #ifndef SYCL_FLASH_ATTN
     GGML_UNUSED(dst);
     return BEST_FATTN_KERNEL_NONE;
@@ -123,6 +123,17 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     const ggml_tensor * sinks = dst->src[4];
     const ggml_tensor * kv_rows = dst->src[5];
 
+    if (sinks) {
+        if (sinks->type != GGML_TYPE_F32 || sinks->ne[0] != Q->ne[2] ||
+            !(sinks->ne[1] == 1 || sinks->ne[1] == Q->ne[1]) ||
+            !(sinks->ne[2] == 1 || sinks->ne[2] == Q->ne[3]) ||
+            sinks->ne[3] != 1 ||
+            sinks->nb[0] % sizeof(float) != 0 || sinks->nb[1] % sizeof(float) != 0 ||
+            sinks->nb[2] % sizeof(float) != 0) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+    }
+
     // with a K/V row list the kernel sees the gathered rows, not the cache length
     const int64_t n_kv = kv_rows ? kv_rows->ne[0] : K->ne[1];
 
@@ -137,7 +148,7 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
 
     bool gqa_opt_applies = gqa_ratio >= 2 && fattn_gqa_mask_ok(mask, max_bias, n_kv);
 
-    if (ggml_sycl_fattn_onednn_chunked_supported(dst)) {
+    if (allow_chunked && ggml_sycl_fattn_onednn_chunked_supported(dst)) {
         return BEST_FATTN_KERNEL_ONEDNN_CHUNKED;
     }
 
@@ -234,22 +245,24 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     }
 #endif // GGML_SYCL_FA_ALL_QUANTS
 
-    switch (K->type) {
-        case GGML_TYPE_F32:
-        case GGML_TYPE_F16:
-        case GGML_TYPE_BF16:
-            break;
-        case GGML_TYPE_Q4_1:
-        case GGML_TYPE_Q5_0:
-        case GGML_TYPE_Q5_1:
+    for (const ggml_tensor * t : {K, V}) {
+        switch (t->type) {
+            case GGML_TYPE_F32:
+            case GGML_TYPE_F16:
+            case GGML_TYPE_BF16:
+                break;
+            case GGML_TYPE_Q4_1:
+            case GGML_TYPE_Q5_0:
+            case GGML_TYPE_Q5_1:
 #ifndef GGML_SYCL_FA_ALL_QUANTS
-            return BEST_FATTN_KERNEL_NONE;
+                return BEST_FATTN_KERNEL_NONE;
 #endif // GGML_SYCL_FA_ALL_QUANTS
-        case GGML_TYPE_Q4_0:
-        case GGML_TYPE_Q8_0:
-            break;
-        default:
-            return BEST_FATTN_KERNEL_NONE;
+            case GGML_TYPE_Q4_0:
+            case GGML_TYPE_Q8_0:
+                break;
+            default:
+                return BEST_FATTN_KERNEL_NONE;
+        }
     }
 
     // a per-head mask (ne2 == n_head) carries a learned bias, e.g. a relative-position table
@@ -296,7 +309,7 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     return BEST_FATTN_KERNEL_TILE;
 }
 
-static void ggml_sycl_flash_attn_ext_impl(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+static void ggml_sycl_flash_attn_ext_impl(ggml_backend_sycl_context & ctx, ggml_tensor * dst, bool allow_chunked = true) {
     ggml_sycl_set_device(ctx.device);
 
     ggml_tensor * Q = dst->src[0];
@@ -320,7 +333,7 @@ static void ggml_sycl_flash_attn_ext_impl(ggml_backend_sycl_context & ctx, ggml_
         return;
     }
 
-    if (dst->src[6] != nullptr && !ggml_sycl_fattn_onednn_chunked_supported(dst)) {
+    if (dst->src[6] != nullptr && !(allow_chunked && ggml_sycl_fattn_onednn_chunked_supported(dst))) {
         ggml_sycl_flash_attn_ext_tile(ctx, dst);
         return;
     }
@@ -337,7 +350,7 @@ static void ggml_sycl_flash_attn_ext_impl(ggml_backend_sycl_context & ctx, ggml_
         int64_t cur_nkv = K_dbg->ne[1];
         int Dk = (int)K_dbg->ne[0];
         const char * kname = "TILE";
-        best_fattn_kernel k = ggml_sycl_get_best_fattn_kernel(ctx.device, dst);
+        best_fattn_kernel k = ggml_sycl_get_best_fattn_kernel(ctx.device, dst, allow_chunked);
         if (k == BEST_FATTN_KERNEL_MKL)  kname = "MKL";
         if (k == BEST_FATTN_KERNEL_ONEDNN)  kname = "ONEDNN";
         if (k == BEST_FATTN_KERNEL_ONEDNN_CHUNKED) kname = "ONEDNN_CHUNKED";
@@ -358,7 +371,7 @@ static void ggml_sycl_flash_attn_ext_impl(ggml_backend_sycl_context & ctx, ggml_
                 (long long)V_dbg->ne[1]);
     }
 
-    const best_fattn_kernel fk = ggml_sycl_get_best_fattn_kernel(ggml_sycl_get_device(), dst);
+    const best_fattn_kernel fk = ggml_sycl_get_best_fattn_kernel(ggml_sycl_get_device(), dst, allow_chunked);
     switch (fk) {
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("Not support Flash-Attention");
@@ -403,7 +416,7 @@ static void ggml_sycl_flash_attn_ext_impl(ggml_backend_sycl_context & ctx, ggml_
             q->memcpy(diag_buf, dst->data, 64 * sizeof(float));
             q->wait();
             const char * kname = "???";
-            best_fattn_kernel kb = ggml_sycl_get_best_fattn_kernel(ctx.device, dst);
+            best_fattn_kernel kb = ggml_sycl_get_best_fattn_kernel(ctx.device, dst, allow_chunked);
             if (kb == BEST_FATTN_KERNEL_ONEDNN) kname = "ONEDNN";
             if (kb == BEST_FATTN_KERNEL_ONEDNN_CHUNKED) kname = "ONEDNN_CHUNKED";
             if (kb == BEST_FATTN_KERNEL_MKL) kname = "MKL";
@@ -482,7 +495,7 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
     dst_g.src[2] = &V_g;
     dst_g.src[5] = nullptr;
 
-    ggml_sycl_flash_attn_ext_impl(ctx, &dst_g);
+    ggml_sycl_flash_attn_ext_impl(ctx, &dst_g, false);
 }
 
 bool ggml_sycl_flash_attn_ext_supported(int device, const ggml_tensor * dst) {

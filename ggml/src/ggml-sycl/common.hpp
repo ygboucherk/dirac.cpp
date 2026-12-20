@@ -860,7 +860,6 @@ struct ggml_backend_sycl_context {
 
     // chunked oneDNN FA mask activity table cache
     uint64_t fa_chunk_generation = 0;
-    std::unordered_set<uint64_t> fa_chunk_seen_splits;
     std::vector<ggml_sycl_fa_chunk_active_entry> fa_chunk_active_cache;
 
     static std::unique_ptr<ggml_sycl_pool> new_pool_for_device(queue_ptr qptr, int device);

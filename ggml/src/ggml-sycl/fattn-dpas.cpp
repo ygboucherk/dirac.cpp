@@ -77,7 +77,8 @@ bool ggml_sycl_flash_attn_ext_dpas_supported(int device, const ggml_tensor * dst
                  mask->ne[0] < K->ne[1] || mask->ne[1] < Q->ne[1])) {
         return false;
     }
-    if (sinks && (sinks->nb[0] != sizeof(float) || sinks->ne[0] < Q->ne[2])) {
+    if (sinks && (sinks->nb[0] != sizeof(float) || sinks->ne[0] < Q->ne[2] ||
+                  sinks->ne[1] > 1 || sinks->ne[2] > 1 || sinks->ne[3] > 1)) {
         return false;
     }
     if (Q->nb[0] != sizeof(float)) {

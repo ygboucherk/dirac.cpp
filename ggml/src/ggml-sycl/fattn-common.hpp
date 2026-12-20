@@ -40,20 +40,23 @@ struct ggml_sycl_fattn_bias {
     int64_t sink_s0;
     int64_t sink_s1;
     int64_t sink_s2;
-    int64_t sink_s3;
-    int     sink_mode;
 };
+
+static __dpct_inline__ void fattn_init_sinks(const ggml_tensor * sinks, ggml_sycl_fattn_bias & bias) {
+    if (!sinks) {
+        return;
+    }
+    bias.sink_s0 = sinks->nb[0] / sizeof(float);
+    bias.sink_s1 = sinks->ne[1] > 1 ? sinks->nb[1] / sizeof(float) : 0;
+    bias.sink_s2 = sinks->ne[2] > 1 ? sinks->nb[2] / sizeof(float) : 0;
+}
 
 static __dpct_inline__ float fattn_sink_value(const float * sinks, const ggml_sycl_fattn_bias & bias,
                                              int64_t head, int64_t token, int64_t stream) {
     if (!sinks) {
         return 0.0f;
     }
-    switch (bias.sink_mode) {
-        case 0: return sinks[head * bias.sink_s1 + token * bias.sink_s2 + stream * bias.sink_s3];
-        case 1: return sinks[head * bias.sink_s0 + token * bias.sink_s1 + stream * bias.sink_s2];
-        default: return sinks[head * bias.sink_s0];
-    }
+    return sinks[head * bias.sink_s0 + token * bias.sink_s1 + stream * bias.sink_s2];
 }
 
 typedef void (*fattn_kernel_t)(
@@ -975,18 +978,7 @@ void launch_fattn(
     const ggml_tensor * sinks = dst->src[4];
 
     ggml_sycl_fattn_bias bias = {};
-    if (sinks) {
-        bias.sink_s0 = sinks->nb[0] / sizeof(float);
-        bias.sink_s1 = sinks->nb[1] / sizeof(float);
-        bias.sink_s2 = sinks->nb[2] / sizeof(float);
-        bias.sink_s3 = sinks->nb[3] / sizeof(float);
-        bias.sink_mode = 2;
-        if (sinks->ne[0] == 1 && sinks->ne[2] > 1) {
-            bias.sink_mode = 0;
-        } else if (sinks->ne[1] > 1) {
-            bias.sink_mode = 1;
-        }
-    }
+    fattn_init_sinks(sinks, bias);
     const bool has_bias = dst->src[6] != nullptr;
     if (has_bias) {
         const ggml_tensor * tab  = dst->src[6];
@@ -1114,7 +1106,8 @@ void launch_fattn(
     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths.
-    if (mask_scan && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1)) {
+    if (mask_scan && mask_scan->ne[2] == 1 && K->ne[1] % FATTN_KQ_STRIDE == 0 &&
+        (Q->ne[1] >= 1024 || Q->ne[3] > 1)) {
         const int s31 = mask_scan->nb[1] / sizeof(sycl::half2);
         const int s33 = mask_scan->nb[3] / sizeof(sycl::half2);
 
