@@ -258,6 +258,7 @@ static void test(void) {
         assert(default_hybrid_params.hybrid_decode_cpu);
         assert(default_hybrid_params.stream_weights);
         assert(default_hybrid_params.no_op_offload);
+        assert(!default_hybrid_params.dense_buffering);
 
         common_params hybrid_params;
         argv = {"binary_name", "-m", "model_file.gguf", "--hybrid-decode-cpu"};
@@ -265,6 +266,17 @@ static void test(void) {
         assert(hybrid_params.hybrid_decode_cpu);
         assert(hybrid_params.stream_weights);
         assert(hybrid_params.no_op_offload);
+        assert(!hybrid_params.dense_buffering);
+
+        common_params dense_params;
+        argv = {"binary_name", "-m", "model_file.gguf", "--dense-buffering", "1"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), dense_params, LLAMA_EXAMPLE_COMMON));
+        assert(dense_params.dense_buffering);
+
+        common_params dense_off_params;
+        argv = {"binary_name", "-m", "model_file.gguf", "--dense-buffering", "1", "--no-dense-buffering"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), dense_off_params, LLAMA_EXAMPLE_COMMON));
+        assert(!dense_off_params.dense_buffering);
 
         const std::vector<std::vector<std::string>> bad_hybrid = {
             {"--hybrid-decode-cpu", "--no-stream-weights"},
@@ -273,6 +285,9 @@ static void test(void) {
             {"--op-offload", "--hybrid-decode-cpu"},
             {"--no-stream-weights"},
             {"--op-offload"},
+            {"--dense-buffering", "1", "--no-hybrid-decode-cpu"},
+            {"--no-hybrid-decode-cpu", "--dense-buffering", "1"},
+            {"--dense-buffering", "2"},
         };
         for (const auto & args : bad_hybrid) {
             common_params bad_params;

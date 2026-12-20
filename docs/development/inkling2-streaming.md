@@ -144,6 +144,18 @@ graph to the CPU backend, overriding the generic `graph_get_cb` placement.
 The context synchronizes at the prefill/decode transition and joins stream
 prefetch before switching.
 
+Dense buffering (`--dense-buffering <0|1>` in common tools and `llama-bench`,
+plus `--no-dense-buffering` in common tools; default `0`; direct API field
+`llama_context_params.dense_buffering`) keeps the dense layer weights and the
+output head (655 tensors, 931.63 MiB) in an explicit host buffer while decoding.
+It requires hybrid decode CPU. The buffer is allocated on entry to a decode
+phase, filled from the model file with direct I/O when available, and kept
+across all decode ubatches and consecutive decode calls. It is freed when
+switching back to prefill or when the context is destroyed; the token embedding
+and experts stay in the mmap. The prefill ring is unchanged and is not freed.
+The logs report the enabled size, allocation, fill mode, and release; the
+ordinary host buffer is not part of `llama_get_memory_breakdown()`.
+
 The option requires streamed host weights and disabled op offload, which are
 the defaults in both common tools and `llama-bench`. Passing
 `--no-stream-weights` or `--op-offload` (common tools), or `--stream-weights 0`
@@ -297,7 +309,10 @@ Relevant controls:
 --no-stream-weights          load the weights normally
 --hybrid-decode-cpu          prefill on the GPU ring and decode on the CPU using shared caches (default: on)
 --no-hybrid-decode-cpu       disable hybrid decode CPU
+--dense-buffering <0|1>      keep dense layers and the output head in a host buffer during decode (default: 0)
+--no-dense-buffering         disable dense decode buffering
 LLAMA_ARG_HYBRID_DECODE_CPU=0|1  environment control for common tools
+LLAMA_ARG_DENSE_BUFFERING=0|1    environment control for common tools
 GGML_SYCL_INKLING2_FA_BIAS=0  disable the SYCL Inkling2 FA-fold bias path (A/B escape hatch)
 LLAMA_STREAM_CACHE_MIB=<n>   cap on the whole-layer ring, unset = depth only, 0 disables
 LLAMA_STREAM_CACHE_DEPTH=<n> layers prefetched ahead, default 2

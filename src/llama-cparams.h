@@ -51,6 +51,7 @@ struct llama_cparams {
     bool op_offload;
     bool kv_unified;
     bool hybrid_decode_cpu;
+    bool dense_buffering;
     bool pipeline_parallel;
     bool training;           // set by llama_opt_init()
     bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs

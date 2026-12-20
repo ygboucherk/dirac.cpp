@@ -51,6 +51,146 @@ static bool hybrid_decode_preconditions(const llama_model & model, const llama_h
     return has_shared && memory_buffers_host_accessible(model.memory_breakdown());
 }
 
+void llama_decode_dense_cache::init(const llama_model & model) {
+    if (!model.has_mmap()) {
+        return;
+    }
+
+    const ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
+    const size_t align = ggml_backend_buft_get_alignment(buft);
+
+    std::vector<entry> found;
+    for (ggml_tensor * t : model.tensors()) {
+        if (t == nullptr || t->view_src != nullptr || t->data == nullptr || t->buffer == nullptr) {
+            continue;
+        }
+        if (t == model.tok_embd || t == model.per_layer_tok_embd) {
+            if (t != model.output) {
+                continue;
+            }
+        }
+        if (ggml_backend_buffer_get_usage(t->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+            !ggml_backend_buffer_is_host(t->buffer)) {
+            continue;
+        }
+        const auto * bt = model.block_tensor_of(t);
+        if (bt != nullptr && llm_tensor_info_for(bt->kind).op == GGML_OP_MUL_MAT_ID) {
+            continue;
+        }
+        const size_t off = model.mmap_offset(t);
+        if (off == (size_t) -1) {
+            continue;
+        }
+        found.push_back({ t, t->data, t->buffer, off, 0 });
+    }
+    if (found.empty()) {
+        return;
+    }
+
+    std::sort(found.begin(), found.end(), [](const entry & a, const entry & b) {
+        return a.file_off < b.file_off;
+    });
+
+    size_t total = 0;
+    for (entry & e : found) {
+        const size_t n = ggml_nbytes(e.t);
+        if (n > SIZE_MAX - align) {
+            return;
+        }
+        const size_t padded = GGML_PAD(n, align);
+        if (total > SIZE_MAX - padded) {
+            return;
+        }
+        e.buf_off = total;
+        total += padded;
+    }
+
+    entries = std::move(found);
+    buf_size = total;
+    enabled = true;
+
+    LLAMA_LOG_INFO("%s: decode dense buffer enabled: %zu tensors, %.2f MiB\n", __func__,
+            entries.size(), buf_size/1024.0/1024.0);
+}
+
+bool llama_decode_dense_cache::acquire(const llama_model & model) {
+    if (!enabled || active || entries.empty()) {
+        return false;
+    }
+
+    ggml_backend_buffer_t buf_new = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), buf_size);
+    if (buf_new == nullptr) {
+        LLAMA_LOG_WARN("%s: failed to allocate %.2f MiB decode dense buffer, keeping the mmap weights\n", __func__,
+                buf_size/1024.0/1024.0);
+        return false;
+    }
+    ggml_backend_buffer_set_usage(buf_new, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    char * base = (char *) ggml_backend_buffer_get_base(buf_new);
+    for (entry & e : entries) {
+        e.t->data = base + e.buf_off;
+        e.t->buffer = buf_new;
+    }
+
+    std::unique_ptr<llama_file> file;
+    if (!model.fname.empty()) {
+        try {
+            file = std::make_unique<llama_file>(model.fname.c_str(), "rb", true);
+            if (!file->has_direct_io()) {
+                file.reset();
+            }
+        } catch (const std::exception &) {
+            file.reset();
+        }
+    }
+
+    size_t bounce_size = 0;
+    char * bounce = nullptr;
+#ifndef _WIN32
+    if (file) {
+        const size_t alignment = file->read_alignment();
+        if (alignment > 1) {
+            bounce_size = (std::max(alignment, (size_t) 4u << 20) + alignment - 1) & ~(alignment - 1);
+            void * p = nullptr;
+            if (posix_memalign(&p, alignment, bounce_size) == 0) {
+                bounce = (char *) p;
+            } else {
+                bounce_size = 0;
+            }
+        }
+    }
+#endif
+
+    const bool direct_fill = bounce != nullptr && file != nullptr;
+    for (entry & e : entries) {
+        const size_t n = ggml_nbytes(e.t);
+        if (direct_fill && file->read_at(e.file_off, e.t->data, n, bounce, bounce_size) == n) {
+            continue;
+        }
+        memcpy(e.t->data, e.data, n);
+    }
+    free(bounce);
+
+    buf.reset(buf_new);
+    active = true;
+    LLAMA_LOG_INFO("%s: decode dense buffer allocated: %.2f MiB (%s fill)\n", __func__,
+            buf_size/1024.0/1024.0, direct_fill ? "direct" : "mmap");
+    return true;
+}
+
+void llama_decode_dense_cache::release() {
+    if (!active) {
+        return;
+    }
+    for (entry & e : entries) {
+        e.t->data = e.data;
+        e.t->buffer = e.buffer;
+    }
+    buf.reset();
+    active = false;
+    LLAMA_LOG_INFO("%s: decode dense buffer freed\n", __func__);
+}
+
 // check that each folded weight in the graph gets its Hadamard transform, and each latent lookup gets the inverse
 // without this check, an arch that skips the transform helpers loads and computes wrong results
 static void llama_verify_hadamard_graph(
@@ -391,6 +531,7 @@ llama_context::llama_context(
     cparams.op_offload         = params.op_offload;
     cparams.kv_unified         = params.kv_unified;
     cparams.hybrid_decode_cpu  = params.hybrid_decode_cpu;
+    cparams.dense_buffering    = params.dense_buffering;
 
     // resolved after flash attention, see resolve_fused_ops()
     {
@@ -583,6 +724,14 @@ llama_context::llama_context(
         }
     }
 
+    if (cparams.dense_buffering && !cparams.hybrid_decode_cpu) {
+        LLAMA_LOG_WARN("%s: dense buffering requires hybrid decode CPU, disabling\n", __func__);
+        cparams.dense_buffering = false;
+    }
+    if (cparams.dense_buffering) {
+        decode_dense.init(model);
+    }
+
     // init backends
     if (!hparams.vocab_only) {
         LLAMA_LOG_DEBUG("%s: enumerating backends\n", __func__);
@@ -703,6 +852,8 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+
+    decode_dense.release();
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
@@ -1892,11 +2043,19 @@ static llm_graph_phase ubatch_phase(const llama_ubatch & ubatch) {
 llm_graph_result * llama_context::process_ubatch(
         const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     const llm_graph_phase phase = ubatch_phase(ubatch);
+    const bool phase_switch = phase_last && *phase_last != phase;
 
-    if (cparams.hybrid_decode_cpu && phase_last && *phase_last != phase) {
+    if (cparams.hybrid_decode_cpu && phase_switch) {
         synchronize();
         if (stream_cache) {
             stream_cache->reset_prefetch();
+        }
+    }
+    if (cparams.dense_buffering && (!phase_last || phase_switch)) {
+        if (phase == LLM_GRAPH_PHASE_DECODE) {
+            decode_dense.acquire(model);
+        } else {
+            decode_dense.release();
         }
     }
     phase_last = phase;
@@ -4542,6 +4701,7 @@ llama_context_params llama_context_default_params() {
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
         /*.hybrid_decode_cpu           =*/ false,
+        /*.dense_buffering             =*/ false,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,

@@ -425,6 +425,7 @@ extern "C" {
                           // try to disable when n_seq_max > 1 for improved performance when the sequences do not share a large prefix
                           // ref: https://github.com/ggml-org/llama.cpp/pull/14363
         bool hybrid_decode_cpu; // prefill on the GPU and decode on the CPU using the shared KV and recurrent caches
+        bool dense_buffering;   // keep dense layers and the output head in a host buffer during decode
 
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)

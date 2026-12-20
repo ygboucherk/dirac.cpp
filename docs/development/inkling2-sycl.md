@@ -932,6 +932,13 @@ The current defaults differ from this historical measurement:
   attention KV and recurrent caches in `SYCL0_shared` and runs prefill on the
   GPU ring and decode on the CPU with the same cache buffers; see
   `inkling2-streaming.md` for the measurements and caveats.
+- `--dense-buffering <0|1>` (common tools and `llama-bench`, default `0`;
+  `--no-dense-buffering` in common tools; direct API field
+  `llama_context_params.dense_buffering`; requires hybrid decode CPU) keeps the
+  dense layer weights and output head in an explicit host buffer during decode,
+  allocates it on decode entry, and frees it on switching to prefill or context
+  destruction; experts and the token embedding stay in the mmap and the prefill
+  ring is unchanged. See `inkling2-streaming.md`.
 - Shared buffers skip persistent reorder extras (`3ab9625fa`), so shared ring
   slots and shared KV/recurrent buffers stay in raw layout; short prefills
   were the observed corruption case; see `inkling2-streaming.md`.

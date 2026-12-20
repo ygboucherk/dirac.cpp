@@ -613,6 +613,7 @@ struct common_params {
     bool load_mtp          = false; // load MTP/NextN layers
     bool stream_weights    = true;  // keep the weights in the CPU buffer and stream them to the GPU for prefill
     bool hybrid_decode_cpu = true;  // prefill on the GPU and decode on the CPU using shared KV/recurrent caches
+    bool dense_buffering   = false; // keep dense layers and the output head in a host buffer during decode
 
     bool single_turn       = false; // single turn chat conversation
 

@@ -214,6 +214,12 @@ hybrid is enabled (also by `llama-bench`, e.g. `--stream-weights 0` or
 one-chunk PPL `3.4515 +/- 0.61841`; the completion check answered
 `The capital of France is Paris.`. The `3ab9625fa` fix keeps shared ring slots
 in raw layout, so short prefills and the server probe no longer corrupt them.
+Optional dense decode buffering is off by default: pass `--dense-buffering 1`
+(common tools and `llama-bench`; `--no-dense-buffering` disables it in common
+tools). It requires hybrid decode CPU and keeps the dense layer weights and
+output head (~932 MiB) in an explicit host buffer during decode, freeing it
+when switching back to prefill; the token embedding and experts stay in the
+mmap and the prefill ring is unchanged. See `docs/development/inkling2-streaming.md`.
 For `llama-bench`, pass `--stream-weights 0 --hybrid-decode-cpu 0` to load the
 weights normally and `-opo 1 --hybrid-decode-cpu 0` to enable op offload. The
 SYCL logits are not bit-reproducible; `--temp 0` is stable only while the top

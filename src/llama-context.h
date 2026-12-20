@@ -42,6 +42,27 @@ struct llama_memory_buffer {
 
 using llama_memory_buffers = std::map<ggml_backend_buffer_type_t, llama_memory_buffer>;
 
+// dense host weights cached in an explicit CPU buffer during decode
+struct llama_decode_dense_cache {
+    struct entry {
+        ggml_tensor *         t;
+        void *                data;
+        ggml_backend_buffer_t buffer;
+        size_t                file_off;
+        size_t                buf_off;
+    };
+
+    bool enabled  = false;
+    bool active   = false;
+    std::vector<entry> entries;
+    ggml_backend_buffer_ptr buf;
+    size_t buf_size = 0;
+
+    void init(const llama_model & model);
+    bool acquire(const llama_model & model);
+    void release();
+};
+
 struct llama_context {
     // init scheduler and compute buffers, reserve worst-case graphs
     llama_context(
@@ -357,6 +378,7 @@ private:
 
     llama_memory_ptr memory;
     llama_stream_cache_ptr stream_cache;
+    llama_decode_dense_cache decode_dense;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};

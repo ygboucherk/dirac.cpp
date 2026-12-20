@@ -899,6 +899,9 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     if (!common_params_hybrid_decode_valid(params.hybrid_decode_cpu, params.stream_weights, params.no_op_offload)) {
         throw std::invalid_argument("error: --hybrid-decode-cpu requires --stream-weights and --no-op-offload (use --no-hybrid-decode-cpu to disable hybrid)\n");
     }
+    if (params.dense_buffering && !params.hybrid_decode_cpu) {
+        throw std::invalid_argument("error: --dense-buffering requires --hybrid-decode-cpu\n");
+    }
 
     const bool n_threads_set       = params.cpuparams.n_threads       >= 0;
     const bool n_threads_batch_set = params.cpuparams_batch.n_threads >= 0;
@@ -2445,6 +2448,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.hybrid_decode_cpu = value;
         }
     ).set_env("LLAMA_ARG_HYBRID_DECODE_CPU"));
+    add_opt(common_arg(
+        {"--dense-buffering"}, "<0|1>",
+        "keep dense layers and the output head in a host buffer during decode (default: 0)",
+        [](common_params & params, int value) {
+            if (value != 0 && value != 1) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.dense_buffering = value != 0;
+        }
+    ).set_env("LLAMA_ARG_DENSE_BUFFERING"));
+    add_opt(common_arg(
+        {"--no-dense-buffering"},
+        "disable dense decode buffering",
+        [](common_params & params) {
+            params.dense_buffering = false;
+        }
+    ));
     add_opt(common_arg(
         {"-ctk", "--cache-type-k"}, "TYPE",
         string_format(

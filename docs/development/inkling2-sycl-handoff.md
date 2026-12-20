@@ -1348,3 +1348,14 @@ Validation:
 - Paired `llama-bench -r 2` (q4_0 `-fa on`, hybrid): `PAD_N=0` pp512/1024 `47.39/56.62`, `16` `47.49/57.21`, `32` `46.93/57.83` t/s.
 - 65K q4_0 memory unchanged: `SYCL0 compute` `660.16` MiB, total `10362.49` MiB.
 - Logs: `/tmp/opencode/opts345_*`.
+
+## Dense decode buffering (2026-12-20)
+
+Added `llama_context_params.dense_buffering` (`--dense-buffering <0|1>` in common tools and `llama-bench`, `--no-dense-buffering` in common tools; default 0). It requires `hybrid_decode_cpu` and is disabled with a warning if hybrid is disabled. During decode, the dense layer weights and the output head (655 tensors, 931.63 MiB; token embedding and experts excluded) live in an explicit CPU buffer filled from the model file with direct I/O when available. The buffer is allocated on decode-phase entry and kept across all decode ubatches and consecutive decode calls; on switching to prefill, the tensors are restored to their mmap pointers and the explicit buffer is freed; the prefill ring is unchanged and not freed. The ordinary host buffer is not part of `llama_get_memory_breakdown()`. `src/llama-context.cpp`, `src/llama-context.h`, `src/llama-cparams.h`, `include/llama.h`, common params/args, `llama-bench`, and `test-arg-parser` were updated; `docs/development/inkling2-streaming.md`, `docs/development/inkling2-sycl.md`, and `README.md` document the flag.
+
+Validation:
+
+- `test-arg-parser`: all tests OK (default 0, parse 1, `--no-dense-buffering`, invalid value 2, requires hybrid).
+- One-chunk `llama-perplexity` with `-c 16 --chunks 1 -b 16 -ub 1` (single-token ubatches force the decode phase): `DENSE=0` `[1]9.1431`, `DENSE=1` `[1]9.1431`; logs show allocate 931.63 MiB direct fill and release.
+- `llama-bench` quick decode runs (`-fa on -ctk q4_0 -ctv q4_0`, hybrid, `-r 1`): `tg8` `2.04` vs dense buffering `2.48` t/s, `tg16` `2.31` vs `2.85` t/s, `tg32` dense buffering `3.56` t/s. Host was noisy; one early `tg32` run at `0.04` was discarded.
+- Logs: `/tmp/opencode/dense_*`.
