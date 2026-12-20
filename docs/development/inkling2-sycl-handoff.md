@@ -1359,3 +1359,26 @@ Validation:
 - One-chunk `llama-perplexity` with `-c 16 --chunks 1 -b 16 -ub 1` (single-token ubatches force the decode phase): `DENSE=0` `[1]9.1431`, `DENSE=1` `[1]9.1431`; logs show allocate 931.63 MiB direct fill and release.
 - `llama-bench` quick decode runs (`-fa on -ctk q4_0 -ctv q4_0`, hybrid, `-r 1`): `tg8` `2.04` vs dense buffering `2.48` t/s, `tg16` `2.31` vs `2.85` t/s, `tg32` dense buffering `3.56` t/s. Host was noisy; one early `tg32` run at `0.04` was discarded.
 - Logs: `/tmp/opencode/dense_*`.
+
+## Decode expert prefetch (2026-12-20)
+
+`GGML_CPU_MMID_PREFETCH` (default 1; 0 disables) adds a small `MADV_WILLNEED` readahead pass in the CPU `MUL_MAT_ID` op. When the op starts, thread 0 reads the router IDs, deduplicates them when `n_expert <= 256`, and queues page-aligned readahead over the selected expert slices of `src0` (`src0->data + id*nb[2]`). It only handles mapped host weights and ignores `madvise` failures; non-POSIX platforms skip it. The op prefetches its own tensor only, so `gate_up` wakes right after the router and `down` wakes at its own matmul; the call returns without waiting for the pages. Implemented in `ggml/src/ggml-cpu/ggml-cpu.c`; documented in `docs/development/inkling2-streaming.md`.
+
+Validation:
+
+- One-chunk `llama-perplexity` with `-c 16 --chunks 1 -b 16 -ub 1` (decode-phase ubatches): `[1]9.1431`, unchanged.
+- Quick `llama-bench` `tg8` checks (`-fa on -ctk q4_0 -ctv q4_0`, hybrid, `-r 2`): prefetch off `2.49`/`2.79` t/s, on `3.95`/`4.13` t/s in both run orders (host noisy: stddev `0.3-1.2`).
+- Logs: `/tmp/opencode/prefetch_*`.
+
+### Decode I/O ceiling and speculative decoding note
+
+Documented in `docs/development/inkling2-streaming.md`: decode requests roughly
+0.65-0.8 GiB of expert bytes per token, so ~4 t/s is already ~2.5-3.2 GiB/s and
+close to the measured NVMe direct-read rate and the ~3.5 GB/s Gen3 ceiling.
+Remaining pure-decode gains are incremental (cache/hot-expert retention, reused
+ring cache, prefetching `down` during `gate_up`, deeper I/O queueing, shared
+experts across batched sequences). MTP/speculative verification batches would
+currently be classified PREFILL (`n_tokens > n_seqs_unq`) and stream whole
+layers with all 128 experts (~12.4 GiB per pass with the loop), which can be
+worse for small batches; a batched CPU decode path reading the union of selected
+experts (plus a draft model or MTP head) does not exist yet.

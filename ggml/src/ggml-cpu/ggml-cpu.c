@@ -41,6 +41,11 @@
 #include <syscall.h>
 #endif
 
+#if defined(__linux__) || defined(__APPLE__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 #ifdef GGML_USE_OPENMP
 #include <omp.h>
 #endif
@@ -1839,6 +1844,69 @@ static void ggml_cpu_rms_quantize_row(const float * x, void * y, int64_t k, floa
     }
 }
 
+static int ggml_cpu_mmid_prefetch_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char * env = getenv("GGML_CPU_MMID_PREFETCH");
+        enabled = env == NULL || atoi(env) != 0;
+    }
+    return enabled;
+}
+
+// queue readahead for the selected expert slices; MADV_WILLNEED returns without waiting for the pages
+static void ggml_cpu_prefetch_mmid_experts(const struct ggml_tensor * src0, const struct ggml_tensor * ids) {
+#if defined(__linux__) || defined(__APPLE__)
+    if (src0 == NULL || ids == NULL || src0->data == NULL || ids->data == NULL) {
+        return;
+    }
+    if (src0->buffer && !ggml_backend_buffer_is_host(src0->buffer)) {
+        return;
+    }
+    if (ids->buffer && !ggml_backend_buffer_is_host(ids->buffer)) {
+        return;
+    }
+
+    const long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0) {
+        return;
+    }
+    const size_t page = (size_t) page_size;
+    const size_t expert_size = src0->nb[2];
+    const int64_t n_expert = src0->ne[2];
+    if (expert_size == 0 || n_expert <= 0) {
+        return;
+    }
+
+    uint8_t seen[256];
+    const bool dedup = n_expert <= (int64_t) sizeof(seen);
+    if (dedup) {
+        memset(seen, 0, sizeof(seen));
+    }
+
+    for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
+        for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
+            const int32_t id = *(const int32_t *) ((const char *) ids->data + i1*ids->nb[1] + i0*ids->nb[0]);
+            if (id < 0 || id >= n_expert) {
+                continue;
+            }
+            if (dedup) {
+                if (seen[id]) {
+                    continue;
+                }
+                seen[id] = 1;
+            }
+            const uintptr_t pointer = (uintptr_t) ((const char *) src0->data + (size_t) id*expert_size);
+            const uintptr_t first = pointer / page * page;
+            const uintptr_t last = (pointer + expert_size + page - 1) / page * page;
+            (void) madvise((void *) first, last - first, MADV_WILLNEED);
+        }
+    }
+#else
+    GGML_UNUSED(src0);
+    GGML_UNUSED(ids);
+#endif
+}
+
 static void ggml_compute_forward_mul_mat_id_impl(
         const struct ggml_compute_params * params,
               struct ggml_tensor *         dst,
@@ -1894,6 +1962,10 @@ static void ggml_compute_forward_mul_mat_id_impl(
     // row groups
     const int n_ids = ids->ne[0]; // n_expert_used
     const int n_as  = ne02;       // n_expert
+
+    if (ith == 0 && ggml_cpu_mmid_prefetch_enabled()) {
+        ggml_cpu_prefetch_mmid_experts(src0, ids);
+    }
 
     void * wdata_cur = params->wdata;
 

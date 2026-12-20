@@ -156,6 +156,32 @@ and experts stay in the mmap. The prefill ring is unchanged and is not freed.
 The logs report the enabled size, allocation, fill mode, and release; the
 ordinary host buffer is not part of `llama_get_memory_breakdown()`.
 
+CPU `MUL_MAT_ID` prefetch (`GGML_CPU_MMID_PREFETCH`, default on; `0` disables)
+queues readahead with `madvise(MADV_WILLNEED)` for the selected expert slices
+of the tensor being computed as soon as the op starts with the router IDs ready.
+The op prefetches only its own weight slices; `gate_up` starts right after the
+router, and `down` is prefetched when its own matmul starts. It only affects
+mapped host expert weights and returns immediately without waiting for the pages.
+
+With dense buffering and prefetch, decode is close to I/O-bound: each token
+requests roughly 0.65-0.8 GiB of experts when misses dominate (the looped-layer
+sum is closer to ~0.8 GiB; older estimate ~653 MiB). At ~4 t/s that is about
+2.5-3.2 GiB/s, near the measured 2.4-2.9 GB/s direct-read rate and the ~3.5 GB/s
+Gen3 NVMe ceiling. Remaining pure-decode levers are modest: expert page-cache
+retention or a hot-expert cache (including reusing the idle ring as a decode
+cache), prefetching `down` during `gate_up`, deeper I/O queueing, and sharing
+experts across batched sequences.
+
+MTP/speculative decoding needs care in this fork. A multi-token verification
+batch has `n_tokens > n_seqs_unq`, so `ubatch_phase()` classifies it as PREFILL
+and sends it through the GPU ring, which streams whole layers with all 128
+experts (~12.4 GiB of expert bytes per pass with the loop). For small
+verification batches that can read more bytes than single-token random decode.
+To get the usual speculative win, verification should run on a batched CPU
+decode path that reads only the union of selected experts across draft tokens,
+uses the dense buffer, and amortizes those reads over accepted tokens; that path
+does not exist yet, and a draft model or MTP head is also required.
+
 The option requires streamed host weights and disabled op offload, which are
 the defaults in both common tools and `llama-bench`. Passing
 `--no-stream-weights` or `--op-offload` (common tools), or `--stream-weights 0`
@@ -313,6 +339,7 @@ Relevant controls:
 --no-dense-buffering         disable dense decode buffering
 LLAMA_ARG_HYBRID_DECODE_CPU=0|1  environment control for common tools
 LLAMA_ARG_DENSE_BUFFERING=0|1    environment control for common tools
+GGML_CPU_MMID_PREFETCH=0|1   wake selected expert pages with MADV_WILLNEED at CPU MUL_MAT_ID start (default 1)
 GGML_SYCL_INKLING2_FA_BIAS=0  disable the SYCL Inkling2 FA-fold bias path (A/B escape hatch)
 LLAMA_STREAM_CACHE_MIB=<n>   cap on the whole-layer ring, unset = depth only, 0 disables
 LLAMA_STREAM_CACHE_DEPTH=<n> layers prefetched ahead, default 2
