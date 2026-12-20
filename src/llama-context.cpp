@@ -2036,8 +2036,8 @@ bool llama_context::set_adapter_cvec(
 }
 
 static llm_graph_phase ubatch_phase(const llama_ubatch & ubatch) {
-    // prefill has more than one token per sequence, decode has one token per sequence
-    return ubatch.n_tokens > ubatch.n_seqs_unq ? LLM_GRAPH_PHASE_PREFILL : LLM_GRAPH_PHASE_DECODE;
+    // keep short multi-token batches (speculative verification, short prompts) on the CPU decode path
+    return ubatch.n_tokens > 8u * ubatch.n_seqs_unq ? LLM_GRAPH_PHASE_PREFILL : LLM_GRAPH_PHASE_DECODE;
 }
 
 llm_graph_result * llama_context::process_ubatch(

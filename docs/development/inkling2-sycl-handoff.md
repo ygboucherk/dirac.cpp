@@ -1377,8 +1377,28 @@ Documented in `docs/development/inkling2-streaming.md`: decode requests roughly
 close to the measured NVMe direct-read rate and the ~3.5 GB/s Gen3 ceiling.
 Remaining pure-decode gains are incremental (cache/hot-expert retention, reused
 ring cache, prefetching `down` during `gate_up`, deeper I/O queueing, shared
-experts across batched sequences). MTP/speculative verification batches would
-currently be classified PREFILL (`n_tokens > n_seqs_unq`) and stream whole
-layers with all 128 experts (~12.4 GiB per pass with the loop), which can be
-worse for small batches; a batched CPU decode path reading the union of selected
-experts (plus a draft model or MTP head) does not exist yet.
+experts across batched sequences). Small MTP/speculative verification batches
+(up to 8 tokens per sequence) now use the CPU decode path; batches above 8
+tokens per sequence are still classified PREFILL and stream whole layers with
+all 128 experts (~12.4 GiB per pass with the loop). See the threshold section
+below.
+
+## Hybrid prefill threshold and Inkling 2 DSpark backport (2026-12-20)
+
+`ubatch_phase()` now classifies prefill only when `n_tokens > 8 * n_seqs_unq`
+(was `n_tokens > n_seqs_unq`). Batches with up to 8 tokens per unique
+sequence stay on the CPU decode path; this covers parallel decode, short
+prompts, and the Inkling 2 DSpark verification block (block size 8).
+
+Also cherry-picked from upstream `master` onto `decode-optimizations`:
+
+- `d190a2518` `feat: Inkling 2 DSpark support (#32218)`
+- `bcf6acb72` `spec : drop the draft sampler for Markov-context DSpark drafts and the draw chain for greedy ones (#34340)`
+- `090407de5` `llama : check draft devices for DFlash feature buffer access (#35226)`
+
+Validation:
+
+- `llama-bench -p 8 -n 0 --dense-buffering 1 -v`: dense buffer acquired, proving 8 tokens/seq uses the decode phase.
+- `llama-bench -p 16 -n 0 --dense-buffering 1 -v`: no dense buffer acquire, prefill phase; pp16 completed at `3.33` t/s (load was slow on the busy host).
+- Draft model load with the backported code reaches `DFlash extract_layers = [5, 23, 41, 48]` and `DFlash with DSpark markov head (rank = 256)`; standalone context creation still requires `ctx_other` as expected.
+- Logs: `/tmp/opencode/thresh_*`, `/tmp/opencode/draft_load_fork.*`.

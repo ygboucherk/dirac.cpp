@@ -129,10 +129,12 @@ Hybrid decode CPU is enabled by default in the common tools and `llama-bench`
 `llama_context_params.hybrid_decode_cpu` defaults to `false`. It splits the
 phase work:
 
-- prefill (more than one token per unique sequence, `n_tokens > n_seqs_unq`):
+- prefill (more than 8 tokens per unique sequence, `n_tokens > 8 * n_seqs_unq`):
   the existing stream ring runs the layer weights on the GPU;
-- decode: the ring is skipped, the whole graph is forced to the CPU backend,
-  and the host weights are read directly.
+- decode (up to 8 tokens per unique sequence): the ring is skipped, the whole
+  graph is forced to the CPU backend, and the host weights are read directly.
+  This keeps short prompts and DSpark speculative verification batches on the
+  CPU decode path.
 
 The attention KV cache and recurrent short-conv state are allocated in the
 CPU-writable device buffer (`SYCL0_shared` on SYCL) when hybrid mode is
@@ -172,15 +174,13 @@ retention or a hot-expert cache (including reusing the idle ring as a decode
 cache), prefetching `down` during `gate_up`, deeper I/O queueing, and sharing
 experts across batched sequences.
 
-MTP/speculative decoding needs care in this fork. A multi-token verification
-batch has `n_tokens > n_seqs_unq`, so `ubatch_phase()` classifies it as PREFILL
-and sends it through the GPU ring, which streams whole layers with all 128
-experts (~12.4 GiB of expert bytes per pass with the loop). For small
-verification batches that can read more bytes than single-token random decode.
-To get the usual speculative win, verification should run on a batched CPU
-decode path that reads only the union of selected experts across draft tokens,
-uses the dense buffer, and amortizes those reads over accepted tokens; that path
-does not exist yet, and a draft model or MTP head is also required.
+MTP/speculative decoding uses the CPU decode path for verification up to 8
+tokens per sequence. `ubatch_phase()` now classifies a batch as PREFILL only
+when `n_tokens > 8 * n_seqs_unq`; the DSpark draft with block size 8 fits on the
+CPU path, reading the union of selected experts across verification tokens and
+using the dense buffer. Larger verification batches (more than 8 tokens per
+sequence) still go through the GPU ring, which streams whole layers with all 128
+experts (~12.4 GiB of expert bytes per pass with the loop).
 
 The option requires streamed host weights and disabled op offload, which are
 the defaults in both common tools and `llama-bench`. Passing
@@ -197,11 +197,12 @@ disabling`; that probe is not the real context and the real context follows
 the normal validation. `sched_reserve()` reserves the prefill graph with
 `LLM_GRAPH_PHASE_PREFILL` and the token-generation graph with
 `LLM_GRAPH_PHASE_DECODE` (`graph_reserve()` infers the phase from
-`n_tokens > n_seqs_unq` when no explicit phase is passed), so both GPU and
+`n_tokens > 8 * n_seqs_unq` when no explicit phase is passed), so both GPU and
 CPU compute buffers are sized up front. Crossing a phase still rebuilds the
-graph topology; repeated tokens within a phase reuse the active graph. The
-phase test is `n_tokens > n_seqs_unq`: a ubatch with one token per unique
-sequence is decode, so parallel multi-sequence decode stays on the CPU path.
+graph topology; repeated ubatches within a phase reuse the active graph. The
+phase test is `n_tokens > 8 * n_seqs_unq`: a ubatch with up to 8 tokens per
+unique sequence is decode, so parallel multi-sequence decode and small
+speculative verification batches stay on the CPU path.
 Shared buffers stay in raw layout: `ggml_backend_sycl_buffer_init_tensor`
 skips persistent reorder extras for all shared buffers (`3ab9625fa`), since
 ring slots are refilled and reused and shared KV/recurrent buffers are
