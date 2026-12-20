@@ -92,16 +92,16 @@ package reaches PL1. A
 first run is a boost sample, a `-r 3` run mixes boost and sustained, and the
 longer pp2048 rows are the most sustained.
 
-Flash attention on with q4_0 KV (`-fa on -ctk q4_0 -ctv q4_0`, measured on
-the pass recorded in `c88c42717` at build stamp `94de01247 (12834)` after the
-chunked oneDNN FA pass; same hybrid setup and `-r 3`):
+Flash attention on with q4_0 KV (`-fa on -ctk q4_0 -ctv q4_0`, same hybrid
+setup; pp512/pp1024 refreshed on `9253c21f9` with `-r 2`, other rows from the
+`c88c42717` pass at build stamp `94de01247 (12834)` with `-r 3`):
 
 | test | t/s | non-reclaimable | total memory |
 |---|---:|---:|---:|
 | pp128 | 23.6 | 1300 MiB | 8693 MiB |
 | pp256 | 35.9 | 1345 MiB | 8738 MiB |
-| pp512 | 47.3 | 1462 MiB | 8855 MiB |
-| pp1024 | 57.7 | 1664 MiB | 9057 MiB |
+| pp512 | 47.5 | 1462 MiB | 8855 MiB |
+| pp1024 | 57.8 | 1664 MiB | 9057 MiB |
 | pp2048 | 56.2 | 1740 MiB | 9133 MiB |
 | pp2048 -ub 2048 | 63.3 | 2143 MiB | 9537 MiB |
 | tg32 | 3.8 | 1273 MiB | 8666 MiB |
@@ -112,7 +112,8 @@ hybrid commands above.
 
 The `-fa on` and q4_0 tables were measured on the pass recorded in
 `c88c42717` at build stamp `94de01247 (12834)` after the chunked oneDNN FA
-pass; the previous refresh at `d41ffe56a (12833)` covered the q4_0 prefill
+pass; q4_0 pp512/pp1024 were refreshed on `9253c21f9` (`-r 2`: `47.5`/`57.8`
+t/s, memory unchanged). The previous refresh at `d41ffe56a (12833)` covered the q4_0 prefill
 pass, and `fa1803724` covered the SYCL relbias no-alloc and folded-bias
 passes. The no-alloc pass removes the skipped F32 relbias
 gather/transpose/add intermediates from `SYCL0 compute`; the FA fold also
