@@ -182,6 +182,24 @@ using the dense buffer. Larger verification batches (more than 8 tokens per
 sequence) still go through the GPU ring, which streams whole layers with all 128
 experts (~12.4 GiB of expert bytes per pass with the loop).
 
+Inkling 2 DSpark notes for the hybrid setup: keep the drafter on CPU with
+`--spec-draft-ngl 0`. The draft model inherits `stream_weights`, so GPU layer
+offload leaves its weights `CPU_Mapped` and adds host/device copy overhead; the
+default took 598 ms per draft call and gave 0.86 t/s generation in a short test,
+while `--spec-draft-ngl 0` took 281 ms and gave 2.08 t/s (acceptance 3/9). With
+hybrid CPU decode also set `LLAMA_DFLASH_DEV=0` so target features use host
+copies; the device feature buffer crashed in CPU `ggml_compute_forward_set_rows`
+when a small batch used the CPU decode path. The user service uses both flags
+and `--dense-buffering 0` with `--spec-type draft-dspark --spec-draft-n-max 3
+--spec-draft-p-min 0`.
+
+Server prompt checkpoints deliberately split prompt batches to leave
+`4 + n_ubatch` and the final 4 tokens for checkpoint creation, and also split at
+user-message boundaries. Small tail ubatches (including 1-token prompt tails)
+therefore run on the CPU decode path; the log `n_tokens` is cumulative processed
+prompt tokens, and `progress` is rounded to 2 decimals, so a tail logs as 1.00
+before the prompt ends.
+
 The option requires streamed host weights and disabled op offload, which are
 the defaults in both common tools and `llama-bench`. Passing
 `--no-stream-weights` or `--op-offload` (common tools), or `--stream-weights 0`
