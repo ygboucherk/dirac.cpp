@@ -32,9 +32,11 @@ default when the width and type gates pass (`GGML_SYCL_GATEUP_KSLICE=0`
 disables it; unset or `=1` enables it; `GGML_SYCL_GATEUP_KSLICE_MIN_N`
 defaults to 256 rows); it supports F32 and F16 src1, so it
 engages with the F16 activation cache. The `-fa off` table is unchanged from
-the `d41ffe56a` refresh; the `-fa on` and q4_0 tables were measured on the
-pass recorded in `c88c42717` at build stamp `94de01247 (12834)` (`-r 3`,
-hybrid enabled) after the chunked oneDNN FA pass. They include the K-slice
+the `d41ffe56a` refresh; the `-fa on` table was measured on the pass recorded
+in `c88c42717` at build stamp `94de01247 (12834)` (`-r 3`, hybrid enabled)
+after the chunked oneDNN FA pass. The q4_0 table was refreshed on the
+`9253c21f9` pass (`-r 3`, hybrid enabled, binary build stamp `8289f78df
+(12839)`). They include the K-slice
 default (`4969c2a5a`), the
 attention/glue pass (`794a8fdd8`), the post-head gate_up F16 activation cache
 and compact MMID output folds (`722a43d4c`), the `eede54100` pass (plain
@@ -92,28 +94,27 @@ package reaches PL1. A
 first run is a boost sample, a `-r 3` run mixes boost and sustained, and the
 longer pp2048 rows are the most sustained.
 
-Flash attention on with q4_0 KV (`-fa on -ctk q4_0 -ctv q4_0`, same hybrid
-setup; pp512/pp1024 refreshed on `9253c21f9` with `-r 2`, other rows from the
-`c88c42717` pass at build stamp `94de01247 (12834)` with `-r 3`):
+Flash attention on with q4_0 KV (`-fa on -ctk q4_0 -ctv q4_0`, refreshed in
+full on `9253c21f9` with the same hybrid setup and `-r 3`):
 
 | test | t/s | non-reclaimable | total memory |
 |---|---:|---:|---:|
-| pp128 | 23.6 | 1300 MiB | 8693 MiB |
-| pp256 | 35.9 | 1345 MiB | 8738 MiB |
+| pp128 | 24.5 | 1300 MiB | 8693 MiB |
+| pp256 | 36.7 | 1345 MiB | 8738 MiB |
 | pp512 | 47.5 | 1462 MiB | 8855 MiB |
-| pp1024 | 57.8 | 1664 MiB | 9057 MiB |
-| pp2048 | 56.2 | 1740 MiB | 9133 MiB |
-| pp2048 -ub 2048 | 63.3 | 2143 MiB | 9537 MiB |
-| tg32 | 3.8 | 1273 MiB | 8666 MiB |
-| tg128 | 4.8 | 1300 MiB | 8693 MiB |
+| pp1024 | 58.3 | 1664 MiB | 9057 MiB |
+| pp2048 | 57.0 | 1740 MiB | 9133 MiB |
+| pp2048 -ub 2048 | 63.5 | 2143 MiB | 9537 MiB |
+| tg32 | 3.5 | 1273 MiB | 8666 MiB |
+| tg128 | 4.9 | 1300 MiB | 8693 MiB |
 
 Quantized V requires `-fa on`; the table adds `-ctk q4_0 -ctv q4_0` to the
 hybrid commands above.
 
-The `-fa on` and q4_0 tables were measured on the pass recorded in
-`c88c42717` at build stamp `94de01247 (12834)` after the chunked oneDNN FA
-pass; q4_0 pp512/pp1024 were refreshed on `9253c21f9` (`-r 2`: `47.5`/`57.8`
-t/s, memory unchanged). The previous refresh at `d41ffe56a (12833)` covered the q4_0 prefill
+The `-fa on` table was measured on the pass recorded in `c88c42717` at build
+stamp `94de01247 (12834)` after the chunked oneDNN FA pass; the q4_0 table was
+refreshed in full on `9253c21f9` (`-r 3`, memory unchanged). The previous
+refresh at `d41ffe56a (12833)` covered the q4_0 prefill
 pass, and `fa1803724` covered the SYCL relbias no-alloc and folded-bias
 passes. The no-alloc pass removes the skipped F32 relbias
 gather/transpose/add intermediates from `SYCL0 compute`; the FA fold also
